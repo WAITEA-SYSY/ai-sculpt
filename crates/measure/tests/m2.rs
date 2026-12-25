@@ -4,7 +4,8 @@ use std::f32::consts::PI;
 
 use glam::Vec3;
 use sculpt_measure::{
-    MeasureError, RayMode, SliceSpec, SurfaceIndex, probe, project, project_indexed, raycast, slice,
+    MeasureError, RayMode, SliceSpec, SurfaceIndex, components, mass_props, probe, project,
+    project_indexed, raycast, slice,
 };
 use sculpt_sdf::{Combine, Grid, Primitive, Selector};
 
@@ -521,4 +522,169 @@ fn slice_empty_grid_is_empty() {
     assert!(s.bounds_mm.is_none());
     assert_eq!(s.view.side_mm, 10.0);
     assert!(s.png.is_some());
+}
+
+fn rel_close(got: f32, want: f32, rel: f32, what: &str) {
+    assert!(
+        (got - want).abs() <= rel * want.abs().max(1e-6),
+        "{what}: got {got}, want {want} (rel tol {rel})"
+    );
+}
+
+#[test]
+fn mass_props_sphere_capsule_box() {
+    // Sphere r=10, density 1.
+    let g = sphere(10.0);
+    let m = mass_props(&g);
+    let v_exact = 4.0 / 3.0 * PI * 1000.0;
+    let a_exact = 4.0 * PI * 100.0;
+    let i_exact = 0.4 * v_exact * 100.0; // (2/5) M r^2
+    rel_close(m.volume_mm3, v_exact, 0.01, "sphere volume");
+    rel_close(m.surface_area_mm2, a_exact, 0.01, "sphere area");
+    assert!(
+        m.centroid.length() < 0.05,
+        "sphere centroid {:?}",
+        m.centroid
+    );
+    let [ixx, iyy, izz, ixy, ixz, iyz] = m.inertia;
+    rel_close(ixx, i_exact, 0.02, "sphere Ixx");
+    rel_close(iyy, i_exact, 0.02, "sphere Iyy");
+    rel_close(izz, i_exact, 0.02, "sphere Izz");
+    for (v, name) in [(ixy, "Ixy"), (ixz, "Ixz"), (iyz, "Iyz")] {
+        assert!(v.abs() < i_exact * 0.01, "sphere {name} = {v}");
+    }
+    let bb = m.bounds.unwrap();
+    assert!((bb.min.x + 10.0).abs() < 0.15 && (bb.max.x - 10.0).abs() < 0.15);
+    assert!(m.triangles > 1000);
+
+    // Capsule along Z: volume = pi r^2 L + 4/3 pi r^3, centroid at origin.
+    let g = capsule();
+    let m = mass_props(&g);
+    let v_exact = PI * 25.0 * 20.0 + 4.0 / 3.0 * PI * 125.0;
+    rel_close(m.volume_mm3, v_exact, 0.01, "capsule volume");
+    assert!(
+        m.centroid.length() < 0.05,
+        "capsule centroid {:?}",
+        m.centroid
+    );
+    let [ixx, iyy, izz, ..] = m.inertia;
+    rel_close(ixx, iyy, 0.005, "capsule axial symmetry Ixx vs Iyy");
+    assert!(
+        izz < ixx,
+        "capsule: Izz {izz} must be smaller than Ixx {ixx}"
+    );
+
+    // Box: 10 mm cube (half extents 5), centroid at (1, 2, 3).
+    let mut g = Grid::new(0.25, 4.0);
+    let c = Vec3::new(1.0, 2.0, 3.0);
+    g.add_primitive(&Primitive::boxy(c, Vec3::new(5.0, 5.0, 5.0)));
+    let m = mass_props(&g);
+    rel_close(m.volume_mm3, 1000.0, 0.005, "box volume");
+    rel_close(m.surface_area_mm2, 600.0, 0.01, "box area");
+    assert!(
+        (m.centroid - c).length() < 0.05,
+        "box centroid {:?}",
+        m.centroid
+    );
+    let i_exact = 1000.0 * 100.0 / 6.0; // (1/6) M a^2
+    let [ixx, iyy, izz, ixy, ixz, iyz] = m.inertia;
+    rel_close(ixx, i_exact, 0.02, "box Ixx");
+    rel_close(iyy, i_exact, 0.02, "box Iyy");
+    rel_close(izz, i_exact, 0.02, "box Izz");
+    for (v, name) in [(ixy, "Ixy"), (ixz, "Ixz"), (iyz, "Iyz")] {
+        assert!(v.abs() < i_exact * 0.01, "box {name} = {v}");
+    }
+    let bb = m.bounds.unwrap();
+    assert!(
+        (bb.min - (c - Vec3::splat(5.0))).length() < 0.15,
+        "box bounds {bb:?}"
+    );
+
+    // Empty grid: everything zero, no bounds.
+    let empty = Grid::new(0.25, 4.0);
+    let m = mass_props(&empty);
+    assert_eq!(m.volume_mm3, 0.0);
+    assert_eq!(m.centroid, Vec3::ZERO);
+    assert!(m.bounds.is_none());
+    assert_eq!(m.inertia, [0.0; 6]);
+}
+
+#[test]
+fn components_split_and_merge() {
+    // Two disjoint spheres: r=8 at (-14, 0, 0) and r=4 at (14, 0, 0).
+    let mut g = Grid::new(0.25, 4.0);
+    g.add_primitive(&Primitive::sphere(Vec3::new(-14.0, 0.0, 0.0), 8.0));
+    g.add_primitive(&Primitive::sphere(Vec3::new(14.0, 0.0, 0.0), 4.0));
+    let comps = components(&g);
+    assert_eq!(comps.len(), 2, "two disjoint spheres: {comps:?}");
+    let v_big = 4.0 / 3.0 * PI * 512.0;
+    let v_small = 4.0 / 3.0 * PI * 64.0;
+    // Sorted by volume, largest first.
+    assert_eq!(comps[0].id, 0);
+    rel_close(comps[0].volume_mm3, v_big, 0.01, "big component volume");
+    rel_close(comps[1].volume_mm3, v_small, 0.01, "small component volume");
+    assert!((comps[0].centroid - Vec3::new(-14.0, 0.0, 0.0)).length() < 0.1);
+    assert!((comps[1].centroid - Vec3::new(14.0, 0.0, 0.0)).length() < 0.1);
+    assert!(comps[0].bounds.min.x < -21.5 && comps[0].bounds.max.x > -6.5);
+    assert!(comps[1].bounds.max.x > 17.5 && comps[1].bounds.min.x < 10.5);
+    assert_eq!(comps[0].region, 0);
+
+    // Total volume of the components equals mass_props volume.
+    let total: f32 = comps.iter().map(|c| c.volume_mm3).sum();
+    let all = mass_props(&g);
+    rel_close(
+        total,
+        all.volume_mm3,
+        1e-4,
+        "sum of components vs total volume",
+    );
+
+    // Region labels: tag the small sphere as "ear" and lock it.
+    let sel = Selector::Sphere {
+        center: Vec3::new(14.0, 0.0, 0.0),
+        radius: 6.0,
+    };
+    g.assign_region(&sel, "ear", None).unwrap();
+    let ear = g.region_by_name("ear").unwrap().id;
+    let comps = components(&g);
+    assert_eq!(comps[0].region, 0, "big sphere stays body");
+    assert_eq!(comps[1].region, ear, "small sphere is the ear region");
+
+    // A bridge merges the two spheres into one component.
+    let bridge = Primitive::capsule(Vec3::new(-6.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), 2.0);
+    g.combine_primitive(&bridge, Combine::Union, 0.0, 0);
+    let comps = components(&g);
+    assert_eq!(comps.len(), 1, "bridge must merge the spheres");
+    // The single component carries the whole volume of the bridged model.
+    let merged = mass_props(&g);
+    rel_close(
+        comps[0].volume_mm3,
+        merged.volume_mm3,
+        1e-3,
+        "merged component vs total volume",
+    );
+    // The bridge (capsule r=2, 16 mm long) adds 150..240 mm³ (part of it is
+    // swallowed by the spheres).
+    assert!(
+        comps[0].volume_mm3 > all.volume_mm3 + 150.0,
+        "bridge must add material: {} vs {}",
+        comps[0].volume_mm3,
+        all.volume_mm3
+    );
+    assert!(
+        comps[0].volume_mm3 < all.volume_mm3 + 240.0,
+        "bridge volume is bounded by the capsule: {} vs {}",
+        comps[0].volume_mm3,
+        all.volume_mm3
+    );
+
+    // A hollow shell is still one component.
+    let mut shell = sphere(10.0);
+    let inner = Primitive::sphere(Vec3::ZERO, 5.0);
+    shell.combine_primitive(&inner, Combine::Subtract, 0.0, 0);
+    let comps = components(&shell);
+    assert_eq!(comps.len(), 1);
+
+    // Empty grid: no components.
+    assert!(components(&Grid::new(0.25, 4.0)).is_empty());
 }

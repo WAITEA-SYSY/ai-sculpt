@@ -4,11 +4,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use glam::Vec3;
-use sculpt_sdf::block::decode_code;
+use glam::{IVec3, Vec3};
+use sculpt_measure::{SurfaceIndex, cell_occupancy};
 use sculpt_sdf::{Aabb, BS, BS3, BlockKey, Grid};
-
-use sculpt_measure::SurfaceIndex;
 
 use crate::{Document, OpsError, RevId};
 
@@ -58,15 +56,11 @@ impl VolumeParts {
     }
 }
 
-#[inline]
-fn occupancy(phi_cells: f32) -> f32 {
-    (0.5 - phi_cells).clamp(0.0, 1.0)
-}
-
 /// Cell-integral volumes (mm³) of A, B, their intersection and their union.
 ///
-/// A cell contributes `clamp(0.5 - phi/h, 0, 1)`: 1 for solid blocks, 0 for
-/// empty ones, and the fractional occupancy in band blocks.
+/// A cell contributes `clamp(0.5 - phi(center)/h, 0, 1)`: 1 for solid blocks,
+/// 0 for empty ones, and the fractional occupancy in band blocks (same
+/// integral as `sculpt_measure::mass_props`).
 fn volume_parts(a: &Grid, b: &Grid) -> VolumeParts {
     assert!(
         (a.h - b.h).abs() < 1e-6,
@@ -74,7 +68,6 @@ fn volume_parts(a: &Grid, b: &Grid) -> VolumeParts {
         a.h,
         b.h
     );
-    let band = a.band_cells;
     let h3 = (a.h as f64).powi(3);
     let mut keys: BTreeSet<BlockKey> = BTreeSet::new();
     for k in a.occupied_keys() {
@@ -100,21 +93,27 @@ fn volume_parts(a: &Grid, b: &Grid) -> VolumeParts {
             acc[3] += n * ca.max(cb);
             continue;
         }
-        for i in 0..BS3 {
-            let ca = match ab {
-                Some(block) => occupancy(decode_code(block.phi[i], band)),
-                None if a_solid => 1.0,
-                None => 0.0,
-            };
-            let cb = match bb {
-                Some(block) => occupancy(decode_code(block.phi[i], band)),
-                None if b_solid => 1.0,
-                None => 0.0,
-            };
-            acc[0] += ca as f64;
-            acc[1] += cb as f64;
-            acc[2] += ca.min(cb) as f64;
-            acc[3] += ca.max(cb) as f64;
+        let o = key.origin_cell();
+        for lz in 0..BS {
+            for ly in 0..BS {
+                for lx in 0..BS {
+                    let c = o + IVec3::new(lx as i32, ly as i32, lz as i32);
+                    let ca = match ab {
+                        Some(_) => cell_occupancy(a, c),
+                        None if a_solid => 1.0,
+                        None => 0.0,
+                    };
+                    let cb = match bb {
+                        Some(_) => cell_occupancy(b, c),
+                        None if b_solid => 1.0,
+                        None => 0.0,
+                    };
+                    acc[0] += ca as f64;
+                    acc[1] += cb as f64;
+                    acc[2] += ca.min(cb) as f64;
+                    acc[3] += ca.max(cb) as f64;
+                }
+            }
         }
     }
     VolumeParts {
