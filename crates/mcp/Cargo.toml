@@ -1,0 +1,13 @@
+[package]
+name = "sculpt-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP stdio server exposing the ai-sculpt command registry."
+
+[lib]
+name = "sculpt_mcp"
+path = "src/lib.rs"
+
+[dependencies]
+sculpt-ops = { path = "../ops" }

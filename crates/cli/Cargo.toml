@@ -1,0 +1,15 @@
+[package]
+name = "sculpt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line interface for ai-sculpt."
+
+[[bin]]
+name = "sculpt"
+path = "src/main.rs"
+
+[dependencies]
+sculpt-sdf = { path = "../sdf" }
+glam = "0.30"
+clap = { version = "4", features = ["derive"] }

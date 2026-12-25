@@ -1,0 +1,13 @@
+[package]
+name = "sculpt-measure"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only measurements and metrics over the sculpt SDF field."
+
+[lib]
+name = "sculpt_measure"
+path = "src/lib.rs"
+
+[dependencies]
+sculpt-sdf = { path = "../sdf" }

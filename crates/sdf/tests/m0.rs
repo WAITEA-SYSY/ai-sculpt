@@ -1,0 +1,219 @@
+//! M0 acceptance tests: field accuracy, gradient, DC meshing, analytic volumes, determinism.
+
+use std::f32::consts::PI;
+
+use glam::{IVec3, Vec3};
+use sculpt_sdf::{Grid, Primitive};
+
+fn sphere_grid(h: f32, radius: f32) -> Grid {
+    let mut g = Grid::new(h, 4.0);
+    g.add_primitive(&Primitive::sphere(Vec3::ZERO, radius));
+    g
+}
+
+fn rel_err(got: f32, exact: f32) -> f32 {
+    (got - exact).abs() / exact.abs()
+}
+
+#[test]
+fn sphere_field_accuracy_and_signs() {
+    let h = 0.25f32;
+    let r = 10.0f32;
+    let g = sphere_grid(h, r);
+    let stats = g.stats();
+    assert!(stats.band_blocks > 0, "expected band blocks");
+    assert!(stats.solid_blocks > 0, "expected solid interior blocks");
+
+    // Deep inside is clamped negative; far outside is positive.
+    let center = g.sample_cell(IVec3::ZERO);
+    assert!(center < 0.0);
+    assert!((center + 4.0 * h).abs() < 1e-5, "center should be clamped to -band*h, got {center}");
+    let outside = g.sample_cell(IVec3::new(400, 0, 0));
+    assert!(outside > 0.0);
+    assert!((outside - 4.0 * h).abs() < 1e-5);
+
+    // Lattice points inside the band must match the analytic sphere within encoding error.
+    let mut checked = 0usize;
+    let mut max_err = 0.0f32;
+    let lim = (r / h).ceil() as i32 + 3;
+    for z in -lim..=lim {
+        for y in -lim..=lim {
+            for x in -lim..=lim {
+                let p = Vec3::new(x as f32, y as f32, z as f32) * h;
+                let exact = p.length() - r;
+                if exact.abs() <= 0.75 * 4.0 * h {
+                    let got = g.sample_cell(IVec3::new(x, y, z));
+                    max_err = max_err.max((got - exact).abs());
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 1000, "too few band samples checked: {checked}");
+    // Encoding resolution is band/32767 cells; allow a small trilinear-free margin.
+    let tolerance = 4.0 / 32767.0 * h * 1.5;
+    assert!(max_err <= tolerance, "max band error {max_err} > {tolerance}");
+}
+
+#[test]
+fn sphere_gradient_is_unit_length_in_band() {
+    let h = 0.25f32;
+    let r = 10.0f32;
+    let g = sphere_grid(h, r);
+    let mut worst = 0.0f32;
+    let mut count = 0usize;
+
+    // Fibonacci directions, offsets along the normal well inside the stored band.
+    let n = 64;
+    for i in 0..n {
+        let t = (i as f32 + 0.5) / n as f32;
+        let y = 1.0 - 2.0 * t;
+        let rad = (1.0 - y * y).sqrt();
+        let theta = i as f32 * 2.399_963;
+        let dir = Vec3::new(theta.cos() * rad, y, theta.sin() * rad).normalize();
+        for off in [-0.5f32, -0.25, 0.0, 0.25, 0.5] {
+            let p = dir * (r + off);
+            let len = g.gradient(p).length();
+            worst = worst.max((len - 1.0).abs());
+            count += 1;
+        }
+    }
+    assert!(count == 320);
+    assert!(worst < 0.05, "worst | |grad|-1 | = {worst}");
+}
+
+#[test]
+fn sphere_mesh_is_watertight_and_accurate() {
+    let h = 0.25f32;
+    let r = 10.0f32;
+    let g = sphere_grid(h, r);
+    let mesh = g.extract_mesh();
+    assert!(!mesh.triangles.is_empty());
+    assert!(mesh.is_watertight(), "sphere mesh is not watertight");
+
+    let exact_v = 4.0 / 3.0 * PI * r * r * r;
+    let exact_a = 4.0 * PI * r * r;
+    let v = mesh.volume();
+    let a = mesh.surface_area();
+    assert!(v > 0.0, "mesh orientation is inverted (negative volume {v})");
+    assert!(rel_err(v, exact_v) < 0.003, "volume {v} vs exact {exact_v} (rel {})", rel_err(v, exact_v));
+    assert!(rel_err(a, exact_a) < 0.003, "area {a} vs exact {exact_a} (rel {})", rel_err(a, exact_a));
+
+    let b = mesh.bounds().unwrap();
+    for axis in [b.min.x, b.min.y, b.min.z] {
+        assert!((axis + r).abs() < 0.1, "min bound {axis} too far from -{r}");
+    }
+    for axis in [b.max.x, b.max.y, b.max.z] {
+        assert!((axis - r).abs() < 0.1, "max bound {axis} too far from {r}");
+    }
+}
+
+#[test]
+fn capsule_mesh_metrics() {
+    let h = 0.25f32;
+    let r = 5.0f32;
+    let len = 20.0f32;
+    let mut g = Grid::new(h, 4.0);
+    g.add_primitive(&Primitive::capsule(
+        Vec3::new(0.0, 0.0, -len * 0.5),
+        Vec3::new(0.0, 0.0, len * 0.5),
+        r,
+    ));
+    let mesh = g.extract_mesh();
+    assert!(mesh.is_watertight(), "capsule mesh is not watertight");
+
+    let exact_v = PI * r * r * len + 4.0 / 3.0 * PI * r * r * r;
+    let exact_a = 2.0 * PI * r * len + 4.0 * PI * r * r;
+    let v = mesh.volume();
+    let a = mesh.surface_area();
+    assert!(v > 0.0);
+    assert!(rel_err(v, exact_v) < 0.005, "capsule volume {v} vs {exact_v} (rel {})", rel_err(v, exact_v));
+    assert!(rel_err(a, exact_a) < 0.005, "capsule area {a} vs {exact_a} (rel {})", rel_err(a, exact_a));
+
+    // Probe along the axis: inside until z = len/2 + r.
+    let inside = g.sample(Vec3::new(0.0, 0.0, len * 0.5 + r - 1.0));
+    let outside = g.sample(Vec3::new(0.0, 0.0, len * 0.5 + r + 1.0));
+    assert!(inside < 0.0, "probe inside capsule: {inside}");
+    assert!(outside > 0.0, "probe outside capsule: {outside}");
+}
+
+#[test]
+fn box_mesh_metrics() {
+    let h = 0.25f32;
+    let he = Vec3::new(8.0, 5.0, 3.0);
+    let mut g = Grid::new(h, 4.0);
+    g.add_primitive(&Primitive::boxy(Vec3::ZERO, he));
+    let mesh = g.extract_mesh();
+    assert!(mesh.is_watertight(), "box mesh is not watertight");
+
+    let exact_v = 8.0 * he.x * he.y * he.z;
+    let exact_a = 8.0 * (he.x * he.y + he.x * he.z + he.y * he.z);
+    let v = mesh.volume();
+    let a = mesh.surface_area();
+    assert!(v > 0.0);
+    assert!(rel_err(v, exact_v) < 0.02, "box volume {v} vs {exact_v} (rel {})", rel_err(v, exact_v));
+    assert!(rel_err(a, exact_a) < 0.02, "box area {a} vs {exact_a} (rel {})", rel_err(a, exact_a));
+}
+
+#[test]
+fn ellipsoid_zero_set_and_volume() {
+    let h = 0.25f32;
+    let radii = Vec3::new(10.0, 6.0, 4.0);
+    let mut g = Grid::new(h, 4.0);
+    g.add_primitive(&Primitive::ellipsoid(Vec3::ZERO, radii));
+    let mesh = g.extract_mesh();
+    assert!(mesh.is_watertight(), "ellipsoid mesh is not watertight");
+
+    // All vertices should sit near the analytic ellipsoid surface.
+    let mut worst = 0.0f32;
+    for p in &mesh.positions {
+        let q = *p / radii;
+        let value = q.length() - 1.0;
+        worst = worst.max(value.abs());
+    }
+    assert!(worst < 0.03, "ellipsoid surface mismatch {worst}");
+
+    let exact_v = 4.0 / 3.0 * PI * radii.x * radii.y * radii.z;
+    let v = mesh.volume();
+    assert!(v > 0.0);
+    assert!(rel_err(v, exact_v) < 0.01, "ellipsoid volume {v} vs {exact_v} (rel {})", rel_err(v, exact_v));
+}
+
+#[test]
+fn deterministic_rebuild_and_mesh() {
+    let h = 0.25f32;
+    let build = || {
+        let mut g = Grid::new(h, 4.0);
+        g.add_primitive(&Primitive::sphere(Vec3::new(1.0, -2.0, 0.5), 7.0));
+        g.add_primitive(&Primitive::capsule(
+            Vec3::new(-5.0, 0.0, 0.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            2.5,
+        ));
+        g
+    };
+    let g1 = build();
+    let g2 = build();
+    assert_eq!(g1.stats(), g2.stats());
+    let m1 = g1.extract_mesh();
+    let m2 = g2.extract_mesh();
+    assert_eq!(m1.positions, m2.positions, "vertex positions differ between runs");
+    assert_eq!(m1.triangles, m2.triangles, "triangles differ between runs");
+    assert!(m1.is_watertight());
+    assert!(m1.volume() > 0.0);
+}
+
+#[test]
+fn union_of_two_spheres_has_expected_volume_bounds() {
+    // Two disjoint spheres: volume is the sum of the parts.
+    let h = 0.25f32;
+    let r = 4.0f32;
+    let mut g = Grid::new(h, 4.0);
+    g.add_primitive(&Primitive::sphere(Vec3::new(-8.0, 0.0, 0.0), r));
+    g.add_primitive(&Primitive::sphere(Vec3::new(8.0, 0.0, 0.0), r));
+    let mesh = g.extract_mesh();
+    // Disjoint closed surfaces in one mesh: every edge appears twice, so it is still edge-watertight.
+    assert!(mesh.is_watertight());
+    let exact_v = 2.0 * 4.0 / 3.0 * PI * r * r * r;
+    assert!(rel_err(mesh.volume(), exact_v) < 0.005, "volume {} vs {}", mesh.volume(), exact_v);
+}

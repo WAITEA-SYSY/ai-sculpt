@@ -1,0 +1,15 @@
+[package]
+name = "sculpt-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Document, COW revisions, typed command registry and criteria for ai-sculpt."
+
+[lib]
+name = "sculpt_ops"
+path = "src/lib.rs"
+
+[dependencies]
+sculpt-sdf = { path = "../sdf" }
+sculpt-measure = { path = "../measure" }
+sculpt-refs = { path = "../refs" }

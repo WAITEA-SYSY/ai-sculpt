@@ -1,0 +1,14 @@
+[package]
+name = "sculpt-refs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference images, landmarks and silhouette fitting for ai-sculpt."
+
+[lib]
+name = "sculpt_refs"
+path = "src/lib.rs"
+
+[dependencies]
+sculpt-sdf = { path = "../sdf" }
+sculpt-measure = { path = "../measure" }
