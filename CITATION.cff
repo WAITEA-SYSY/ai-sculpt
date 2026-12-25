@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "ai-sculpt: deterministic SDF 3D sculpting MCP server for LLM agents"
+message: "If you use or refer to this software, please cite it as below."
+type: software
+version: 0.1.0
+date-released: 2026-12-25
+license: MIT
+authors:
+  - name: "ai-sculpt contributors (WAITEA-SYSY)"
+repository-code: "https://github.com/WAITEA-SYSY/ai-sculpt"
+keywords:
+  - rust
+  - mcp
+  - sdf
+  - 3d-sculpting
+  - llm-agents
+  - computational-geometry
+  - mesh-generation
+abstract: >-
+  Deterministic 3D sculpting for LLM agents over the Model Context Protocol:
+  sparse narrow-band SDF field, Dual Contouring meshing, copy-on-write
+  revisions with rollback, measurements (probe, raycast, slice, mass
+  properties, thickness, symmetry), acceptance criteria with PASS/FAIL,
+  reference silhouettes, landmarks and silhouette-based fitting.

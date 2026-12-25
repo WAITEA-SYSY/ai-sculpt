@@ -1,0 +1,54 @@
+ai-sculpt — authorship, provenance and prior-art notice
+======================================================
+
+Copyright (c) 2026 ai-sculpt contributors (GitHub: WAITEA-SYSY)
+License: MIT (see LICENSE) for the commits published on GitHub up to and
+including tag v0.1.0.
+
+1. Authorship
+------------
+The program ai-sculpt (the Rust workspace in this repository: crates/sdf,
+crates/measure, crates/refs, crates/render, crates/ops, crates/mcp, crates/cli)
+was written from scratch in December 2026. The git history of this repository
+records the development step by step (initial commit da96468, M0).
+
+2. First public disclosure
+--------------------------
+First public disclosure of the source code and of the techniques described
+below: 2026-12-25, when the repository was published at
+https://github.com/WAITEA-SYSY/ai-sculpt (tag v0.1.0).
+
+3. Technical contributions disclosed in this repository (prior art as of
+   2026-12-25)
+---------------------------------------------------------------------------
+For the purpose of establishing the state of the art and the date of
+disclosure, the authors note the following original implementation points:
+
+  a. Sparse narrow-band SDF grid (16^3 blocks, i16 codes, band half-width B
+     cells) with copy-on-write revisions (im::HashMap + Arc per block) forming
+     a revision DAG: every edit appends a revision, rollback appends a child
+     that shares all unchanged blocks, branches are created by checkout.
+  b. Dual Contouring meshing that keeps the mesh watertight on ambiguous
+     (checkerboard) cube faces by inserting a separate zero-contour arc vertex
+     per face arc and fan-triangulating from the arc vertex.
+  c. Acceptance-criteria gated editing loop for an LLM/MCP agent: typed tools
+     with JSON Schema, mutating tools never report PASS; a separate criteria
+     engine (criteria_check) computes metrics and is the single source of
+     PASS/FAIL; failures are handled by rollback to an earlier revision.
+  d. Revision diff metrics: cell-centre occupancy integral for IoU and volume
+     delta, plus exact surface-to-surface distances by uniform-grid nearest
+     triangle queries (SurfaceIndex ring search) between revision meshes.
+  e. Reference silhouette fitting: global 6-parameter morph search
+     (translation + anisotropic scale) evaluated by cell-centre projection of
+     the SDF model, followed by contour refinement that inflates/deflates the
+     largest missing/excess silhouette blobs with re-evaluation per iteration.
+  f. Three-dimensional landmark targets from 2D landmark pairs in two views
+     (closest points of the two viewing lines) and landmark error measured as
+     distance from the target to the model surface.
+  g. Fast-sweeping redistance with gradient-magnitude seeding
+     (|phi| / (h |grad phi|)) and axis-crossing fallback in an ROI; local
+     domain-warp edits (anisotropic scale + translation, twist/taper/bend,
+     grab) with conservative ROI margins.
+
+This NOTICE is a dated record of authorship and a defensive publication of
+the techniques implemented here. It does not replace legal advice.
