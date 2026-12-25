@@ -1,4 +1,4 @@
-//! `sculpt-ops` — document layer for ai-sculpt.
+//! `sculpt-ops` вЂ” document layer for ai-sculpt.
 //!
 //! * [`Document`] keeps the revision DAG: every commit appends a child of the
 //!   current revision, [`Document::rollback`] and [`Document::checkout`] never
@@ -13,10 +13,12 @@
 pub mod criteria;
 pub mod diff;
 pub mod doc;
+pub mod registry;
 
 pub use criteria::{CheckResult, CmpOp, Criterion, criteria_check, criteria_set};
 pub use diff::{DeltaSummary, DiffSummary, changed_region, delta_summary, diff_grids, diff_revs};
 pub use doc::{Document, HistoryEntry, OpRecord, RevId, Revision, now_ms};
+pub use registry::{Response, Session, ToolError, ToolInfo, ToolKind, dispatch, list_tools};
 pub use sculpt_measure::SurfaceIndex;
 
 /// Errors returned by document-level operations.

@@ -87,6 +87,21 @@ impl Document {
         }
     }
 
+    /// Creates a document whose revision 0 already holds `grid`.
+    pub fn from_grid(grid: Grid) -> Self {
+        Self {
+            revs: vec![Revision {
+                id: 0,
+                parent: None,
+                op: OpRecord::new("init", "загруженное состояние"),
+                grid,
+                created_ms: now_ms(),
+            }],
+            current: 0,
+            criteria: Vec::new(),
+        }
+    }
+
     /// Id of the current revision.
     pub fn current_id(&self) -> RevId {
         self.current

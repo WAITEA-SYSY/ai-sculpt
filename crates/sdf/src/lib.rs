@@ -13,6 +13,7 @@ pub mod block;
 pub mod csg;
 pub mod edit;
 pub mod export;
+pub mod field_io;
 pub mod grid;
 pub mod mesh;
 pub mod primitive;

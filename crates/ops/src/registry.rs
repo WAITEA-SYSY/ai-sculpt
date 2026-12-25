@@ -1,0 +1,1799 @@
+//! Typed command registry: JSON args (serde + JSON Schema via schemars),
+//! annotations (read-only / mutating), dispatch to a [`Session`] and compact
+//! responses `{ok, rev, data, summary}` / `{ok:false, error:{code,message}}`.
+
+use std::path::PathBuf;
+
+use glam::Vec3;
+use schemars::JsonSchema;
+use sculpt_measure as m;
+use sculpt_sdf::{
+    Aabb, Combine, DeformKind, Grid, Primitive, SdfError, Selector, StrokeKind, export, field_io,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::criteria::{CheckResult, Criterion, criteria_check, criteria_set};
+use crate::diff::diff_revs;
+use crate::{Document, RevId};
+
+// ---------------------------------------------------------------------------
+// Response types
+// ---------------------------------------------------------------------------
+
+/// Tool kind: read-only tools never change the document; mutating tools
+/// append a new revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    ReadOnly,
+    /// Appends a revision.
+    Mutating,
+    /// Changes document state (e.g. criteria) without a revision.
+    StateMutating,
+}
+
+/// Tool description for `tools/list`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ToolInfo {
+    pub name: String,
+    pub description: String,
+    pub kind: ToolKind,
+    /// True if the edit can be undone by `rollback` to the previous revision.
+    pub undoable: bool,
+    pub input_schema: Value,
+}
+
+/// Structured tool error.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolError {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+impl ToolError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            details: None,
+        }
+    }
+}
+
+/// Registry response: `{ok:true, rev, data, summary}` or `{ok:false, rev?, error}`.
+#[derive(Clone, Debug, Serialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rev: Option<RevId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ToolError>,
+}
+
+impl Response {
+    fn ok(rev: RevId, data: Value, summary: String) -> Self {
+        Self {
+            ok: true,
+            rev: Some(rev),
+            data: Some(data),
+            summary: Some(summary),
+            error: None,
+        }
+    }
+
+    fn err(rev: Option<RevId>, error: ToolError) -> Self {
+        Self {
+            ok: false,
+            rev,
+            data: None,
+            summary: None,
+            error: Some(error),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+/// One editing session: the document plus the directory where artifacts
+/// (slice PNG/SVG) are written.
+pub struct Session {
+    pub doc: Document,
+    pub out_dir: PathBuf,
+    next_artifact: u32,
+}
+
+impl Session {
+    pub fn new(h: f32, band_cells: f32, out_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            doc: Document::new(h, band_cells),
+            out_dir: out_dir.into(),
+            next_artifact: 0,
+        }
+    }
+
+    pub fn from_document(doc: Document, out_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            doc,
+            out_dir: out_dir.into(),
+            next_artifact: 0,
+        }
+    }
+
+    /// Writes artifact bytes into the output directory and returns a
+    /// forward-slash path.
+    fn save_artifact(&mut self, ext: &str, bytes: &[u8]) -> Result<String, ToolError> {
+        std::fs::create_dir_all(&self.out_dir).map_err(|e| {
+            ToolError::new(
+                "IO",
+                format!("не удалось создать каталог {}: {e}", self.out_dir.display()),
+            )
+        })?;
+        self.next_artifact += 1;
+        let path = self
+            .out_dir
+            .join(format!("artifact_{:04}.{ext}", self.next_artifact));
+        std::fs::write(&path, bytes).map_err(|e| {
+            ToolError::new("IO", format!("не удалось записать {}: {e}", path.display()))
+        })?;
+        Ok(path.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument types
+// ---------------------------------------------------------------------------
+
+type P3 = [f32; 3];
+
+fn vec3(p: P3) -> Vec3 {
+    Vec3::new(p[0], p[1], p[2])
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SphereSel {
+    /// Center [x, y, z] in mm.
+    pub center: P3,
+    /// Radius in mm.
+    pub radius_mm: f32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct AabbSel {
+    /// Minimum corner [x, y, z] in mm.
+    pub min: P3,
+    /// Maximum corner [x, y, z] in mm.
+    pub max: P3,
+}
+
+/// Area selection. Omit for the whole model (`all`). Exactly one of `all`,
+/// `region`, `sphere`, `aabb` should be given.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SelectorArg {
+    /// Select the whole model.
+    #[serde(default)]
+    pub all: Option<bool>,
+    /// Region name (includes its child regions).
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Sphere around a point.
+    #[serde(default)]
+    pub sphere: Option<SphereSel>,
+    /// Axis-aligned box.
+    #[serde(default)]
+    pub aabb: Option<AabbSel>,
+}
+
+impl SelectorArg {
+    fn resolve(&self, grid: &Grid) -> Result<Selector, ToolError> {
+        let mut chosen: Vec<Selector> = Vec::new();
+        if self.all == Some(true) {
+            chosen.push(Selector::All);
+        }
+        if let Some(name) = &self.region {
+            let r = grid
+                .region_by_name(name)
+                .ok_or_else(|| ToolError::new("NOT_FOUND", format!("регион «{name}» не найден")))?;
+            chosen.push(Selector::Region { id: r.id });
+        }
+        if let Some(sp) = &self.sphere {
+            if !sp.radius_mm.is_finite() || sp.radius_mm <= 0.0 {
+                return Err(ToolError::new("INVALID_ARGS", "radius_mm должен быть > 0"));
+            }
+            chosen.push(Selector::Sphere {
+                center: vec3(sp.center),
+                radius: sp.radius_mm,
+            });
+        }
+        if let Some(ab) = &self.aabb {
+            chosen.push(Selector::Aabb {
+                min: vec3(ab.min),
+                max: vec3(ab.max),
+            });
+        }
+        match chosen.len() {
+            0 => Ok(Selector::All),
+            1 => Ok(chosen.pop().unwrap()),
+            _ => Err(ToolError::new(
+                "INVALID_ARGS",
+                "selector должен задавать ровно один вариант: all, region, sphere или aabb",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct EmptyArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HistoryArgs {
+    /// Maximum number of entries, 1..=20 (newest first).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DiffRevsArgs {
+    /// First revision id.
+    pub a: u32,
+    /// Second revision id.
+    pub b: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProbeArgs {
+    /// Point [x, y, z] in mm.
+    pub point: P3,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RaycastArgs {
+    /// Ray origin [x, y, z] in mm.
+    pub origin: P3,
+    /// Ray direction (need not be normalized).
+    pub dir: P3,
+    /// Maximum distance in mm; 0 or omitted = up to the model bounds.
+    #[serde(default)]
+    pub max_mm: Option<f32>,
+    /// "first" (default), "last" or "all".
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProjectArgs {
+    /// Point [x, y, z] in mm.
+    pub point: P3,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SliceArgs {
+    /// A point on the cutting plane [x, y, z] in mm (default origin).
+    #[serde(default)]
+    pub plane_origin: Option<P3>,
+    /// Plane normal (default +Z).
+    #[serde(default)]
+    pub plane_normal: Option<P3>,
+    /// Side of the square view in mm; omit to cover the model.
+    #[serde(default)]
+    pub extent_mm: Option<f32>,
+    /// Raster scale of the PNG in pixels per mm (default 4, max 32).
+    #[serde(default)]
+    pub px_per_mm: Option<f32>,
+    /// "png" (default), "svg" or "both".
+    #[serde(default)]
+    pub want: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ThicknessAtArgs {
+    /// Point near the surface [x, y, z] in mm.
+    pub point: P3,
+    /// Optional alternative ray directions (flipped inward when needed).
+    #[serde(default)]
+    pub dirs: Option<Vec<P3>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ThicknessReportArgs {
+    /// Surface samples to probe (default: whole model).
+    #[serde(default)]
+    pub selector: Option<SelectorArg>,
+    /// Maximum number of samples (default 5000, strided).
+    #[serde(default)]
+    pub samples: Option<usize>,
+    /// Thickness threshold in mm for `below_min_cells` (default 1.0).
+    #[serde(default)]
+    pub min_mm: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SymmetryArgs {
+    /// Mirror plane axis: 0 (YZ), 1 (XZ) or 2 (XY).
+    pub axis: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CriteriaSetArgs {
+    /// Acceptance criteria.
+    pub items: Vec<Criterion>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddPrimitiveArgs {
+    /// "sphere", "ellipsoid", "capsule" or "box".
+    pub kind: String,
+    /// Center [x, y, z] in mm for sphere/ellipsoid/box.
+    #[serde(default)]
+    pub center: Option<P3>,
+    /// Radius in mm for sphere or capsule.
+    #[serde(default)]
+    pub radius_mm: Option<f32>,
+    /// Radii [rx, ry, rz] in mm for ellipsoid.
+    #[serde(default)]
+    pub radii_mm: Option<P3>,
+    /// Half extents [hx, hy, hz] in mm for box.
+    #[serde(default)]
+    pub half_extents_mm: Option<P3>,
+    /// Capsule start [x, y, z] in mm.
+    #[serde(default)]
+    pub a: Option<P3>,
+    /// Capsule end [x, y, z] in mm.
+    #[serde(default)]
+    pub b: Option<P3>,
+    /// "union" (default), "smooth_union", "subtract" or "intersect".
+    #[serde(default)]
+    pub combine: Option<String>,
+    /// Blend width for smooth_union, mm (clamped to the band).
+    #[serde(default)]
+    pub blend_mm: Option<f32>,
+    /// Existing region name for the newly created geometry.
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InflateArgs {
+    /// Area to inflate.
+    #[serde(default)]
+    pub selector: SelectorArg,
+    /// Distance in mm (negative deflates).
+    pub amount_mm: f32,
+    /// Falloff width in mm (0 = hard edge).
+    #[serde(default)]
+    pub falloff_mm: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SmoothArgs {
+    /// Area to smooth.
+    #[serde(default)]
+    pub selector: SelectorArg,
+    /// Diffusion strength 0..0.49 (default 0.35).
+    #[serde(default)]
+    pub strength: Option<f32>,
+    /// Number of iterations, 1..=10 (default 2).
+    #[serde(default)]
+    pub iterations: Option<usize>,
+    /// Falloff width in mm (default 0).
+    #[serde(default)]
+    pub falloff_mm: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StrokeArgs {
+    /// "inflate", "crease", "pinch" or "flatten".
+    pub kind: String,
+    /// Path along the surface: at least one point [x, y, z] in mm.
+    pub path: Vec<P3>,
+    /// Influence radius in mm.
+    pub radius_mm: f32,
+    /// Strength in mm (sign depends on the kind).
+    pub amount_mm: f32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GrabArgs {
+    /// Area affected (falloff still applies).
+    #[serde(default)]
+    pub selector: SelectorArg,
+    /// Surface point to pull from [x, y, z] in mm.
+    pub from: P3,
+    /// Destination point [x, y, z] in mm.
+    pub to: P3,
+    /// Sphere of influence radius in mm.
+    pub falloff_mm: f32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WarpArgs {
+    /// Area to transform.
+    #[serde(default)]
+    pub selector: SelectorArg,
+    /// Pivot for rotation and scale [x, y, z] in mm (default origin).
+    #[serde(default)]
+    pub pivot: Option<P3>,
+    /// Translation in mm.
+    #[serde(default)]
+    pub translate_mm: Option<P3>,
+    /// Rotation in degrees around X, Y, Z (applied X then Y then Z).
+    #[serde(default)]
+    pub rotate_deg: Option<P3>,
+    /// Uniform scale (default 1.0).
+    #[serde(default)]
+    pub scale: Option<f32>,
+    /// Falloff width in mm (default 0 = whole selector moves rigidly).
+    #[serde(default)]
+    pub falloff_mm: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeformArgs {
+    /// "bend", "twist" or "taper".
+    pub kind: String,
+    /// Area to deform.
+    #[serde(default)]
+    pub selector: SelectorArg,
+    /// Deformation axis [x, y, z].
+    pub axis: P3,
+    /// Twist: radians per mm; taper/bend: 1/mm.
+    pub amount: f32,
+    /// Falloff width in mm (default 0).
+    #[serde(default)]
+    pub falloff_mm: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SymmetrizeArgs {
+    /// Mirror plane axis: 0 (YZ), 1 (XZ) or 2 (XY).
+    pub axis: u32,
+    /// +1 (default): keep the positive half and mirror it; -1: keep the
+    /// negative half; 0: union both halves.
+    #[serde(default)]
+    pub keep: Option<i8>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssignRegionArgs {
+    /// Area to label.
+    #[serde(default)]
+    pub selector: SelectorArg,
+    /// Region name; created if missing.
+    pub name: String,
+    /// Parent region name (optional).
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LockRegionArgs {
+    /// Region name.
+    pub name: String,
+    /// True to lock, false to unlock.
+    pub locked: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RollbackArgs {
+    /// Revision to restore.
+    pub rev: u32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExportMeshArgs {
+    /// Output path (relative paths are resolved against the working directory).
+    pub path: String,
+    /// "stl" or "obj"; omitted = from the file extension.
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExportFieldArgs {
+    /// Output path for the binary field snapshot.
+    pub path: String,
+}
+
+// ---------------------------------------------------------------------------
+// Tool table
+// ---------------------------------------------------------------------------
+
+struct ToolDef {
+    name: &'static str,
+    description: &'static str,
+    kind: ToolKind,
+    undoable: bool,
+    schema: fn() -> Value,
+}
+
+fn schema_of<T: JsonSchema>() -> Value {
+    serde_json::to_value(schemars::schema_for!(T)).unwrap_or(Value::Null)
+}
+
+fn tool_defs() -> Vec<ToolDef> {
+    use ToolKind::*;
+    vec![
+        ToolDef {
+            name: "get_state",
+            description: "State of the current revision: rev, cell size, bounds, block counts, memory, regions with volumes, criteria count.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<EmptyArgs>,
+        },
+        ToolDef {
+            name: "history",
+            description: "Lineage of the current revision, newest first (limit default 10, max 20).",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<HistoryArgs>,
+        },
+        ToolDef {
+            name: "diff_revs",
+            description: "Compare two revisions: IoU, volume, surface distances A->B, changed bounds.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<DiffRevsArgs>,
+        },
+        ToolDef {
+            name: "probe",
+            description: "Probe the field at a point: inside, phi_mm, far (outside narrow band), region, locked.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<ProbeArgs>,
+        },
+        ToolDef {
+            name: "raycast",
+            description: "Cast a ray against the model; hits with distance, point, normal, region, entering.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<RaycastArgs>,
+        },
+        ToolDef {
+            name: "project",
+            description: "Closest point on the surface to a point: closest, distance_mm, normal, region.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<ProjectArgs>,
+        },
+        ToolDef {
+            name: "slice",
+            description: "Cut the model with a plane: area, perimeter, loops (with holes), optional PNG and SVG files.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<SliceArgs>,
+        },
+        ToolDef {
+            name: "mass_props",
+            description: "Volume, surface area, centroid, bounds and inertia of the model.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<EmptyArgs>,
+        },
+        ToolDef {
+            name: "thickness_at",
+            description: "Wall thickness at a surface point along the inward normal (or given directions).",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<ThicknessAtArgs>,
+        },
+        ToolDef {
+            name: "thickness_report",
+            description: "Statistical wall thickness over surface samples: min, p05, median, max, below_min_cells.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<ThicknessReportArgs>,
+        },
+        ToolDef {
+            name: "components",
+            description: "Connected solid components: count and per-component volume, centroid, bounds, region.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<EmptyArgs>,
+        },
+        ToolDef {
+            name: "symmetry_error",
+            description: "Mirror symmetry across coord[axis] = 0: IoU, mean/p95 field difference, asymmetric volume.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<SymmetryArgs>,
+        },
+        ToolDef {
+            name: "criteria_set",
+            description: "Replace the acceptance criteria list (name, metric, args?, op: >=|<=|==|within, value).",
+            kind: StateMutating,
+            undoable: false,
+            schema: schema_of::<CriteriaSetArgs>,
+        },
+        ToolDef {
+            name: "criteria_check",
+            description: "Evaluate all criteria against the current revision: value, target, pass, margin.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<EmptyArgs>,
+        },
+        ToolDef {
+            name: "add_primitive",
+            description: "Combine the model with an analytic primitive via union (default), smooth_union, subtract or intersect.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<AddPrimitiveArgs>,
+        },
+        ToolDef {
+            name: "inflate",
+            description: "Move the surface outward (positive amount) or inward (negative) in the selector; hard lock aware.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<InflateArgs>,
+        },
+        ToolDef {
+            name: "smooth",
+            description: "Diffuse the field (Laplacian smoothing) inside the selector.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<SmoothArgs>,
+        },
+        ToolDef {
+            name: "stroke",
+            description: "Sculpting stroke along a path: inflate, crease, pinch or flatten.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<StrokeArgs>,
+        },
+        ToolDef {
+            name: "grab",
+            description: "Pull geometry near `from` towards `to` with a spherical falloff.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<GrabArgs>,
+        },
+        ToolDef {
+            name: "warp",
+            description: "Affine warp of the selector around a pivot: rotate, uniform scale, translate.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<WarpArgs>,
+        },
+        ToolDef {
+            name: "deform",
+            description: "Non-rigid deformation of the selector: bend, twist or taper around an axis.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<DeformArgs>,
+        },
+        ToolDef {
+            name: "symmetrize",
+            description: "Mirror one half of the model onto the other across coord[axis] = 0.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<SymmetrizeArgs>,
+        },
+        ToolDef {
+            name: "assign_region",
+            description: "Label the selector with a region name (created under parent if new).",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<AssignRegionArgs>,
+        },
+        ToolDef {
+            name: "lock_region",
+            description: "Lock or unlock a region: locked regions reject hard edits with LOCKED.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<LockRegionArgs>,
+        },
+        ToolDef {
+            name: "rollback",
+            description: "Restore the state of an earlier revision by appending a new revision.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<RollbackArgs>,
+        },
+        ToolDef {
+            name: "export_mesh",
+            description: "Export the current mesh to STL or OBJ.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<ExportMeshArgs>,
+        },
+        ToolDef {
+            name: "export_field",
+            description: "Save the current field snapshot (binary .field file).",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<ExportFieldArgs>,
+        },
+    ]
+}
+
+/// All registered tools with their JSON Schema.
+pub fn list_tools() -> Vec<ToolInfo> {
+    tool_defs()
+        .into_iter()
+        .map(|d| ToolInfo {
+            name: d.name.to_string(),
+            description: d.description.to_string(),
+            kind: d.kind,
+            undoable: d.undoable,
+            input_schema: (d.schema)(),
+        })
+        .collect()
+}
+
+fn kind_of(name: &str) -> Option<ToolKind> {
+    tool_defs().iter().find(|d| d.name == name).map(|d| d.kind)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+fn parse<T: DeserializeOwned + JsonSchema>(args: Value) -> Result<T, ToolError> {
+    let v = if args.is_null() { json!({}) } else { args };
+    serde_json::from_value(v)
+        .map_err(|e| ToolError::new("INVALID_ARGS", format!("неверные аргументы: {e}")))
+}
+
+fn map_sdf_err(e: SdfError) -> ToolError {
+    match e {
+        SdfError::Locked { op, region } => ToolError::new(
+            "LOCKED",
+            format!("регион «{region}» заперт: операция {op} запрещена"),
+        ),
+        SdfError::RegionNotFound(name) => {
+            ToolError::new("NOT_FOUND", format!("регион «{name}» не найден"))
+        }
+    }
+}
+
+enum Outcome {
+    Observed {
+        data: Value,
+        summary: String,
+    },
+    Edited {
+        tool: &'static str,
+        grid: Grid,
+        summary: String,
+        data: Value,
+    },
+}
+
+fn observed(data: Value, summary: String) -> Result<Outcome, ToolError> {
+    Ok(Outcome::Observed { data, summary })
+}
+
+fn edited(
+    tool: &'static str,
+    grid: Grid,
+    data: Value,
+    summary: String,
+) -> Result<Outcome, ToolError> {
+    Ok(Outcome::Edited {
+        tool,
+        grid,
+        summary,
+        data,
+    })
+}
+
+/// Runs one tool call against the session and returns the JSON response.
+pub fn dispatch(session: &mut Session, name: &str, args: Value) -> Response {
+    let Some(kind) = kind_of(name) else {
+        return Response::err(
+            Some(session.doc.current_id()),
+            ToolError::new("UNKNOWN_TOOL", format!("неизвестный инструмент «{name}»")),
+        );
+    };
+    match call(session, name, args) {
+        Ok(Outcome::Observed { data, summary }) => {
+            Response::ok(session.doc.current_id(), data, summary)
+        }
+        Ok(Outcome::Edited {
+            tool,
+            grid,
+            summary,
+            mut data,
+        }) => {
+            debug_assert_eq!(kind, ToolKind::Mutating);
+            let rev = session.doc.commit(tool, summary.clone(), grid);
+            let rec = session.doc.revision(rev).expect("fresh revision");
+            let d = rec.op.delta.unwrap_or(crate::diff::DeltaSummary {
+                volume_mm3: 0.0,
+                volume_delta_mm3: 0.0,
+                iou_prev: 1.0,
+            });
+            let bounds = session.doc.grid().bounds_mm();
+            let delta = json!({
+                "volume_mm3": round(d.volume_mm3, 2),
+                "volume_delta_mm3": round(d.volume_delta_mm3, 2),
+                "iou_prev": round(d.iou_prev, 3),
+                "bounds_mm": aabb_json(bounds, 2),
+            });
+            if let Value::Object(map) = &mut data {
+                map.insert("delta".into(), delta);
+            }
+            let full = format!(
+                "{summary}; объём {:.1} мм³ ({:+.1}), IoU с прошлой {:.3}",
+                d.volume_mm3, d.volume_delta_mm3, d.iou_prev
+            );
+            Response::ok(rev, data, full)
+        }
+        Err(e) => Response::err(Some(session.doc.current_id()), e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rounding helpers
+// ---------------------------------------------------------------------------
+
+fn round(x: f32, digits: i32) -> f64 {
+    let p = 10f64.powi(digits);
+    let v = (x as f64 * p).round() / p;
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn v3_json(v: Vec3, d: i32) -> Value {
+    json!([round(v.x, d), round(v.y, d), round(v.z, d)])
+}
+
+fn aabb_json(a: Option<Aabb>, d: i32) -> Value {
+    match a {
+        Some(a) => json!({"min": v3_json(a.min, d), "max": v3_json(a.max, d)}),
+        None => Value::Null,
+    }
+}
+
+fn fmt3(v: Vec3) -> String {
+    format!("({:.1}, {:.1}, {:.1})", v.x, v.y, v.z)
+}
+
+fn edit_stats_json(st: &sculpt_sdf::EditStats) -> Value {
+    json!({
+        "cells_changed": st.cells_changed,
+        "locked_skipped": st.locked_skipped,
+        "roi_blocks": st.roi_blocks,
+        "changed_blocks": st.changed_blocks,
+    })
+}
+
+fn lock_note(st: &sculpt_sdf::EditStats) -> String {
+    if st.locked_skipped > 0 {
+        format!(", пропущено запертых ячеек: {}", st.locked_skipped)
+    } else {
+        String::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolError> {
+    match name {
+        "get_state" => {
+            let _: EmptyArgs = parse(args)?;
+            let doc = &session.doc;
+            let g = doc.grid();
+            let stats = g.stats();
+            let mp = m::mass_props(g);
+            let bounds = g.bounds_mm();
+            let mem_bytes = stats.band_bytes + stats.solid_bytes;
+            // Region volumes from the component labels.
+            let comps = m::components(g);
+            let mut vols: std::collections::BTreeMap<u16, f64> = std::collections::BTreeMap::new();
+            for c in &comps {
+                *vols.entry(c.region).or_insert(0.0) += c.volume_mm3 as f64;
+            }
+            let regions: Vec<Value> = g
+                .regions
+                .iter()
+                .take(20)
+                .map(|r| {
+                    json!({
+                        "name": r.name,
+                        "parent": r.parent.map(|p| g.regions[p as usize].name.clone()),
+                        "locked": r.locked,
+                        "volume_mm3": round(*vols.get(&r.id).unwrap_or(&0.0) as f32, 1),
+                    })
+                })
+                .collect();
+            let data = json!({
+                "rev": doc.current_id(),
+                "cell_mm": g.h,
+                "band_mm": round(g.band_mm(), 3),
+                "bounds_mm": aabb_json(bounds, 2),
+                "blocks": {"band": stats.band_blocks, "solid": stats.solid_blocks},
+                "memory_mb": round(mem_bytes as f32 / (1024.0 * 1024.0), 3),
+                "triangles": mp.triangles,
+                "volume_mm3": round(mp.volume_mm3, 1),
+                "regions": regions,
+                "criteria_count": doc.criteria.len(),
+            });
+            let summary = format!(
+                "ревизия {}: {} band + {} solid блоков, {} МБ, объём {:.1} мм³, регионов {}, критериев {}",
+                doc.current_id(),
+                stats.band_blocks,
+                stats.solid_blocks,
+                mem_bytes as f32 / (1024.0 * 1024.0),
+                mp.volume_mm3,
+                regions.len(),
+                doc.criteria.len()
+            );
+            observed(data, summary)
+        }
+        "history" => {
+            let a: HistoryArgs = parse(args)?;
+            let limit = a.limit.unwrap_or(10).clamp(1, 20);
+            let hist = session.doc.history(Some(limit));
+            let items: Vec<Value> = hist
+                .iter()
+                .map(|h| {
+                    json!({
+                        "rev": h.rev,
+                        "parent": h.parent,
+                        "tool": h.tool,
+                        "summary": h.summary,
+                        "delta": h.delta.map(|d| json!({
+                            "volume_delta_mm3": round(d.volume_delta_mm3, 1),
+                            "iou_prev": round(d.iou_prev, 3),
+                        })),
+                    })
+                })
+                .collect();
+            let data = json!({"count": items.len(), "items": items});
+            observed(
+                data,
+                format!(
+                    "история: {} записей от ревизии {}",
+                    items.len(),
+                    session.doc.current_id()
+                ),
+            )
+        }
+        "diff_revs" => {
+            let a: DiffRevsArgs = parse(args)?;
+            let d = diff_revs(&session.doc, a.a, a.b)
+                .map_err(|e| ToolError::new("NOT_FOUND", e.to_string()))?;
+            let data = json!({
+                "a": a.a, "b": a.b,
+                "iou": round(d.iou, 4),
+                "volume_a_mm3": round(d.volume_a_mm3, 2),
+                "volume_b_mm3": round(d.volume_b_mm3, 2),
+                "volume_delta_mm3": round(d.volume_delta_mm3, 2),
+                "mean_surface_mm": round(d.mean_surface_mm, 3),
+                "p95_surface_mm": round(d.p95_surface_mm, 3),
+                "max_surface_mm": round(d.max_surface_mm, 3),
+                "changed_blocks": d.changed_blocks,
+                "changed_bounds_mm": aabb_json(d.changed_bounds_mm, 2),
+            });
+            let summary = format!(
+                "ревизии {} → {}: IoU {:.3}, Δобъёма {:+.1} мм³, поверхность A→B: среднее {:.2} мм, p95 {:.2} мм",
+                a.a, a.b, d.iou, d.volume_delta_mm3, d.mean_surface_mm, d.p95_surface_mm
+            );
+            observed(data, summary)
+        }
+        "probe" => {
+            let a: ProbeArgs = parse(args)?;
+            let p = vec3(a.point);
+            let r = m::probe(session.doc.grid(), p);
+            let data = json!({
+                "point": v3_json(p, 2),
+                "inside": r.inside,
+                "phi_mm": round(r.phi_mm, 3),
+                "far": r.far,
+                "region": session.doc.grid().regions.get(r.region as usize).map(|x| x.name.clone()).unwrap_or_default(),
+                "locked": r.locked,
+            });
+            let summary = format!(
+                "точка {}: {}, φ = {:.2} мм{}{}{}",
+                fmt3(p),
+                if r.inside {
+                    "внутри"
+                } else {
+                    "снаружи"
+                },
+                r.phi_mm,
+                if r.far {
+                    " (вне полосы, оценка)"
+                } else {
+                    ""
+                },
+                if r.region != 0 {
+                    format!(", регион «{}»", data["region"].as_str().unwrap_or(""))
+                } else {
+                    String::new()
+                },
+                if r.locked { ", заперто" } else { "" }
+            );
+            observed(data, summary)
+        }
+        "raycast" => {
+            let a: RaycastArgs = parse(args)?;
+            let mode = match a.mode.as_deref().unwrap_or("first") {
+                "first" => m::RayMode::First,
+                "last" => m::RayMode::Last,
+                "all" => m::RayMode::All,
+                other => {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!("mode должен быть first, last или all, получено «{other}»"),
+                    ));
+                }
+            };
+            let hits = m::raycast(
+                session.doc.grid(),
+                vec3(a.origin),
+                vec3(a.dir),
+                a.max_mm.unwrap_or(0.0),
+                mode,
+            );
+            let total = hits.len();
+            let items: Vec<Value> = hits
+                .iter()
+                .take(20)
+                .map(|h| {
+                    json!({
+                        "t_mm": round(h.t_mm, 3),
+                        "point": v3_json(h.point, 2),
+                        "normal": v3_json(h.normal, 3),
+                        "region": session.doc.grid().regions.get(h.region as usize).map(|x| x.name.clone()).unwrap_or_default(),
+                        "entering": h.entering,
+                    })
+                })
+                .collect();
+            let data = json!({"count": total, "truncated": total > 20, "hits": items});
+            let summary = if total == 0 {
+                "луч не попал в поверхность".to_string()
+            } else {
+                format!(
+                    "луч: {} пересечен{}: первое t = {:.2} мм, точка {}, {}",
+                    total,
+                    if total == 1 { "ие" } else { "ий" },
+                    hits[0].t_mm,
+                    fmt3(hits[0].point),
+                    if hits[0].entering {
+                        "вход"
+                    } else {
+                        "выход"
+                    }
+                )
+            };
+            observed(data, summary)
+        }
+        "project" => {
+            let a: ProjectArgs = parse(args)?;
+            let p = vec3(a.point);
+            let r = m::project(session.doc.grid(), p)
+                .ok_or_else(|| ToolError::new("INVALID_STATE", "модель пуста"))?;
+            let data = json!({
+                "closest": v3_json(r.closest, 3),
+                "distance_mm": round(r.distance_mm, 3),
+                "normal": v3_json(r.normal, 4),
+                "region": session.doc.grid().regions.get(r.region as usize).map(|x| x.name.clone()).unwrap_or_default(),
+            });
+            observed(
+                data,
+                format!(
+                    "ближайшая точка поверхности {}, расстояние {:.2} мм",
+                    fmt3(r.closest),
+                    r.distance_mm
+                ),
+            )
+        }
+        "slice" => {
+            let a: SliceArgs = parse(args)?;
+            let origin = a.plane_origin.map(vec3).unwrap_or(Vec3::ZERO);
+            let normal = a.plane_normal.map(vec3).unwrap_or(Vec3::Z);
+            let want = a.want.as_deref().unwrap_or("png");
+            let (want_png, want_svg) = match want {
+                "png" => (true, false),
+                "svg" => (false, true),
+                "both" => (true, true),
+                other => {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!("want должен быть png, svg или both, получено «{other}»"),
+                    ));
+                }
+            };
+            let mut spec = m::SliceSpec::new(origin, normal);
+            spec.extent_mm = a.extent_mm;
+            spec.px_per_mm = a.px_per_mm.unwrap_or(4.0).clamp(0.25, 32.0);
+            spec.want_png = want_png;
+            spec.want_svg = want_svg;
+            let res = m::slice(session.doc.grid(), &spec)
+                .map_err(|e| ToolError::new("INVALID_ARGS", e.to_string()))?;
+            let mut png_path: Option<String> = None;
+            let mut svg_path: Option<String> = None;
+            if let Some(bytes) = &res.png {
+                png_path = Some(session.save_artifact("png", bytes)?);
+            }
+            if let Some(text) = &res.svg {
+                svg_path = Some(session.save_artifact("svg", text.as_bytes())?);
+            }
+            let loops: Vec<Value> = res
+                .loops
+                .iter()
+                .take(20)
+                .map(|l| {
+                    json!({
+                        "area_mm2": round(l.area_mm2, 2),
+                        "perimeter_mm": round(l.perimeter_mm, 2),
+                        "holes": l.holes,
+                    })
+                })
+                .collect();
+            let mut data = json!({
+                "area_mm2": round(res.area_mm2, 2),
+                "perimeter_mm": round(res.perimeter_mm, 2),
+                "loops": loops,
+                "loops_total": res.loops.len(),
+                "hole_count": res.hole_count,
+                "bounds_mm": aabb_json(res.bounds_mm, 2),
+                "view_mm": round(res.view.side_mm, 2),
+            });
+            if let Some(p) = &png_path {
+                data["png_path"] = json!(p);
+            }
+            if let Some(p) = &svg_path {
+                data["svg_path"] = json!(p);
+            }
+            if let Some((w, h)) = res.image_px {
+                data["image_px"] = json!([w, h]);
+            }
+            let files = match (&png_path, &svg_path) {
+                (Some(p), Some(s)) => format!(", файлы: {p}, {s}"),
+                (Some(p), None) => format!(", файл: {p}"),
+                (None, Some(s)) => format!(", файл: {s}"),
+                (None, None) => String::new(),
+            };
+            let summary = format!(
+                "срез: площадь {:.1} мм², периметр {:.1} мм, контуров {}{}{}",
+                res.area_mm2,
+                res.perimeter_mm,
+                res.loops.len(),
+                if res.hole_count > 0 {
+                    format!(" (+{} дыр)", res.hole_count)
+                } else {
+                    String::new()
+                },
+                files
+            );
+            observed(data, summary)
+        }
+        "mass_props" => {
+            let _: EmptyArgs = parse(args)?;
+            let mp = m::mass_props(session.doc.grid());
+            let [ixx, iyy, izz, ixy, ixz, iyz] = mp.inertia;
+            let data = json!({
+                "volume_mm3": round(mp.volume_mm3, 2),
+                "surface_area_mm2": round(mp.surface_area_mm2, 2),
+                "centroid": v3_json(mp.centroid, 3),
+                "bounds": aabb_json(mp.bounds, 3),
+                "inertia": [round(ixx, 1), round(iyy, 1), round(izz, 1), round(ixy, 1), round(ixz, 1), round(iyz, 1)],
+                "triangles": mp.triangles,
+            });
+            let summary = format!(
+                "объём {:.1} мм³, площадь {:.1} мм², центр {}, габарит {}",
+                mp.volume_mm3,
+                mp.surface_area_mm2,
+                fmt3(mp.centroid),
+                mp.bounds
+                    .map(|b| format!("{}..{}", fmt3(b.min), fmt3(b.max)))
+                    .unwrap_or_else(|| "нет".into())
+            );
+            observed(data, summary)
+        }
+        "thickness_at" => {
+            let a: ThicknessAtArgs = parse(args)?;
+            let dirs: Option<Vec<Vec3>> = a
+                .dirs
+                .as_ref()
+                .map(|v| v.iter().map(|&p| vec3(p)).collect());
+            let r = m::thickness_at(session.doc.grid(), vec3(a.point), dirs.as_deref())
+                .ok_or_else(|| ToolError::new("INVALID_STATE", "не удалось измерить толщину в этой точке (модель пуста или луч не дошёл до противоположной стороны)"))?;
+            let data = json!({
+                "thickness_mm": round(r.thickness_mm, 3),
+                "samples": r.samples,
+                "confidence": round(r.confidence, 2),
+            });
+            observed(
+                data,
+                format!(
+                    "толщина {:.2} мм (лучей {}, уверенность {:.0}%)",
+                    r.thickness_mm,
+                    r.samples,
+                    r.confidence * 100.0
+                ),
+            )
+        }
+        "thickness_report" => {
+            let a: ThicknessReportArgs = parse(args)?;
+            let grid = session.doc.grid();
+            let sel = match &a.selector {
+                Some(s) => Some(s.resolve(grid)?),
+                None => None,
+            };
+            let min_mm = a.min_mm.unwrap_or(1.0);
+            let r = m::thickness_report(grid, sel.as_ref(), min_mm, a.samples);
+            let data = json!({
+                "min_mm": round(r.min_mm, 3),
+                "p05_mm": round(r.p05_mm, 3),
+                "median_mm": round(r.median_mm, 3),
+                "max_mm": round(r.max_mm, 3),
+                "below_min_cells": r.below_min_cells,
+                "min_threshold_mm": round(min_mm, 3),
+                "samples": r.samples,
+            });
+            let summary = format!(
+                "толщина: min {:.2}, p05 {:.2}, медиана {:.2}, max {:.2} мм; тоньше {:.1} мм: {} из {} проб",
+                r.min_mm, r.p05_mm, r.median_mm, r.max_mm, min_mm, r.below_min_cells, r.samples
+            );
+            observed(data, summary)
+        }
+        "components" => {
+            let _: EmptyArgs = parse(args)?;
+            let grid = session.doc.grid();
+            let comps = m::components(grid);
+            let total = comps.len();
+            let items: Vec<Value> = comps
+                .iter()
+                .take(20)
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "volume_mm3": round(c.volume_mm3, 1),
+                        "centroid": v3_json(c.centroid, 2),
+                        "bounds": aabb_json(Some(c.bounds), 2),
+                        "region": grid.regions.get(c.region as usize).map(|x| x.name.clone()).unwrap_or_default(),
+                    })
+                })
+                .collect();
+            let data = json!({"count": total, "truncated": total > 20, "items": items});
+            let summary = if total == 0 {
+                "модель пуста: компонентов нет".to_string()
+            } else {
+                format!(
+                    "компонентов: {}; крупнейший — {:.1} мм³, центр {}, регион «{}»",
+                    total,
+                    comps[0].volume_mm3,
+                    fmt3(comps[0].centroid),
+                    grid.regions
+                        .get(comps[0].region as usize)
+                        .map(|x| x.name.as_str())
+                        .unwrap_or("")
+                )
+            };
+            observed(data, summary)
+        }
+        "symmetry_error" => {
+            let a: SymmetryArgs = parse(args)?;
+            if a.axis > 2 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "axis должен быть 0, 1 или 2",
+                ));
+            }
+            let r = m::symmetry_error(session.doc.grid(), a.axis as usize);
+            let data = json!({
+                "axis": a.axis,
+                "iou": round(r.iou, 4),
+                "mean_mm": round(r.mean_mm, 3),
+                "p95_mm": round(r.p95_mm, 3),
+                "volume_asym_mm3": round(r.volume_asym_mm3, 1),
+                "band_points": r.band_points,
+            });
+            observed(
+                data,
+                format!(
+                    "симметрия по оси {}: IoU {:.3}, среднее отклонение {:.2} мм, p95 {:.2} мм, несимметричный объём {:.1} мм³",
+                    a.axis, r.iou, r.mean_mm, r.p95_mm, r.volume_asym_mm3
+                ),
+            )
+        }
+        "criteria_set" => {
+            let a: CriteriaSetArgs = parse(args)?;
+            if a.items.len() > 40 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "не больше 40 критериев за раз",
+                ));
+            }
+            let n = criteria_set(&mut session.doc, a.items);
+            let names: Vec<String> = session
+                .doc
+                .criteria
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            observed(
+                json!({"count": n, "names": names}),
+                format!("установлено критериев: {n} ({})", names.join(", ")),
+            )
+        }
+        "criteria_check" => {
+            let _: EmptyArgs = parse(args)?;
+            let res = criteria_check(&session.doc);
+            let total = res.len();
+            let passed = res.iter().filter(|r| r.pass).count();
+            let items: Vec<Value> = res.iter().take(40).map(check_result_json).collect();
+            let failed: Vec<String> = res
+                .iter()
+                .filter(|r| !r.pass)
+                .map(|r| r.name.clone())
+                .collect();
+            let data =
+                json!({"pass": passed == total, "passed": passed, "total": total, "items": items});
+            let summary = if total == 0 {
+                "критерии не заданы (criteria_set)".to_string()
+            } else if failed.is_empty() {
+                format!("все критерии пройдены: {passed} из {total}")
+            } else {
+                format!(
+                    "пройдено {passed} из {total}; не пройдены: {}",
+                    failed.join(", ")
+                )
+            };
+            observed(data, summary)
+        }
+        "add_primitive" => {
+            let a: AddPrimitiveArgs = parse(args)?;
+            let mut g = session.doc.grid().clone();
+            let center = || -> Result<Vec3, ToolError> {
+                a.center
+                    .map(vec3)
+                    .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен center для этой фигуры"))
+            };
+            let (prim, what) = match a.kind.as_str() {
+                "sphere" => {
+                    let r = a
+                        .radius_mm
+                        .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен radius_mm"))?;
+                    (
+                        Primitive::sphere(center()?, r),
+                        format!("сфера r={r} мм в {}", fmt3(center()?)),
+                    )
+                }
+                "ellipsoid" => {
+                    let r = a
+                        .radii_mm
+                        .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен radii_mm"))?;
+                    (
+                        Primitive::ellipsoid(center()?, vec3(r)),
+                        format!(
+                            "эллипсоид ({:.1},{:.1},{:.1}) мм в {}",
+                            r[0],
+                            r[1],
+                            r[2],
+                            fmt3(center()?)
+                        ),
+                    )
+                }
+                "box" => {
+                    let h = a
+                        .half_extents_mm
+                        .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен half_extents_mm"))?;
+                    (
+                        Primitive::boxy(center()?, vec3(h)),
+                        format!(
+                            "коробка half=({:.1},{:.1},{:.1}) мм в {}",
+                            h[0],
+                            h[1],
+                            h[2],
+                            fmt3(center()?)
+                        ),
+                    )
+                }
+                "capsule" => {
+                    let r = a
+                        .radius_mm
+                        .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен radius_mm"))?;
+                    let pa =
+                        a.a.map(vec3)
+                            .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен a"))?;
+                    let pb =
+                        a.b.map(vec3)
+                            .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен b"))?;
+                    (
+                        Primitive::capsule(pa, pb, r),
+                        format!("капсула r={r} мм {}→{}", fmt3(pa), fmt3(pb)),
+                    )
+                }
+                other => {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!(
+                            "kind должен быть sphere, ellipsoid, box или capsule, получено «{other}»"
+                        ),
+                    ));
+                }
+            };
+            let combine = match a.combine.as_deref().unwrap_or("union") {
+                "union" => Combine::Union,
+                "smooth_union" => Combine::SmoothUnion,
+                "subtract" => Combine::Subtract,
+                "intersect" => Combine::Intersect,
+                other => {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!(
+                            "combine должен быть union, smooth_union, subtract или intersect, получено «{other}»"
+                        ),
+                    ));
+                }
+            };
+            let region_id: u16 = match &a.region {
+                Some(name) => {
+                    g.region_by_name(name)
+                        .ok_or_else(|| {
+                            ToolError::new("NOT_FOUND", format!("регион «{name}» не найден"))
+                        })?
+                        .id
+                }
+                None => 0,
+            };
+            let blend = a.blend_mm.unwrap_or(0.0);
+            let stats = g.combine_primitive(&prim, combine, blend, region_id);
+            let combine_name = match combine {
+                Combine::Union => "union",
+                Combine::SmoothUnion => "smooth_union",
+                Combine::Subtract => "subtract",
+                Combine::Intersect => "intersect",
+            };
+            let data = json!({
+                "kind": a.kind, "combine": combine_name,
+                "band_blocks": stats.band_blocks, "solid_blocks": stats.solid_blocks,
+                "changed_blocks": stats.changed_blocks, "cells_evaluated": stats.cells_evaluated,
+                "cells_changed": 0u64, "locked_skipped": 0u64,
+            });
+            let summary = format!(
+                "{what}: {combine_name}{}",
+                if combine == Combine::SmoothUnion {
+                    format!(", сглаживание {blend} мм")
+                } else {
+                    String::new()
+                }
+            );
+            edited("add_primitive", g, data, summary)
+        }
+        "inflate" => {
+            let a: InflateArgs = parse(args)?;
+            let mut g = session.doc.grid().clone();
+            let sel = a.selector.resolve(&g)?;
+            let falloff = a.falloff_mm.unwrap_or(0.0);
+            let st = g.inflate(&sel, a.amount_mm, falloff).map_err(map_sdf_err)?;
+            let roi = st.roi_blocks;
+            let summary = format!(
+                "свеллинг {:+.2} мм (falloff {:.2} мм), блоков в ROI {roi}{}",
+                a.amount_mm,
+                falloff,
+                lock_note(&st)
+            );
+            edited("inflate", g, edit_stats_json(&st), summary)
+        }
+        "smooth" => {
+            let a: SmoothArgs = parse(args)?;
+            let mut g = session.doc.grid().clone();
+            let sel = a.selector.resolve(&g)?;
+            let strength = a.strength.unwrap_or(0.35);
+            let iter = a.iterations.unwrap_or(2).clamp(1, 10);
+            let falloff = a.falloff_mm.unwrap_or(0.0);
+            let st = g
+                .smooth(&sel, falloff, strength, iter)
+                .map_err(map_sdf_err)?;
+            let summary = format!(
+                "сглаживание: сила {:.2}, итераций {iter}{}",
+                strength,
+                lock_note(&st)
+            );
+            edited("smooth", g, edit_stats_json(&st), summary)
+        }
+        "stroke" => {
+            let a: StrokeArgs = parse(args)?;
+            if a.path.is_empty() {
+                return Err(ToolError::new("INVALID_ARGS", "path не должен быть пустым"));
+            }
+            if a.path.len() > 64 {
+                return Err(ToolError::new("INVALID_ARGS", "path: не больше 64 точек"));
+            }
+            let kind = match a.kind.as_str() {
+                "inflate" => StrokeKind::Inflate,
+                "crease" => StrokeKind::Crease,
+                "pinch" => StrokeKind::Pinch,
+                "flatten" => StrokeKind::Flatten,
+                other => {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!(
+                            "kind штриха должен быть inflate, crease, pinch или flatten, получено «{other}»"
+                        ),
+                    ));
+                }
+            };
+            let mut g = session.doc.grid().clone();
+            let path: Vec<Vec3> = a.path.iter().map(|&p| vec3(p)).collect();
+            let st = g
+                .stroke(kind, &path, a.radius_mm, a.amount_mm)
+                .map_err(map_sdf_err)?;
+            let summary = format!(
+                "штрих «{}»: радиус {:.2} мм, амплитуда {:.2} мм, точек {}",
+                a.kind,
+                a.radius_mm,
+                a.amount_mm,
+                path.len()
+            );
+            edited("stroke", g, edit_stats_json(&st), summary)
+        }
+        "grab" => {
+            let a: GrabArgs = parse(args)?;
+            let mut g = session.doc.grid().clone();
+            let sel = a.selector.resolve(&g)?;
+            let from = vec3(a.from);
+            let to = vec3(a.to);
+            let st = g.grab(&sel, from, to, a.falloff_mm).map_err(map_sdf_err)?;
+            let summary = format!(
+                "захват {} → {}, falloff {:.2} мм{}",
+                fmt3(from),
+                fmt3(to),
+                a.falloff_mm,
+                lock_note(&st)
+            );
+            edited("grab", g, edit_stats_json(&st), summary)
+        }
+        "warp" => {
+            let a: WarpArgs = parse(args)?;
+            let mut g = session.doc.grid().clone();
+            let sel = a.selector.resolve(&g)?;
+            let pivot = a.pivot.map(vec3).unwrap_or(Vec3::ZERO);
+            let translate = a.translate_mm.map(vec3).unwrap_or(Vec3::ZERO);
+            let rotate = a.rotate_deg.map(vec3).unwrap_or(Vec3::ZERO);
+            let scale = a.scale.unwrap_or(1.0);
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(ToolError::new("INVALID_ARGS", "scale должен быть > 0"));
+            }
+            let falloff = a.falloff_mm.unwrap_or(0.0);
+            let st = g
+                .warp(&sel, pivot, translate, rotate, scale, falloff)
+                .map_err(map_sdf_err)?;
+            let summary = format!(
+                "варп: сдвиг {}, поворот ({:.0},{:.0},{:.0})°, масштаб {:.3} около {}{}",
+                fmt3(translate),
+                rotate.x,
+                rotate.y,
+                rotate.z,
+                scale,
+                fmt3(pivot),
+                lock_note(&st)
+            );
+            edited("warp", g, edit_stats_json(&st), summary)
+        }
+        "deform" => {
+            let a: DeformArgs = parse(args)?;
+            let kind = match a.kind.as_str() {
+                "bend" => DeformKind::Bend,
+                "twist" => DeformKind::Twist,
+                "taper" => DeformKind::Taper,
+                other => {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!(
+                            "kind деформации должен быть bend, twist или taper, получено «{other}»"
+                        ),
+                    ));
+                }
+            };
+            let mut g = session.doc.grid().clone();
+            let sel = a.selector.resolve(&g)?;
+            let axis = vec3(a.axis);
+            if axis.length_squared() < 1e-12 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "axis не должен быть нулевым",
+                ));
+            }
+            let st = g
+                .deform(kind, &sel, axis, a.amount, a.falloff_mm.unwrap_or(0.0))
+                .map_err(map_sdf_err)?;
+            let summary = format!(
+                "деформация «{}»: ось {}, амплитуда {:.4}{}",
+                a.kind,
+                fmt3(axis),
+                a.amount,
+                lock_note(&st)
+            );
+            edited("deform", g, edit_stats_json(&st), summary)
+        }
+        "symmetrize" => {
+            let a: SymmetrizeArgs = parse(args)?;
+            if a.axis > 2 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "axis должен быть 0, 1 или 2",
+                ));
+            }
+            let keep = a.keep.unwrap_or(1);
+            if !(-1..=1).contains(&keep) {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "keep должен быть -1, 0 или 1",
+                ));
+            }
+            let mut g = session.doc.grid().clone();
+            let st = g.symmetrize(a.axis as usize, keep).map_err(map_sdf_err)?;
+            let what = match keep {
+                1 => "зеркалирую положительную половину",
+                -1 => "зеркалирую отрицательную половину",
+                _ => "объединяю половины",
+            };
+            let summary = format!(
+                "симметрия по оси {}: {what}, блоков в ROI {}",
+                a.axis, st.roi_blocks
+            );
+            edited("symmetrize", g, edit_stats_json(&st), summary)
+        }
+        "assign_region" => {
+            let a: AssignRegionArgs = parse(args)?;
+            if a.name.trim().is_empty() || a.name.len() > 40 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "имя региона: 1..40 символов",
+                ));
+            }
+            let mut g = session.doc.grid().clone();
+            let sel = a.selector.resolve(&g)?;
+            let parent = match &a.parent {
+                Some(p) => Some(
+                    g.region_by_name(p)
+                        .ok_or_else(|| {
+                            ToolError::new("NOT_FOUND", format!("регион «{p}» не найден"))
+                        })?
+                        .id,
+                ),
+                None => None,
+            };
+            let n = g
+                .assign_region(&sel, &a.name, parent)
+                .map_err(map_sdf_err)?;
+            let data = json!({"name": a.name, "cells_labelled": n, "cells_changed": n, "locked_skipped": 0u64});
+            let summary = format!(
+                "регион «{}»: помечено ячеек {n}{}",
+                a.name,
+                a.parent
+                    .as_ref()
+                    .map(|p| format!(" (родитель «{p}»)"))
+                    .unwrap_or_default()
+            );
+            edited("assign_region", g, data, summary)
+        }
+        "lock_region" => {
+            let a: LockRegionArgs = parse(args)?;
+            let mut g = session.doc.grid().clone();
+            g.lock_region(&a.name, a.locked).map_err(map_sdf_err)?;
+            let data = json!({"name": a.name, "locked": a.locked, "cells_changed": 0u64, "locked_skipped": 0u64});
+            let summary = format!(
+                "регион «{}» {}",
+                a.name,
+                if a.locked {
+                    "заперт"
+                } else {
+                    "отперт"
+                }
+            );
+            edited("lock_region", g, data, summary)
+        }
+        "rollback" => {
+            let a: RollbackArgs = parse(args)?;
+            let target = session
+                .doc
+                .revision(a.rev)
+                .map_err(|e| ToolError::new("NOT_FOUND", e.to_string()))?;
+            let grid = target.grid.clone();
+            let summary = format!("откат к ревизии {}", a.rev);
+            let data = json!({"rollback_to": a.rev, "cells_changed": 0u64, "locked_skipped": 0u64});
+            edited("rollback", grid, data, summary)
+        }
+        "export_mesh" => {
+            let a: ExportMeshArgs = parse(args)?;
+            let grid = session.doc.grid();
+            let mesh = grid.extract_mesh();
+            if mesh.triangles.is_empty() {
+                return Err(ToolError::new(
+                    "INVALID_STATE",
+                    "модель пуста: нечего экспортировать",
+                ));
+            }
+            let path = PathBuf::from(&a.path);
+            let fmt = a.format.clone().unwrap_or_else(|| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("stl")
+                    .to_ascii_lowercase()
+            });
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ToolError::new("IO", format!("каталог {}: {e}", parent.display()))
+                })?;
+            }
+            match fmt.as_str() {
+                "stl" => export::write_stl_binary(&path, &mesh)
+                    .map_err(|e| ToolError::new("IO", e.to_string()))?,
+                "obj" => export::write_obj(&path, &mesh)
+                    .map_err(|e| ToolError::new("IO", e.to_string()))?,
+                other => {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!("формат «{other}» пока не поддерживается (есть stl, obj)"),
+                    ));
+                }
+            }
+            let wt = mesh.is_watertight();
+            let vol = mesh.volume();
+            let tris = mesh.triangles.len();
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let data = json!({
+                "path": path.to_string_lossy().replace('\\', "/"),
+                "format": fmt,
+                "bytes": bytes,
+                "triangles": tris,
+                "watertight": wt,
+                "volume_mm3": round(vol, 2),
+            });
+            observed(
+                data,
+                format!(
+                    "экспорт {fmt}: {tris} треугольников, watertight {}, объём {:.1} мм³ → {}",
+                    if wt { "да" } else { "НЕТ" },
+                    vol,
+                    path.display()
+                ),
+            )
+        }
+        "export_field" => {
+            let a: ExportFieldArgs = parse(args)?;
+            let path = PathBuf::from(&a.path);
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ToolError::new("IO", format!("каталог {}: {e}", parent.display()))
+                })?;
+            }
+            let bytes = field_io::write_field(&path, session.doc.grid())
+                .map_err(|e| ToolError::new("IO", e.to_string()))?;
+            observed(
+                json!({"path": path.to_string_lossy().replace('\\', "/"), "bytes": bytes}),
+                format!("поле сохранено: {} ({bytes} байт)", path.display()),
+            )
+        }
+        other => Err(ToolError::new(
+            "UNKNOWN_TOOL",
+            format!("неизвестный инструмент «{other}»"),
+        )),
+    }
+}
+
+fn check_result_json(r: &CheckResult) -> Value {
+    let mut v = json!({
+        "name": r.name,
+        "metric": r.metric,
+        "value": round(r.value as f32, 3),
+        "target": round(r.target as f32, 3),
+        "pass": r.pass,
+        "margin": round(r.margin as f32, 3),
+    });
+    if let Some(e) = &r.error {
+        v["error"] = json!(e);
+    }
+    v
+}

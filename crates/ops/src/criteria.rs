@@ -1,9 +1,10 @@
 //! Criteria engine: named metric targets checked against the current revision.
 //!
-//! Criteria are set before edits; mutating tools never report PASS — only
+//! Criteria are set before edits; mutating tools never report PASS вЂ” only
 //! [`criteria_check`] evaluates them. Each criterion names a metric, optional
 //! arguments, a comparison operator and a target value.
 
+use schemars::JsonSchema;
 use sculpt_measure::{components, diff_grids, mass_props, symmetry_error, thickness_report};
 use sculpt_sdf::block::BS;
 use sculpt_sdf::{Grid, region_in_subtree};
@@ -13,7 +14,7 @@ use serde_json::Value;
 use crate::{Document, RevId};
 
 /// Comparison operator of a criterion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum CmpOp {
     #[serde(rename = ">=")]
     Ge,
@@ -27,7 +28,7 @@ pub enum CmpOp {
 }
 
 /// One acceptance criterion.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Criterion {
     pub name: String,
     /// Metric name, e.g. `"volume.mm3"`, `"symmetry.iou"`, `"lock.violation_mm"`.
