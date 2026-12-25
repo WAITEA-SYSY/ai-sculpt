@@ -1,1 +1,32 @@
-//! ai-sculpt — M0: каркас. Реализация — в M4.
+//! `sculpt-refs` — reference silhouettes, landmarks and silhouette fitting.
+
+pub mod fit;
+pub mod landmark;
+pub mod mask;
+pub mod store;
+
+pub use fit::{
+    MorphParams, SilhouetteMetrics, apply_morph, default_pivot, fit_morphs, fit_silhouette,
+    iou_model_ref, iou_morphed, model_mask, silhouette_metrics,
+};
+pub use landmark::{LandmarkError, landmark_errors, landmark_line, landmark_target, p95};
+pub use mask::{
+    Mask, MaskStats, boundary_pixels, chamfer_mm, decode_png, downsample_mask,
+    extract_mask_from_image, iou_masks, load_mask, mask_to_png, mask_to_reference_png, write_png,
+};
+pub use store::{Landmark, RefImage, RefStore, WorldRect};
+
+/// Errors returned by reference handling.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum RefError {
+    #[error("файл/IO: {0}")]
+    Io(String),
+    #[error("изображение: {0}")]
+    Image(String),
+    #[error("силуэт: {0}")]
+    EmptyMask(String),
+    #[error("референс {0} не найден")]
+    NotFound(u32),
+    #[error("неверные аргументы: {0}")]
+    BadInput(String),
+}

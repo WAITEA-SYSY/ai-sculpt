@@ -75,6 +75,11 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `thickness_report` | read | `selector?, samples?, min_mm?` | min/p05/median/max_mm, below_min_cells, samples |
 | `components` | read | — | count, items[{id, volume_mm3, centroid, bounds, region}] |
 | `symmetry_error` | read | `axis` (0/1/2) | iou, mean_mm, p95_mm, volume_asym_mm3 |
+| `ref_add` | state | `view, image_path, world_rect_mm:{origin,u_mm,v_mm}` | ref_id, width, height, foreground_frac, bbox_px, pixel_mm, silhouette_png |
+| `ref_landmarks` | state | `ref_id, landmarks:[{name, pixel:[px,py]}]` | ref_id, count, items[{name,pixel,world}] |
+| `landmark_error` | read | `ref_id?, names?` | p95_mm, max_mm, count, items[{name,error_mm,target}] |
+| `silhouette` | read | `ref_id?` / `view?`, `px?` | size_px, iou, chamfer_mm, bounds_px, foreground_frac, mask_png |
+| `fit_to_reference` | edit | `ref_id?`/`view?`, `mode?` (both/morphs/silhouette), `max_iter?` | fit:{iou_before, iou_after, per_view, displacement, morph, evals, silhouette_iterations}, delta |
 | `criteria_set` | state | `items:[{name, metric, args?, op, value}]` | count, names |
 | `criteria_check` | read | — | pass, passed, total, items[{name,metric,value,target,pass,margin,error?}] |
 | `add_primitive` | edit | `kind, center?, radius_mm?, radii_mm?, half_extents_mm?, a?, b?, combine?, blend_mm?, region?` | delta |
@@ -95,10 +100,30 @@ newline-delimited, stdio). Координаты и размеры — **милл
 `symmetry.iou` (`args.axis`), `symmetry.mean_mm` (`args.axis`),
 `thickness.min_mm` / `thickness.p05_mm` / `thickness.median_mm` (`args.samples?`),
 `revision.iou`, `revision.surface_p95_mm` (`args.a/b?` — по умолчанию родитель →
-текущая), `lock.violation_mm` (`args.region`). Операторы: `>=`, `<=`, `==`,
-`within` (тогда `args.target` — цель, `value` — допуск). `margin >= 0` = PASS.
-Недоступные метрики (`silhouette.iou`, `landmark.*` — появятся с референсами)
-возвращают `pass:false` и `error`.
+текущая), `lock.violation_mm` (`args.region`), `silhouette.iou` (`args.ref` —
+id референса или имя вида, либо `args.view`), `landmark.error_p95_mm`
+(`args.names?`). Операторы: `>=`, `<=`, `==`, `within` (тогда `args.target` —
+цель, `value` — допуск). `margin >= 0` = PASS. Неизвестная метрика или
+ошибка в аргументах → `pass:false` + `error`.
+
+## Референсы и подгонка (M4)
+
+1. `ref_add {"view":"front","image_path":"ref_front.png","world_rect_mm":{"origin":[-18,0,18],"u_mm":[36,0,0],"v_mm":[0,0,-36]}}` —
+   `origin` = мировой угол левого верхнего пикселя, `u_mm` — вектор левого края к
+   правому, `v_mm` — от верхнего края к нижнему (мм). Фон однотонный (белый/
+   чёрный/прозрачный), объект выделяется как силуэт. Для «вида спереди» бери
+   плоскость, перпендикулярную оси взгляда (например, XZ при взгляде вдоль Y).
+2. `ref_landmarks {"ref_id":1,"landmarks":[{"name":"nose_tip","pixel":[42,30]}]}` —
+   одинаковое имя в двух видах (например, front и side) даёт 3D-цель как
+   пересечение лучей; один вид — точка на видимой с +normal стороны поверхности.
+3. Критерии: `silhouette.iou` по видам (≥ 0.92…), `landmark.error_p95_mm` (≤ 1–2 мм).
+4. `fit_to_reference {"mode":"both"}` — одна ревизия: глобальные морфы (сдвиг +
+   анизотропный масштаб, pattern search по IoU) и локальная подгонка контура
+   (inflate/deflate самых больших недостающих/лишних пятен силуэта, 1–6 итераций).
+   Возвращает `iou_before/after`, смещение поверхности (`mean/p95/max` мм), морфы.
+   `mode:"morphs"` — только глобальные морфы, `mode:"silhouette"` — только контур.
+5. Недоволен — `rollback` и другой `fit_to_reference`/ручные правки; PASS — только
+   `criteria_check`.
 
 ## Параметры и ограничения
 
@@ -110,8 +135,11 @@ newline-delimited, stdio). Координаты и размеры — **милл
   в градусах (X, затем Y, затем Z), масштаб > 0.
 - `grab`/`warp`/`deform`/`smooth` — мягкие к замкам (`locked_skipped`);
   `inflate`/`stroke`/`symmetrize` — жёсткие (`LOCKED`).
+- `fit_to_reference` использует **все** референсы документа; `selector` и
+  `weight` пока игнорируются; `apply_stamp`, `ref_auto_landmarks` и 3D-рендер
+  видов (`render`) не реализованы.
 - Пока не поддерживается: `torus` и повороты примитивов в `add_primitive`,
-  форматы `glb`/`3mf`, референсы/лендмарки/`fit_to_reference` (следующий этап).
+  форматы `glb`/`3mf`.
 - Ответ об ошибке: `{ok:false, rev, error:{code,message}}`; коды: `INVALID_ARGS`,
   `UNKNOWN_TOOL`, `NOT_FOUND`, `LOCKED`, `INVALID_STATE`, `IO`.
 

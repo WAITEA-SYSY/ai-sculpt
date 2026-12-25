@@ -185,7 +185,12 @@ fn scenario_add_inflate_slice_criteria_export() {
     assert!(sym["value"].as_f64().unwrap() < 0.999);
     let front = items.iter().find(|i| i["name"] == "front_iou").unwrap();
     assert_eq!(front["pass"], false);
-    assert!(front["error"].as_str().unwrap().contains("silhouette.iou"));
+    // No references were added in this scenario: the metric reports a clear error.
+    assert!(
+        front["error"].as_str().unwrap().contains("референс"),
+        "unexpected error: {}",
+        front["error"]
+    );
     let vol = items.iter().find(|i| i["name"] == "vol_min").unwrap();
     assert_eq!(vol["pass"], true);
     assert!(vol["margin"].as_f64().unwrap() > 0.0);

@@ -62,14 +62,15 @@ fn criteria_engine_pass_fail_and_lock() {
                 CmpOp::Ge,
                 19.0,
             ),
-            crit("ref_iou", "silhouette.iou", None, CmpOp::Ge, 0.9),
+            crit("ref_iou", "mystery.metric", None, CmpOp::Ge, 0.9),
+            crit("sil_no_ref", "silhouette.iou", None, CmpOp::Ge, 0.9),
         ],
     );
-    assert_eq!(n, 8);
-    assert_eq!(doc.criteria.len(), 8);
+    assert_eq!(n, 9);
+    assert_eq!(doc.criteria.len(), 9);
 
     let res = criteria_check(&doc);
-    assert_eq!(res.len(), 8);
+    assert_eq!(res.len(), 9);
     let r = by_name(&res, "vol_ok");
     assert!(r.pass && r.error.is_none());
     assert!((r.value - 4188.8).abs() < 30.0, "volume {}", r.value);
@@ -94,10 +95,14 @@ fn criteria_engine_pass_fail_and_lock() {
     let r = by_name(&res, "thick");
     assert!(r.pass, "thickness {}", r.value);
     assert!(r.value > 19.0 && r.value < 21.0);
-    // A metric that is not available yet fails with an error, never passes.
+    // An unknown metric fails with an error, never passes.
     let r = by_name(&res, "ref_iou");
     assert!(!r.pass);
-    assert!(r.error.as_deref().unwrap().contains("silhouette.iou"));
+    assert!(r.error.as_deref().unwrap().contains("mystery.metric"));
+    // silhouette.iou needs a reference: without refs it is an error too.
+    let r = by_name(&res, "sil_no_ref");
+    assert!(!r.pass);
+    assert!(r.error.as_deref().unwrap().contains("args.ref"));
 
     // `within` without args.target is an error.
     criteria_set(

@@ -6,6 +6,7 @@
 
 use schemars::JsonSchema;
 use sculpt_measure::{components, diff_grids, mass_props, symmetry_error, thickness_report};
+use sculpt_refs::{RefImage, landmark_errors, p95 as landmark_p95, silhouette_metrics};
 use sculpt_sdf::block::BS;
 use sculpt_sdf::{Grid, region_in_subtree};
 use serde::{Deserialize, Serialize};
@@ -252,6 +253,52 @@ fn eval_metric(doc: &Document, metric: &str, args: &Value) -> Result<f64, String
             None => Ok(0.0),
         },
         "lock.violation_mm" => lock_violation(doc, args),
+        "silhouette.iou" => {
+            let r = resolve_ref(doc, args)?;
+            Ok(silhouette_metrics(grid, r).iou as f64)
+        }
+        "landmark.error_p95_mm" | "landmark.error_mm" => {
+            let names: Option<Vec<String>> = args.get("names").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            });
+            let errs = landmark_errors(&doc.refs, grid, names.as_deref());
+            if errs.is_empty() {
+                return Err("лендмарки не заданы (ref_landmarks) или референсов нет".into());
+            }
+            Ok(landmark_p95(&errs) as f64)
+        }
         other => Err(format!("metric '{other}' is not available yet")),
     }
+}
+
+/// Resolves a reference view from `args.ref` (numeric id or view name) or
+/// `args.view` (view name).
+pub(crate) fn resolve_ref<'a>(doc: &'a Document, args: &Value) -> Result<&'a RefImage, String> {
+    let store = &doc.refs;
+    if let Some(r) = args.get("ref") {
+        if let Some(id) = r.as_u64() {
+            return store
+                .get(id as u32)
+                .ok_or_else(|| format!("референс {id} не найден"));
+        }
+        if let Some(name) = r.as_str() {
+            if let Ok(id) = name.parse::<u32>()
+                && let Some(img) = store.get(id)
+            {
+                return Ok(img);
+            }
+            return store
+                .by_view(name)
+                .ok_or_else(|| format!("референс «{name}» не найден"));
+        }
+    }
+    if let Some(view) = args.get("view").and_then(Value::as_str) {
+        return store
+            .by_view(view)
+            .ok_or_else(|| format!("референс «{view}» не найден"));
+    }
+    Err("нужен args.ref (id или имя вида) или args.view".into())
 }

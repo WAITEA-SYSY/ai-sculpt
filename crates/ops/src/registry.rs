@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use glam::Vec3;
 use schemars::JsonSchema;
 use sculpt_measure as m;
+use sculpt_refs as refs;
 use sculpt_sdf::{
     Aabb, Combine, DeformKind, Grid, Primitive, SdfError, Selector, StrokeKind, export, field_io,
 };
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::criteria::{CheckResult, Criterion, criteria_check, criteria_set};
-use crate::diff::diff_revs;
+use crate::diff::{diff_grids, diff_revs};
 use crate::{Document, RevId};
 
 // ---------------------------------------------------------------------------
@@ -503,6 +504,87 @@ pub struct ExportFieldArgs {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct WorldRectArg {
+    /// World point of the image's top-left corner [x, y, z] in mm.
+    pub origin: P3,
+    /// World vector from the left edge to the right edge, mm.
+    pub u_mm: P3,
+    /// World vector from the top edge to the bottom edge, mm.
+    pub v_mm: P3,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RefAddArgs {
+    /// View name: "front", "side", "top" or a custom label.
+    pub view: String,
+    /// Path to the reference image (PNG/JPEG/BMP), object on a plain background.
+    pub image_path: String,
+    /// Placement of the image in world space (mm).
+    pub world_rect_mm: WorldRectArg,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LandmarkArg {
+    /// Landmark name; the same name in two views marks the same 3D point.
+    pub name: String,
+    /// Pixel coordinates [px, py] in the reference image.
+    pub pixel: [f32; 2],
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RefLandmarksArgs {
+    /// Reference id.
+    pub ref_id: u32,
+    /// Landmarks to store (1..=50; replaces landmarks with the same name).
+    pub landmarks: Vec<LandmarkArg>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LandmarkErrorArgs {
+    /// Use the landmarks of this reference (and restrict `names` to it).
+    #[serde(default)]
+    pub ref_id: Option<u32>,
+    /// Landmark names (default: all landmarks of the reference / of all refs).
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SilhouetteArgs {
+    /// Reference id (or use `view`).
+    #[serde(default)]
+    pub ref_id: Option<u32>,
+    /// View name.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Target raster size in pixels (long side); default = reference resolution.
+    #[serde(default)]
+    pub px: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FitArgs {
+    /// Primary reference id (the fit uses all references of the document).
+    #[serde(default)]
+    pub ref_id: Option<u32>,
+    /// Primary reference view name.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Accepted for API compatibility; the fit currently uses all references.
+    #[serde(default)]
+    pub selector: SelectorArg,
+    /// "both" (default), "morphs" (global anisotropic scale + translation) or "silhouette" (local contour inflate/deflate).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Silhouette refinement iterations, 1..=6 (default 3).
+    #[serde(default)]
+    pub max_iter: Option<usize>,
+    /// Reserved (currently ignored).
+    #[serde(default)]
+    pub weight: Option<f32>,
+}
+
 // ---------------------------------------------------------------------------
 // Tool table
 // ---------------------------------------------------------------------------
@@ -619,6 +701,41 @@ fn tool_defs() -> Vec<ToolDef> {
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<EmptyArgs>,
+        },
+        ToolDef {
+            name: "ref_add",
+            description: "Register a reference image (silhouette on a plain background): extracts the mask, stores it with its world rect, saves a preview PNG.",
+            kind: StateMutating,
+            undoable: false,
+            schema: schema_of::<RefAddArgs>,
+        },
+        ToolDef {
+            name: "ref_landmarks",
+            description: "Store named 2D landmarks (pixel coordinates) on a reference; the same name in two views defines one 3D target.",
+            kind: StateMutating,
+            undoable: false,
+            schema: schema_of::<RefLandmarksArgs>,
+        },
+        ToolDef {
+            name: "landmark_error",
+            description: "Distance in mm from each landmark's 3D target to the current model surface (p95, max, items).",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<LandmarkErrorArgs>,
+        },
+        ToolDef {
+            name: "silhouette",
+            description: "Render the model's orthographic silhouette for a reference view: IoU, chamfer_mm, bounds_px and a mask PNG.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<SilhouetteArgs>,
+        },
+        ToolDef {
+            name: "fit_to_reference",
+            description: "Fit the model to the references (one revision): global morphs (anisotropic scale + translation) and/or local silhouette contour refinement; returns IoU before/after and surface displacement.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<FitArgs>,
         },
         ToolDef {
             name: "add_primitive",
@@ -1701,6 +1818,322 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             let data = json!({"rollback_to": a.rev, "cells_changed": 0u64, "locked_skipped": 0u64});
             edited("rollback", grid, data, summary)
         }
+        "ref_add" => {
+            let a: RefAddArgs = parse(args)?;
+            if a.view.trim().is_empty() || a.view.len() > 40 {
+                return Err(ToolError::new("INVALID_ARGS", "view: 1..40 символов"));
+            }
+            let path = std::path::Path::new(&a.image_path);
+            let mask =
+                refs::load_mask(path).map_err(|e| ToolError::new("INVALID_ARGS", e.to_string()))?;
+            let (w, h) = (mask.width, mask.height);
+            let stats = refs::MaskStats::of(&mask);
+            let rect = refs::WorldRect {
+                origin: vec3(a.world_rect_mm.origin),
+                u_mm: vec3(a.world_rect_mm.u_mm),
+                v_mm: vec3(a.world_rect_mm.v_mm),
+            };
+            if rect.u_mm.length() < 1e-3 || rect.v_mm.length() < 1e-3 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "u_mm и v_mm должны быть ненулевыми",
+                ));
+            }
+            let id = session
+                .doc
+                .refs
+                .add(&a.view, rect, &a.image_path, mask.clone());
+            let png_path = session.save_artifact("png", &refs::mask_to_png(&mask))?;
+            let data = json!({
+                "ref_id": id,
+                "view": a.view,
+                "width": w,
+                "height": h,
+                "foreground_frac": round(stats.foreground_frac, 3),
+                "bbox_px": stats.bbox_px.map(|b| json!(b)),
+                "pixel_mm": [round(rect.u_mm.length() / w as f32, 4), round(rect.v_mm.length() / h as f32, 4)],
+                "silhouette_png": png_path,
+            });
+            let summary = format!(
+                "референс #{id} «{}»: {w}×{h} px, силуэт занимает {:.1}% кадра, PNG: {png_path}",
+                a.view,
+                stats.foreground_frac * 100.0
+            );
+            observed(data, summary)
+        }
+        "ref_landmarks" => {
+            let a: RefLandmarksArgs = parse(args)?;
+            let (w, h, rect, view) = {
+                let r = session.doc.refs.get(a.ref_id).ok_or_else(|| {
+                    ToolError::new("NOT_FOUND", format!("референс {} не найден", a.ref_id))
+                })?;
+                (r.width as f32, r.height as f32, r.rect, r.view.clone())
+            };
+            if a.landmarks.is_empty() || a.landmarks.len() > 50 {
+                return Err(ToolError::new("INVALID_ARGS", "landmarks: 1..=50"));
+            }
+            for l in &a.landmarks {
+                if l.name.trim().is_empty() || l.name.len() > 40 {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        "имя лендмарка: 1..40 символов",
+                    ));
+                }
+                let [px, py] = l.pixel;
+                if !px.is_finite() || !py.is_finite() || px < 0.0 || py < 0.0 || px > w || py > h {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!(
+                            "лендмарк «{}» вне изображения: pixel [{px}, {py}] при размере {w}×{h}",
+                            l.name
+                        ),
+                    ));
+                }
+            }
+            let mut items = Vec::new();
+            for l in &a.landmarks {
+                session
+                    .doc
+                    .refs
+                    .set_landmark(a.ref_id, &l.name, l.pixel)
+                    .ok_or_else(|| {
+                        ToolError::new("NOT_FOUND", format!("референс {} не найден", a.ref_id))
+                    })?;
+                let world =
+                    rect.origin + rect.u_mm * (l.pixel[0] / w) + rect.v_mm * (l.pixel[1] / h);
+                items.push(json!({
+                    "name": l.name,
+                    "pixel": [round(l.pixel[0], 2), round(l.pixel[1], 2)],
+                    "world": v3_json(world, 2),
+                }));
+            }
+            let count = session
+                .doc
+                .refs
+                .get(a.ref_id)
+                .map(|r| r.landmarks.len())
+                .unwrap_or(0);
+            observed(
+                json!({"ref_id": a.ref_id, "count": count, "items": items}),
+                format!(
+                    "лендмарки «{view}»: добавлено {}, всего {count}",
+                    a.landmarks.len()
+                ),
+            )
+        }
+        "landmark_error" => {
+            let a: LandmarkErrorArgs = parse(args)?;
+            if session.doc.refs.is_empty() {
+                return Err(ToolError::new(
+                    "INVALID_STATE",
+                    "референсов нет: сначала ref_add",
+                ));
+            }
+            let names: Option<Vec<String>> = match (a.ref_id, &a.names) {
+                (Some(id), names) => {
+                    let r = session.doc.refs.get(id).ok_or_else(|| {
+                        ToolError::new("NOT_FOUND", format!("референс {id} не найден"))
+                    })?;
+                    match names {
+                        Some(ns) => Some(
+                            ns.iter()
+                                .filter(|n| r.landmarks.iter().any(|l| &l.name == *n))
+                                .cloned()
+                                .collect(),
+                        ),
+                        None => Some(r.landmarks.iter().map(|l| l.name.clone()).collect()),
+                    }
+                }
+                (None, names) => names.clone(),
+            };
+            let errs =
+                refs::landmark_errors(&session.doc.refs, session.doc.grid(), names.as_deref());
+            if errs.is_empty() {
+                return Err(ToolError::new(
+                    "NOT_FOUND",
+                    "лендмарки не найдены: сначала ref_landmarks",
+                ));
+            }
+            let p95 = refs::p95(&errs);
+            let max = errs.iter().map(|e| e.error_mm).fold(0.0f32, f32::max);
+            let items: Vec<Value> = errs
+                .iter()
+                .take(20)
+                .map(|e| {
+                    json!({
+                        "name": e.name,
+                        "error_mm": round(e.error_mm, 3),
+                        "target": v3_json(e.target, 2),
+                    })
+                })
+                .collect();
+            let worst = errs
+                .iter()
+                .max_by(|a, b| a.error_mm.total_cmp(&b.error_mm))
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+            let data = json!({
+                "p95_mm": round(p95, 3),
+                "max_mm": round(max, 3),
+                "count": errs.len(),
+                "items": items,
+            });
+            observed(
+                data,
+                format!(
+                    "ошибка лендмарков: p95 {:.2} мм, max {:.2} мм ({} шт., худший — «{worst}»)",
+                    p95,
+                    max,
+                    errs.len()
+                ),
+            )
+        }
+        "silhouette" => {
+            let a: SilhouetteArgs = parse(args)?;
+            let r = resolve_ref_by(&session.doc, a.ref_id, a.view.as_deref())?.clone();
+            let mut step = 1usize;
+            if let Some(px) = a.px {
+                let px = px.clamp(16, 512) as usize;
+                let long = r.width.max(r.height);
+                if px < long {
+                    step = long.div_ceil(px).max(1);
+                }
+            }
+            let model = refs::model_mask(session.doc.grid(), &r, step);
+            let target = refs::downsample_mask(&r.mask, step);
+            let iou = refs::iou_masks(&model, &target);
+            let (px_u, px_v) = r.pixel_mm();
+            let chamfer = refs::chamfer_mm(&model, &target, px_u * step as f32, px_v * step as f32);
+            let png = session.save_artifact("png", &refs::mask_to_png(&model))?;
+            let data = json!({
+                "ref_id": r.id,
+                "view": r.view,
+                "size_px": [model.width, model.height],
+                "iou": round(iou, 4),
+                "chamfer_mm": round(chamfer, 3),
+                "bounds_px": model.bbox().map(|b| json!(b)),
+                "foreground_frac": round(model.count() as f32 / (model.width * model.height) as f32, 3),
+                "mask_png": png,
+            });
+            observed(
+                data,
+                format!(
+                    "силуэт «{}»: IoU {:.3} с референсом, контур (chamfer) {:.2} мм, PNG: {png}",
+                    r.view, iou, chamfer
+                ),
+            )
+        }
+        "fit_to_reference" => {
+            let a: FitArgs = parse(args)?;
+            if session.doc.refs.is_empty() {
+                return Err(ToolError::new(
+                    "INVALID_STATE",
+                    "референсов нет: сначала ref_add",
+                ));
+            }
+            if let Some(id) = a.ref_id
+                && session.doc.refs.get(id).is_none()
+            {
+                return Err(ToolError::new(
+                    "NOT_FOUND",
+                    format!("референс {id} не найден"),
+                ));
+            }
+            if let Some(v) = a.view.as_deref()
+                && session.doc.refs.by_view(v).is_none()
+            {
+                return Err(ToolError::new(
+                    "NOT_FOUND",
+                    format!("референс «{v}» не найден"),
+                ));
+            }
+            let mode = match a.mode.as_deref().unwrap_or("both") {
+                "both" => "both",
+                "morphs" => "morphs",
+                "silhouette" => "silhouette",
+                other => {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!("mode должен быть both, morphs или silhouette, получено «{other}»"),
+                    ));
+                }
+            };
+            let max_iter = a.max_iter.unwrap_or(3).clamp(1, 6);
+            let base = session.doc.grid().clone();
+            let ref_list: Vec<refs::RefImage> = session.doc.refs.all().to_vec();
+            let ref_slices: Vec<&refs::RefImage> = ref_list.iter().collect();
+            let before: Vec<f32> = ref_slices
+                .iter()
+                .map(|r| refs::iou_model_ref(&base, r, 1))
+                .collect();
+            let mut working = base.clone();
+            let mut evals = 0usize;
+            let mut sil_iters = 0usize;
+            let mut params = refs::MorphParams::identity(refs::default_pivot(&base));
+            if mode != "silhouette" {
+                let (best, n) = refs::fit_morphs(&base, &ref_slices, 2, 140);
+                evals += n;
+                params = best;
+                if !best.is_identity() {
+                    working = refs::apply_morph(&base, &best).map_err(map_sdf_err)?;
+                }
+            }
+            if mode != "morphs" {
+                sil_iters = refs::fit_silhouette(&mut working, &ref_slices, max_iter);
+            }
+            let after: Vec<f32> = ref_slices
+                .iter()
+                .map(|r| refs::iou_model_ref(&working, r, 1))
+                .collect();
+            let disp = diff_grids(&base, &working);
+            let mean = |v: &[f32]| -> f32 {
+                if v.is_empty() {
+                    0.0
+                } else {
+                    v.iter().sum::<f32>() / v.len() as f32
+                }
+            };
+            let per_view: Vec<Value> = ref_slices
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    json!({
+                        "ref_id": r.id,
+                        "view": r.view,
+                        "iou_before": round(before[i], 4),
+                        "iou_after": round(after[i], 4),
+                    })
+                })
+                .collect();
+            let (mb, ma) = (mean(&before), mean(&after));
+            let data = json!({
+                "mode": mode,
+                "iterations": evals + sil_iters,
+                "fit": {
+                    "iou_before": round(mb, 4),
+                    "iou_after": round(ma, 4),
+                    "per_view": per_view,
+                    "displacement": {
+                        "mean_mm": round(disp.mean_surface_mm, 3),
+                        "p95_mm": round(disp.p95_surface_mm, 3),
+                        "max_mm": round(disp.max_surface_mm, 3),
+                    },
+                    "morph": {
+                        "translate_mm": v3_json(params.translate, 3),
+                        "scale": v3_json(params.scale, 4),
+                    },
+                    "evals": evals,
+                    "silhouette_iterations": sil_iters,
+                },
+                "cells_changed": 0u64,
+                "locked_skipped": 0u64,
+            });
+            let summary = format!(
+                "подгонка ({mode}): IoU {:.3} → {:.3}, смещение поверхности: среднее {:.2} мм, p95 {:.2} мм (оценок морфов {evals}, итераций силуэта {sil_iters})",
+                mb, ma, disp.mean_surface_mm, disp.p95_surface_mm
+            );
+            edited("fit_to_reference", working, data, summary)
+        }
         "export_mesh" => {
             let a: ExportMeshArgs = parse(args)?;
             let grid = session.doc.grid();
@@ -1781,6 +2214,29 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             format!("неизвестный инструмент «{other}»"),
         )),
     }
+}
+
+fn resolve_ref_by<'a>(
+    doc: &'a Document,
+    ref_id: Option<u32>,
+    view: Option<&str>,
+) -> Result<&'a refs::RefImage, ToolError> {
+    if let Some(id) = ref_id {
+        return doc
+            .refs
+            .get(id)
+            .ok_or_else(|| ToolError::new("NOT_FOUND", format!("референс {id} не найден")));
+    }
+    if let Some(v) = view {
+        return doc
+            .refs
+            .by_view(v)
+            .ok_or_else(|| ToolError::new("NOT_FOUND", format!("референс «{v}» не найден")));
+    }
+    if doc.refs.len() == 1 {
+        return Ok(&doc.refs.all()[0]);
+    }
+    Err(ToolError::new("INVALID_ARGS", "укажите ref_id или view"))
 }
 
 fn check_result_json(r: &CheckResult) -> Value {

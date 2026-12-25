@@ -835,50 +835,15 @@ impl Grid {
         })
     }
 
-    /// Affine warp of the geometry inside the selector around `pivot`:
-    /// rotate (degrees), uniform scale, then translate. Soft lock.
-    pub fn warp(
+    /// Shared body of the domain-warp edits: `phi'(p) = phi(inv_map(p))`
+    /// blended by the selector weight. Soft lock.
+    fn warp_field(
         &mut self,
         sel: &Selector,
-        pivot: Vec3,
-        translate_mm: Vec3,
-        rotate_deg: Vec3,
-        scale: f32,
         falloff_mm: f32,
+        margin: f32,
+        inv_map: impl Fn(Vec3) -> Vec3 + Sync,
     ) -> Result<EditStats, SdfError> {
-        let rot = Quat::from_euler(
-            glam::EulerRot::XYZ,
-            rotate_deg.x.to_radians(),
-            rotate_deg.y.to_radians(),
-            rotate_deg.z.to_radians(),
-        );
-        let scale = if scale.abs() < 1e-3 { 1.0 } else { scale };
-        // Bound the displacement: max radius of the selector around the pivot.
-        let sel_blocks = self.selector_blocks(sel, 0.0);
-        let mut max_r = 0.0f32;
-        for &k in &sel_blocks {
-            let o = k.origin_cell().as_vec3() * self.h;
-            let far = o + Vec3::splat(BS as f32 * self.h);
-            for cx in [o.x, far.x] {
-                for cy in [o.y, far.y] {
-                    for cz in [o.z, far.z] {
-                        max_r = max_r.max((Vec3::new(cx, cy, cz) - pivot).length());
-                    }
-                }
-            }
-        }
-        // The inverse transform moves a point at distance `r` from the pivot by
-        // at most `r * |1/s - 1| + (r/s) * chord(angle) + |t|/s`, where `chord`
-        // is the chord length for a unit radius. The weight only shrinks it.
-        let inv_scale = 1.0 / scale;
-        let m = glam::Mat3::from_quat(rot);
-        let cos_angle = (((m.x_axis.x + m.y_axis.y + m.z_axis.z) - 1.0) * 0.5).clamp(-1.0, 1.0);
-        let chord: f32 = (2.0 - 2.0 * cos_angle).max(0.0).sqrt();
-        let margin = translate_mm.length() * inv_scale
-            + max_r * ((inv_scale - 1.0).abs() + chord * inv_scale)
-            + falloff_mm
-            + self.band_mm()
-            + 2.0 * self.h;
         let keys = self.selector_blocks(sel, margin);
         if keys.is_empty() {
             return Ok(EditStats::default());
@@ -886,7 +851,6 @@ impl Grid {
         let ctx = SelCtx::new(self, sel, falloff_mm, margin);
         let this: &Grid = self;
         let h = self.h;
-        let rot_inv = rot.inverse();
         let mut results: Vec<BlockOut> = keys
             .par_iter()
             .map(|&key| {
@@ -905,8 +869,7 @@ impl Grid {
                                 out.vals[idx] = phi;
                                 continue;
                             }
-                            // Inverse transform: undo translate, rotate, scale.
-                            let src = rot_inv * ((p - translate_mm) - pivot) / scale + pivot;
+                            let src = inv_map(p);
                             let src2 = p + (src - p) * w;
                             out.vals[idx] = this.sample(src2);
                         }
@@ -924,6 +887,96 @@ impl Grid {
             locked_skipped,
             roi_blocks: keys.len(),
             changed_blocks: blocks,
+        })
+    }
+
+    /// Axis-wise extents of the selector blocks around `pivot`.
+    fn selector_extent(&self, sel: &Selector, pivot: Vec3) -> Vec3 {
+        let sel_blocks = self.selector_blocks(sel, 0.0);
+        let mut r = Vec3::ZERO;
+        let bs = BS as f32 * self.h;
+        for &k in &sel_blocks {
+            let o = k.origin_cell().as_vec3() * self.h;
+            let far = o + Vec3::splat(bs);
+            for cx in [o.x, far.x] {
+                for cy in [o.y, far.y] {
+                    for cz in [o.z, far.z] {
+                        let q = (Vec3::new(cx, cy, cz) - pivot).abs();
+                        r = r.max(q);
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// Affine warp of the geometry inside the selector around `pivot`:
+    /// rotate (degrees), uniform scale, then translate. Soft lock.
+    pub fn warp(
+        &mut self,
+        sel: &Selector,
+        pivot: Vec3,
+        translate_mm: Vec3,
+        rotate_deg: Vec3,
+        scale: f32,
+        falloff_mm: f32,
+    ) -> Result<EditStats, SdfError> {
+        let rot = Quat::from_euler(
+            glam::EulerRot::XYZ,
+            rotate_deg.x.to_radians(),
+            rotate_deg.y.to_radians(),
+            rotate_deg.z.to_radians(),
+        );
+        let scale = if scale.abs() < 1e-3 { 1.0 } else { scale };
+        let ext = self.selector_extent(sel, pivot);
+        let max_r = ext.length();
+        // The inverse transform moves a point at distance `r` from the pivot by
+        // at most `r * |1/s - 1| + (r/s) * chord(angle) + |t|/s`, where `chord`
+        // is the chord length for a unit radius. The weight only shrinks it.
+        let inv_scale = 1.0 / scale;
+        let m = glam::Mat3::from_quat(rot);
+        let cos_angle = (((m.x_axis.x + m.y_axis.y + m.z_axis.z) - 1.0) * 0.5).clamp(-1.0, 1.0);
+        let chord: f32 = (2.0 - 2.0 * cos_angle).max(0.0).sqrt();
+        let margin = translate_mm.length() * inv_scale
+            + max_r * ((inv_scale - 1.0).abs() + chord * inv_scale)
+            + falloff_mm
+            + self.band_mm()
+            + 2.0 * self.h;
+        let rot_inv = rot.inverse();
+        self.warp_field(sel, falloff_mm, margin, move |p| {
+            rot_inv * ((p - translate_mm) - pivot) / scale + pivot
+        })
+    }
+
+    /// Anisotropic scale about `pivot` followed by a translation, applied to
+    /// the geometry inside the selector. `scale` is per-axis and positive.
+    /// Soft lock. Used by the reference fit (global morphs).
+    pub fn warp_aniso(
+        &mut self,
+        sel: &Selector,
+        pivot: Vec3,
+        translate_mm: Vec3,
+        scale: Vec3,
+        falloff_mm: f32,
+    ) -> Result<EditStats, SdfError> {
+        let s = Vec3::new(
+            if scale.x.abs() < 1e-3 { 1.0 } else { scale.x },
+            if scale.y.abs() < 1e-3 { 1.0 } else { scale.y },
+            if scale.z.abs() < 1e-3 { 1.0 } else { scale.z },
+        );
+        let inv = Vec3::new(1.0 / s.x, 1.0 / s.y, 1.0 / s.z);
+        let ext = self.selector_extent(sel, pivot);
+        let margin = (ext.x * (inv.x - 1.0).abs()
+            + ext.y * (inv.y - 1.0).abs()
+            + ext.z * (inv.z - 1.0).abs())
+            + translate_mm.x.abs() * inv.x
+            + translate_mm.y.abs() * inv.y
+            + translate_mm.z.abs() * inv.z
+            + falloff_mm
+            + self.band_mm()
+            + 2.0 * self.h;
+        self.warp_field(sel, falloff_mm, margin, move |p| {
+            pivot + (p - translate_mm - pivot) * inv
         })
     }
 

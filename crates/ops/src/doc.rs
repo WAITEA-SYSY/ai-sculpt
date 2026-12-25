@@ -1,7 +1,8 @@
-//! Document and copy-on-write revision history.
+﻿//! Document and copy-on-write revision history.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sculpt_refs::RefStore;
 use sculpt_sdf::Grid;
 
 use crate::OpsError;
@@ -67,6 +68,8 @@ pub struct Document {
     current: RevId,
     /// Acceptance criteria, checked by [`crate::criteria::criteria_check`].
     pub criteria: Vec<Criterion>,
+    /// Reference views (silhouettes, landmarks) for fitting and criteria.
+    pub refs: RefStore,
 }
 
 impl Document {
@@ -84,6 +87,7 @@ impl Document {
             }],
             current: 0,
             criteria: Vec::new(),
+            refs: RefStore::new(),
         }
     }
 
@@ -99,6 +103,7 @@ impl Document {
             }],
             current: 0,
             criteria: Vec::new(),
+            refs: RefStore::new(),
         }
     }
 
