@@ -5,6 +5,17 @@ use std::collections::HashMap;
 use glam::Vec3;
 use sculpt_sdf::Mesh;
 
+/// Closest-point query result on a triangle mesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosestHit {
+    /// Distance in millimetres.
+    pub distance: f32,
+    /// Closest point on the surface.
+    pub point: Vec3,
+    /// Index of the triangle that owns `point`.
+    pub triangle: usize,
+}
+
 /// Spatial hash over the triangles of a [`Mesh`] answering "closest point on
 /// the surface" queries by expanding rings of hash cells around the query.
 ///
@@ -64,14 +75,15 @@ impl SurfaceIndex {
         self.tris.len()
     }
 
-    /// Closest point on the surface to `p` and its distance in mm.
-    pub fn closest(&self, p: Vec3) -> Option<(f32, Vec3)> {
+    /// Closest point on the surface to `p`, its distance and owning triangle.
+    pub fn closest_hit(&self, p: Vec3) -> Option<ClosestHit> {
         if self.tris.is_empty() {
             return None;
         }
         let c = (p * self.inv_cell).floor().as_ivec3();
         let mut best_d2 = f32::INFINITY;
         let mut best_q = p;
+        let mut best_tri = 0usize;
         let mut r = 0i32;
         loop {
             for dz in -r..=r {
@@ -89,6 +101,7 @@ impl SurfaceIndex {
                                 if d2 < best_d2 {
                                     best_d2 = d2;
                                     best_q = q;
+                                    best_tri = ti as usize;
                                 }
                             }
                         }
@@ -104,12 +117,28 @@ impl SurfaceIndex {
             }
             r += 1;
         }
-        Some((best_d2.sqrt(), best_q))
+        Some(ClosestHit {
+            distance: best_d2.sqrt(),
+            point: best_q,
+            triangle: best_tri,
+        })
+    }
+
+    /// Closest point on the surface to `p` and its distance in mm.
+    pub fn closest(&self, p: Vec3) -> Option<(f32, Vec3)> {
+        self.closest_hit(p).map(|h| (h.distance, h.point))
     }
 
     /// Distance in mm from `p` to the closest point on the surface.
     pub fn nearest_distance(&self, p: Vec3) -> f32 {
         self.closest(p).map(|(d, _)| d).unwrap_or(0.0)
+    }
+
+    /// Unit normal of the triangle with index `triangle`, oriented by the mesh
+    /// winding (outward for a positively-oriented mesh). `None` if degenerate.
+    pub fn triangle_normal(&self, triangle: usize) -> Option<Vec3> {
+        let t = self.tris.get(triangle)?;
+        (t[1] - t[0]).cross(t[2] - t[0]).try_normalize()
     }
 }
 

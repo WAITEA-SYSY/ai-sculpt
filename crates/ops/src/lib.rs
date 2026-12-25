@@ -3,18 +3,18 @@
 //! * [`Document`] keeps the revision DAG: every commit appends a child of the
 //!   current revision, [`Document::rollback`] and [`Document::checkout`] never
 //!   rewrite history, they only add or move the head.
-//! * Revisions share storage: a [`Grid`] clone is O(1) (`Arc` + `im` maps) and
-//!   edits only replace the blocks they touched, so old revisions stay cheap.
+//! * Revisions share storage: a [`Grid`](sculpt_sdf::Grid) clone is O(1)
+//!   (`Arc` + `im` maps) and edits only replace the blocks they touched, so old
+//!   revisions stay cheap.
 //! * [`diff`] compares grids and revisions: IoU, volume delta, surface
 //!   distances and the changed bounds.
 
 pub mod diff;
 pub mod doc;
-pub mod surface;
 
 pub use diff::{DeltaSummary, DiffSummary, changed_region, delta_summary, diff_grids, diff_revs};
 pub use doc::{Document, HistoryEntry, OpRecord, RevId, Revision, now_ms};
-pub use surface::SurfaceIndex;
+pub use sculpt_measure::SurfaceIndex;
 
 /// Errors returned by document-level operations.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

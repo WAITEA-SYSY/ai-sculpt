@@ -273,6 +273,7 @@ dependencies = [
 name = "sculpt-measure"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "sculpt-sdf",
 ]
 
@@ -281,6 +282,7 @@ name = "sculpt-ops"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "sculpt-measure",
  "sculpt-sdf",
  "thiserror",
 ]

@@ -8,7 +8,8 @@ use glam::Vec3;
 use sculpt_sdf::block::decode_code;
 use sculpt_sdf::{Aabb, BS, BS3, BlockKey, Grid};
 
-use crate::surface::SurfaceIndex;
+use sculpt_measure::SurfaceIndex;
+
 use crate::{Document, OpsError, RevId};
 
 /// Metrics change of a revision relative to its parent (stored in history).
