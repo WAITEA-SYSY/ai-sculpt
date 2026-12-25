@@ -10,6 +10,6 @@ name = "sculpt_ops"
 path = "src/lib.rs"
 
 [dependencies]
+glam = "0.30"
 sculpt-sdf = { path = "../sdf" }
-sculpt-measure = { path = "../measure" }
-sculpt-refs = { path = "../refs" }
+thiserror = "2"

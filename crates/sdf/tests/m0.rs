@@ -27,7 +27,10 @@ fn sphere_field_accuracy_and_signs() {
     // Deep inside is clamped negative; far outside is positive.
     let center = g.sample_cell(IVec3::ZERO);
     assert!(center < 0.0);
-    assert!((center + 4.0 * h).abs() < 1e-5, "center should be clamped to -band*h, got {center}");
+    assert!(
+        (center + 4.0 * h).abs() < 1e-5,
+        "center should be clamped to -band*h, got {center}"
+    );
     let outside = g.sample_cell(IVec3::new(400, 0, 0));
     assert!(outside > 0.0);
     assert!((outside - 4.0 * h).abs() < 1e-5);
@@ -52,7 +55,10 @@ fn sphere_field_accuracy_and_signs() {
     assert!(checked > 1000, "too few band samples checked: {checked}");
     // Encoding resolution is band/32767 cells; allow a small trilinear-free margin.
     let tolerance = 4.0 / 32767.0 * h * 1.5;
-    assert!(max_err <= tolerance, "max band error {max_err} > {tolerance}");
+    assert!(
+        max_err <= tolerance,
+        "max band error {max_err} > {tolerance}"
+    );
 }
 
 #[test]
@@ -95,9 +101,20 @@ fn sphere_mesh_is_watertight_and_accurate() {
     let exact_a = 4.0 * PI * r * r;
     let v = mesh.volume();
     let a = mesh.surface_area();
-    assert!(v > 0.0, "mesh orientation is inverted (negative volume {v})");
-    assert!(rel_err(v, exact_v) < 0.003, "volume {v} vs exact {exact_v} (rel {})", rel_err(v, exact_v));
-    assert!(rel_err(a, exact_a) < 0.003, "area {a} vs exact {exact_a} (rel {})", rel_err(a, exact_a));
+    assert!(
+        v > 0.0,
+        "mesh orientation is inverted (negative volume {v})"
+    );
+    assert!(
+        rel_err(v, exact_v) < 0.003,
+        "volume {v} vs exact {exact_v} (rel {})",
+        rel_err(v, exact_v)
+    );
+    assert!(
+        rel_err(a, exact_a) < 0.003,
+        "area {a} vs exact {exact_a} (rel {})",
+        rel_err(a, exact_a)
+    );
 
     let b = mesh.bounds().unwrap();
     for axis in [b.min.x, b.min.y, b.min.z] {
@@ -127,8 +144,16 @@ fn capsule_mesh_metrics() {
     let v = mesh.volume();
     let a = mesh.surface_area();
     assert!(v > 0.0);
-    assert!(rel_err(v, exact_v) < 0.005, "capsule volume {v} vs {exact_v} (rel {})", rel_err(v, exact_v));
-    assert!(rel_err(a, exact_a) < 0.005, "capsule area {a} vs {exact_a} (rel {})", rel_err(a, exact_a));
+    assert!(
+        rel_err(v, exact_v) < 0.005,
+        "capsule volume {v} vs {exact_v} (rel {})",
+        rel_err(v, exact_v)
+    );
+    assert!(
+        rel_err(a, exact_a) < 0.005,
+        "capsule area {a} vs {exact_a} (rel {})",
+        rel_err(a, exact_a)
+    );
 
     // Probe along the axis: inside until z = len/2 + r.
     let inside = g.sample(Vec3::new(0.0, 0.0, len * 0.5 + r - 1.0));
@@ -151,8 +176,16 @@ fn box_mesh_metrics() {
     let v = mesh.volume();
     let a = mesh.surface_area();
     assert!(v > 0.0);
-    assert!(rel_err(v, exact_v) < 0.02, "box volume {v} vs {exact_v} (rel {})", rel_err(v, exact_v));
-    assert!(rel_err(a, exact_a) < 0.02, "box area {a} vs {exact_a} (rel {})", rel_err(a, exact_a));
+    assert!(
+        rel_err(v, exact_v) < 0.02,
+        "box volume {v} vs {exact_v} (rel {})",
+        rel_err(v, exact_v)
+    );
+    assert!(
+        rel_err(a, exact_a) < 0.02,
+        "box area {a} vs {exact_a} (rel {})",
+        rel_err(a, exact_a)
+    );
 }
 
 #[test]
@@ -176,7 +209,11 @@ fn ellipsoid_zero_set_and_volume() {
     let exact_v = 4.0 / 3.0 * PI * radii.x * radii.y * radii.z;
     let v = mesh.volume();
     assert!(v > 0.0);
-    assert!(rel_err(v, exact_v) < 0.01, "ellipsoid volume {v} vs {exact_v} (rel {})", rel_err(v, exact_v));
+    assert!(
+        rel_err(v, exact_v) < 0.01,
+        "ellipsoid volume {v} vs {exact_v} (rel {})",
+        rel_err(v, exact_v)
+    );
 }
 
 #[test]
@@ -197,7 +234,10 @@ fn deterministic_rebuild_and_mesh() {
     assert_eq!(g1.stats(), g2.stats());
     let m1 = g1.extract_mesh();
     let m2 = g2.extract_mesh();
-    assert_eq!(m1.positions, m2.positions, "vertex positions differ between runs");
+    assert_eq!(
+        m1.positions, m2.positions,
+        "vertex positions differ between runs"
+    );
     assert_eq!(m1.triangles, m2.triangles, "triangles differ between runs");
     assert!(m1.is_watertight());
     assert!(m1.volume() > 0.0);
@@ -215,5 +255,10 @@ fn union_of_two_spheres_has_expected_volume_bounds() {
     // Disjoint closed surfaces in one mesh: every edge appears twice, so it is still edge-watertight.
     assert!(mesh.is_watertight());
     let exact_v = 2.0 * 4.0 / 3.0 * PI * r * r * r;
-    assert!(rel_err(mesh.volume(), exact_v) < 0.005, "volume {} vs {}", mesh.volume(), exact_v);
+    assert!(
+        rel_err(mesh.volume(), exact_v) < 0.005,
+        "volume {} vs {}",
+        mesh.volume(),
+        exact_v
+    );
 }

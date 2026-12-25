@@ -67,7 +67,7 @@ pub fn decode_code(code: i16, band: f32) -> f32 {
 }
 
 /// A band block: 4096 quantized signed distances, optionally 4096 region labels.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BandBlock {
     /// Encoded `clamp(phi / h, -band, band)` scaled to the full i16 range.
     pub phi: Box<[i16; BS3]>,
@@ -103,7 +103,7 @@ impl BitGrid {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.dims.iter().any(|&d| d == 0)
+        self.dims.contains(&0)
     }
 
     pub fn lo(&self) -> [i32; 3] {
@@ -202,7 +202,7 @@ impl BitGrid {
         let mut next = BitGrid {
             lo: new_lo,
             dims,
-            bits: vec![0u64; (dims[0] as usize * dims[1] as usize * dims[2] as usize + 63) / 64],
+            bits: vec![0u64; (dims[0] as usize * dims[1] as usize * dims[2] as usize).div_ceil(64)],
         };
         if !self.is_empty() {
             for key in self.iter_set() {

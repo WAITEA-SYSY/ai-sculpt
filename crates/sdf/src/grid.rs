@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use glam::{IVec3, Vec3};
-use rayon::prelude::*;
 
 use crate::block::{
     BS, BS3, BandBlock, BitGrid, BlockKey, CODE_MAX, cell_to_block, decode_code, encode_phi,
     local_coords, local_index,
 };
 use crate::primitive::{Aabb, Primitive};
+use crate::region::{Region, default_regions};
 
 /// Result of adding a primitive to the grid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,6 +37,8 @@ pub struct GridStats {
 /// * Only blocks intersecting the band `|phi| <= band_cells * h` store data.
 /// * Everything beyond the band is represented by the `solid` bitset (inside)
 ///   or by absence (outside); sampling there returns `±band_mm`.
+///
+/// Cloning a `Grid` is cheap: all heavy fields are behind `Arc` (copy-on-write).
 #[derive(Clone)]
 pub struct Grid {
     /// Cell size in millimetres.
@@ -44,9 +46,13 @@ pub struct Grid {
     /// Band half-width in cells: values are stored for `|phi| <= band_cells * h`.
     pub band_cells: f32,
     /// Band blocks, keyed by block coordinates.
-    pub blocks: im::HashMap<BlockKey, Arc<BandBlock>>,
+    pub blocks: Arc<im::HashMap<BlockKey, Arc<BandBlock>>>,
     /// Blocks completely inside and farther than the band from the surface.
-    pub solid: BitGrid,
+    pub solid: Arc<BitGrid>,
+    /// Region id for each solid block (default 0 = body).
+    pub solid_region: Arc<im::HashMap<BlockKey, u16>>,
+    /// Region table; index == region id. Region 0 is `body`.
+    pub regions: Arc<Vec<Region>>,
 }
 
 impl Grid {
@@ -56,8 +62,10 @@ impl Grid {
         Self {
             h,
             band_cells,
-            blocks: im::HashMap::new(),
-            solid: BitGrid::empty(),
+            blocks: Arc::new(im::HashMap::new()),
+            solid: Arc::new(BitGrid::empty()),
+            solid_region: Arc::new(im::HashMap::new()),
+            regions: Arc::new(default_regions()),
         }
     }
 
@@ -100,6 +108,52 @@ impl Grid {
         }
     }
 
+    /// Region label of a lattice point. 0 = body, 0 for empty space.
+    pub fn label_at(&self, c: IVec3) -> u16 {
+        let key = cell_to_block(c);
+        if let Some(block) = self.blocks.get(&key) {
+            if let Some(labels) = &block.labels {
+                let [lx, ly, lz] = local_coords(c);
+                return labels[local_index(lx, ly, lz)];
+            }
+            return 0;
+        }
+        if self.solid.get(key) {
+            return self.solid_region.get(&key).copied().unwrap_or(0);
+        }
+        0
+    }
+
+    /// True if the region `id` or any of its ancestors is locked.
+    pub fn region_is_locked(&self, id: u16) -> bool {
+        crate::region::region_locked(&self.regions, id)
+    }
+
+    /// True if a lattice point belongs to a locked region.
+    pub fn is_locked_at(&self, c: IVec3) -> bool {
+        self.region_is_locked(self.label_at(c))
+    }
+
+    pub fn region_by_name(&self, name: &str) -> Option<&Region> {
+        self.regions.iter().find(|r| r.name == name)
+    }
+
+    /// Finds a region by name or creates it under `parent`. Returns its id.
+    pub fn ensure_region(&mut self, name: &str, parent: Option<u16>) -> u16 {
+        if let Some(r) = self.region_by_name(name) {
+            return r.id;
+        }
+        let regions = Arc::make_mut(&mut self.regions);
+        let id = regions.len() as u16;
+        regions.push(Region {
+            id,
+            name: name.to_string(),
+            parent,
+            locked: false,
+        });
+        id
+    }
+
     /// Trilinearly interpolated signed distance at a world point (mm).
     pub fn sample(&self, p: Vec3) -> f32 {
         let q = p / self.h;
@@ -108,9 +162,7 @@ impl Grid {
         let x0 = i.x as i32;
         let y0 = i.y as i32;
         let z0 = i.z as i32;
-        let c = |dx: i32, dy: i32, dz: i32| {
-            self.sample_cell(IVec3::new(x0 + dx, y0 + dy, z0 + dz))
-        };
+        let c = |dx: i32, dy: i32, dz: i32| self.sample_cell(IVec3::new(x0 + dx, y0 + dy, z0 + dz));
         let c00 = c(0, 0, 0) * (1.0 - f.x) + c(1, 0, 0) * f.x;
         let c10 = c(0, 1, 0) * (1.0 - f.x) + c(1, 1, 0) * f.x;
         let c01 = c(0, 0, 1) * (1.0 - f.x) + c(1, 0, 1) * f.x;
@@ -137,215 +189,75 @@ impl Grid {
         if len > 1e-8 { Some(g / len) } else { None }
     }
 
-    /// Union with an analytic primitive. Returns statistics about touched blocks.
-    pub fn add_primitive(&mut self, prim: &Primitive) -> RasterStats {
-        let h = self.h;
-        let band = self.band_cells;
-        let bm = self.band_mm();
-        let margin = bm + h;
-        let aabb = prim.aabb().expand(margin);
-        let (kmin, kmax) = block_range_for_aabb(aabb, h);
-        self.ensure_block_bounds(kmin, kmax);
+    // ---- low-level mutation helpers (used by CSG / edits / redistance) ----
 
-        // Deterministic list of candidate block keys.
-        let mut keys: Vec<BlockKey> = Vec::new();
-        for z in kmin.z..=kmax.z {
-            for y in kmin.y..=kmax.y {
-                for x in kmin.x..=kmax.x {
-                    keys.push(BlockKey::new(x, y, z));
-                }
+    pub fn blocks_mut(&mut self) -> &mut im::HashMap<BlockKey, Arc<BandBlock>> {
+        Arc::make_mut(&mut self.blocks)
+    }
+
+    pub fn solid_mut(&mut self) -> &mut BitGrid {
+        Arc::make_mut(&mut self.solid)
+    }
+
+    pub fn solid_region_mut(&mut self) -> &mut im::HashMap<BlockKey, u16> {
+        Arc::make_mut(&mut self.solid_region)
+    }
+
+    /// Replaces a block with a band block.
+    pub fn set_band(&mut self, key: BlockKey, block: BandBlock) {
+        self.blocks_mut().insert(key, Arc::new(block));
+        self.solid_mut().clear(key);
+        self.solid_region_mut().remove(&key);
+    }
+
+    /// Marks a block as completely solid (inside, beyond the band).
+    pub fn set_solid(&mut self, key: BlockKey, region: u16) {
+        self.blocks_mut().remove(&key);
+        self.solid_mut().set(key);
+        if region != 0 {
+            self.solid_region_mut().insert(key, region);
+        } else {
+            self.solid_region_mut().remove(&key);
+        }
+    }
+
+    /// Marks a block as empty (outside, beyond the band).
+    pub fn set_empty(&mut self, key: BlockKey) {
+        self.blocks_mut().remove(&key);
+        self.solid_mut().clear(key);
+        self.solid_region_mut().remove(&key);
+    }
+
+    /// All occupied blocks (band ∪ solid), sorted deterministically.
+    pub fn occupied_keys(&self) -> Vec<BlockKey> {
+        let mut keys: Vec<BlockKey> = self.blocks.keys().copied().collect();
+        for k in self.solid.iter_set() {
+            if !self.blocks.contains_key(&k) {
+                keys.push(k);
             }
         }
         keys.sort_unstable();
-
-        let lipschitz = prim.lipschitz();
-        let half_diag = (BS as f32) * h * 0.5 * 3.0_f32.sqrt();
-
-        enum Update {
-            Band(BlockKey, Arc<BandBlock>),
-            Solid(BlockKey),
-            Empty(BlockKey),
-        }
-        struct Outcome {
-            update: Option<Update>,
-            evaluated: bool,
-            changed: bool,
-        }
-
-        let this: &Grid = self;
-        let results: Vec<Outcome> = keys
-            .par_iter()
-            .map(|&key| {
-                let old_band = this.blocks.get(&key);
-                let old_solid = this.solid.get(key);
-                if old_solid {
-                    // Union with a completely-inside block changes nothing.
-                    return Outcome {
-                        update: None,
-                        evaluated: false,
-                        changed: false,
-                    };
-                }
-
-                let origin = key.origin_cell();
-                let center =
-                    (origin.as_vec3() + Vec3::splat(BS as f32 * 0.5 - 0.5)) * h;
-                let dc = prim.sdf(center);
-                let reach = half_diag * lipschitz;
-
-                if dc - reach > bm {
-                    // Entire block is beyond the band on the outside; union changes nothing.
-                    return Outcome {
-                        update: None,
-                        evaluated: false,
-                        changed: false,
-                    };
-                }
-                if dc + reach < -bm {
-                    // Entire block is beyond the band on the inside: becomes Solid.
-                    let changed = !old_solid || old_band.is_some();
-                    return Outcome {
-                        update: Some(Update::Solid(key)),
-                        evaluated: false,
-                        changed,
-                    };
-                }
-
-                // Dense evaluation of the primitive in this block.
-                let mut out: Box<[i16; BS3]> = Box::new([0; BS3]);
-                let mut all_pos = true;
-                let mut all_neg = true;
-                for lz in 0..BS {
-                    for ly in 0..BS {
-                        for lx in 0..BS {
-                            let idx = local_index(lx, ly, lz);
-                            let w = (origin.as_vec3()
-                                + Vec3::new(lx as f32, ly as f32, lz as f32))
-                                * h;
-                            let pcode = encode_phi(prim.sdf(w) / h, band);
-                            let old_code = match old_band {
-                                Some(b) => b.phi[idx],
-                                None => CODE_MAX,
-                            };
-                            let new_code = old_code.min(pcode);
-                            out[idx] = new_code;
-                            if new_code != CODE_MAX {
-                                all_pos = false;
-                            }
-                            if new_code != -CODE_MAX {
-                                all_neg = false;
-                            }
-                        }
-                    }
-                }
-
-                if all_pos {
-                    let changed = old_band.is_some();
-                    Outcome {
-                        update: Some(Update::Empty(key)),
-                        evaluated: true,
-                        changed,
-                    }
-                } else if all_neg {
-                    let changed = old_band.is_some() || !old_solid;
-                    Outcome {
-                        update: Some(Update::Solid(key)),
-                        evaluated: true,
-                        changed,
-                    }
-                } else {
-                    let changed = match old_band {
-                        Some(b) => b.phi[..] != out[..],
-                        None => true,
-                    };
-                    if changed {
-                        Outcome {
-                            update: Some(Update::Band(
-                                key,
-                                Arc::new(BandBlock {
-                                    phi: out,
-                                    labels: None,
-                                }),
-                            )),
-                            evaluated: true,
-                            changed: true,
-                        }
-                    } else {
-                        Outcome {
-                            update: None,
-                            evaluated: true,
-                            changed: false,
-                        }
-                    }
-                }
-            })
-            .collect();
-
-        let mut stats = RasterStats::default();
-        for outcome in results {
-            if outcome.evaluated {
-                stats.cells_evaluated += BS3 as u64;
-            }
-            if outcome.changed {
-                stats.changed_blocks += 1;
-            }
-            match outcome.update {
-                Some(Update::Band(key, block)) => {
-                    self.solid.clear(key);
-                    self.blocks.insert(key, block);
-                }
-                Some(Update::Solid(key)) => {
-                    self.blocks.remove(&key);
-                    self.solid.set(key);
-                }
-                Some(Update::Empty(key)) => {
-                    self.blocks.remove(&key);
-                    self.solid.clear(key);
-                }
-                None => {}
-            }
-        }
-        stats.band_blocks = self.blocks.len();
-        stats.solid_blocks = self.solid.count_ones();
-        stats
-    }
-
-    fn ensure_block_bounds(&mut self, kmin: BlockKey, kmax: BlockKey) {
-        self.solid.ensure_block_range(
-            [kmin.x, kmin.y, kmin.z],
-            [kmax.x, kmax.y, kmax.z],
-        );
+        keys
     }
 
     /// Conservative bounding box of all occupied blocks (mm, block-aligned).
     pub fn bounds_mm(&self) -> Option<Aabb> {
+        let keys: Vec<BlockKey> = self.occupied_keys();
+        if keys.is_empty() {
+            return None;
+        }
         let mut min = [i32::MAX; 3];
         let mut max = [i32::MIN; 3];
-        let mut any = false;
-        let mut include = |k: BlockKey| {
-            any = true;
+        for k in keys {
             min[0] = min[0].min(k.x);
             min[1] = min[1].min(k.y);
             min[2] = min[2].min(k.z);
             max[0] = max[0].max(k.x);
             max[1] = max[1].max(k.y);
             max[2] = max[2].max(k.z);
-        };
-        for &k in self.blocks.keys() {
-            include(k);
-        }
-        for k in self.solid.iter_set() {
-            include(k);
-        }
-        if !any {
-            return None;
         }
         let bs = BS as f32 * self.h;
-        let lo = Vec3::new(
-            min[0] as f32 * bs,
-            min[1] as f32 * bs,
-            min[2] as f32 * bs,
-        );
+        let lo = Vec3::new(min[0] as f32 * bs, min[1] as f32 * bs, min[2] as f32 * bs);
         let hi = Vec3::new(
             (max[0] + 1) as f32 * bs,
             (max[1] + 1) as f32 * bs,
@@ -353,13 +265,107 @@ impl Grid {
         );
         Some(Aabb::new(lo, hi))
     }
+
+    /// Grows the solid bitset so that it covers the inclusive block range.
+    pub fn ensure_bounds(&mut self, kmin: BlockKey, kmax: BlockKey) {
+        self.solid_mut()
+            .ensure_block_range([kmin.x, kmin.y, kmin.z], [kmax.x, kmax.y, kmax.z]);
+    }
+
+    /// Builds a band / solid / empty block from raw lattice values (mm).
+    /// `labels`, if given, is applied for band blocks and for solid blocks the
+    /// majority label is used.
+    pub fn classify_block(
+        &mut self,
+        key: BlockKey,
+        vals_mm: &[f32; BS3],
+        labels: Option<&[u16; BS3]>,
+        region_hint: u16,
+    ) {
+        let band = self.band_cells;
+        let h = self.h;
+        let mut out: Box<[i16; BS3]> = Box::new([0; BS3]);
+        let mut all_pos = true;
+        let mut all_neg = true;
+        for i in 0..BS3 {
+            let code = encode_phi(vals_mm[i] / h, band);
+            out[i] = code;
+            if code != CODE_MAX {
+                all_pos = false;
+            }
+            if code != -CODE_MAX {
+                all_neg = false;
+            }
+        }
+        if all_pos {
+            self.set_empty(key);
+        } else if all_neg {
+            let region = labels
+                .map(|l| {
+                    let mut counts = std::collections::HashMap::new();
+                    for &x in l.iter() {
+                        *counts.entry(x).or_insert(0usize) += 1;
+                    }
+                    counts
+                        .into_iter()
+                        .max_by_key(|&(id, c)| (c, std::cmp::Reverse(id)))
+                        .map(|(id, _)| id)
+                        .unwrap_or(region_hint)
+                })
+                .unwrap_or(region_hint);
+            self.set_solid(key, region);
+        } else {
+            let labels = labels.map(|l| Box::new(*l));
+            self.set_band(key, BandBlock { phi: out, labels });
+        }
+    }
+
+    /// Union with an analytic primitive. Returns statistics about touched blocks.
+    pub fn add_primitive(&mut self, prim: &Primitive) -> RasterStats {
+        self.combine_primitive(prim, crate::csg::Combine::Union, 0.0, 0)
+    }
+}
+
+/// Expands a block set by `n` blocks in every direction (deduplicated, sorted).
+pub fn expand_keys(keys: &[BlockKey], n: i32) -> Vec<BlockKey> {
+    if n <= 0 || keys.is_empty() {
+        let mut v = keys.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        return v;
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for k in keys {
+        for dz in -n..=n {
+            for dy in -n..=n {
+                for dx in -n..=n {
+                    set.insert(BlockKey::new(k.x + dx, k.y + dy, k.z + dz));
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 /// Inclusive block range covering a world-space AABB.
-fn block_range_for_aabb(aabb: Aabb, h: f32) -> (BlockKey, BlockKey) {
+pub(crate) fn block_range_for_aabb(aabb: Aabb, h: f32) -> (BlockKey, BlockKey) {
     let lo = (aabb.min / h).floor().as_ivec3();
     let hi = (aabb.max / h).ceil().as_ivec3();
     let a = cell_to_block(lo);
     let b = cell_to_block(hi);
     (a, b)
+}
+
+/// Deterministic sorted list of all block keys in an inclusive range.
+pub(crate) fn keys_in_range(kmin: BlockKey, kmax: BlockKey) -> Vec<BlockKey> {
+    let mut keys: Vec<BlockKey> = Vec::new();
+    for z in kmin.z..=kmax.z {
+        for y in kmin.y..=kmax.y {
+            for x in kmin.x..=kmax.x {
+                keys.push(BlockKey::new(x, y, z));
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys
 }

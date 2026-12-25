@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 use glam::Vec3;
-use sculpt_sdf::{Primitive, export, Grid};
+use sculpt_sdf::{Grid, Primitive, export};
 
 #[derive(Parser, Debug)]
 #[command(name = "sculpt", version, about = "ai-sculpt CLI (M0)")]
@@ -85,21 +85,42 @@ fn main() {
     let (prim, common, label) = match cli.cmd {
         Cmd::Sphere { common, radius } => {
             let label = format!("sphere radius={radius} mm");
-            (Primitive::sphere(v3(&common.center, "center"), radius), common, label)
+            (
+                Primitive::sphere(v3(&common.center, "center"), radius),
+                common,
+                label,
+            )
         }
         Cmd::Ellipsoid { common, radii } => {
             let r = v3(&radii, "radii");
             let label = format!("ellipsoid radii=({},{},{}) mm", r.x, r.y, r.z);
-            (Primitive::ellipsoid(v3(&common.center, "center"), r), common, label)
+            (
+                Primitive::ellipsoid(v3(&common.center, "center"), r),
+                common,
+                label,
+            )
         }
         Cmd::Boxy { common, half } => {
             let he = v3(&half, "half");
             let label = format!("box half=({},{},{}) mm", he.x, he.y, he.z);
-            (Primitive::boxy(v3(&common.center, "center"), he), common, label)
+            (
+                Primitive::boxy(v3(&common.center, "center"), he),
+                common,
+                label,
+            )
         }
-        Cmd::Capsule { common, a, b, radius } => {
+        Cmd::Capsule {
+            common,
+            a,
+            b,
+            radius,
+        } => {
             let label = format!("capsule radius={radius} mm");
-            (Primitive::capsule(v3(&a, "a"), v3(&b, "b"), radius), common, label)
+            (
+                Primitive::capsule(v3(&a, "a"), v3(&b, "b"), radius),
+                common,
+                label,
+            )
         }
     };
 
@@ -112,7 +133,12 @@ fn main() {
     let t_total = t0.elapsed();
 
     println!("shape: {label}");
-    println!("grid: h={} mm, band={} cells ({} mm)", common.h, common.band, grid.band_mm());
+    println!(
+        "grid: h={} mm, band={} cells ({} mm)",
+        common.h,
+        common.band,
+        grid.band_mm()
+    );
     println!(
         "field: band_blocks={} ({} KiB), solid_blocks={} ({} KiB bitset), evaluated_cells={}, changed_blocks={}",
         gstats.band_blocks,
