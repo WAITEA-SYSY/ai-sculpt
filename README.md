@@ -1,0 +1,164 @@
+# ai-sculpt
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org)
+[![MCP](https://img.shields.io/badge/MCP-stdio-6b5bd6.svg)](SKILL.md)
+
+**Детерминированный 3D-скульптинг для LLM-агентов через MCP.** Вместо «глаз» нейросети — солверы: разреженное SDF-поле, точные измерения, критерии приёмки PASS/FAIL и откат ревизий. Агент формулирует намерение типизированными командами, а геометрию считает Rust-ядро.
+
+![clay render](docs/preview_clay.png)
+
+<sub>`render {"views":["iso"],"mode":"clay"}` — модель, собранная из сферы, двух сглаженных капсул и вырезанных глазниц.</sub>
+
+## Зачем
+
+LLM плохо «видит» 3D-геометрию и не умеет считать в уме миллиметры. ai-sculpt даёт агенту MCP-инструменты, где:
+
+- каждая правка — ревизия с метриками (`delta`: объём, IoU с прошлой, границы изменений);
+- «глаза» заменены измерителями: probe, raycast, project, slice, mass_props, thickness, symmetry, components, silhouette;
+- PASS/FAIL выдаёт только `criteria_check` — правки никогда не возвращают PASS;
+- провал по критериям лечится `rollback` (откат создаёт потомка ревизии, история сохраняется);
+- референсы (фронт/профиль) дают силуэты, лендмарки и `fit_to_reference` — глобальные морфы плюс подгонку контура.
+
+## Возможности
+
+- **Ядро SDF**: разреженное поле — блоки 16³, `i16`, узкая полоса ±B ячеек (по умолчанию 4); COW-ревизии (`im` + `Arc`) — новая ревизия шарит незатронутые блоки.
+- **Меш**: Dual Contouring с QEF и корректной обработкой неоднозначных (checkerboard) граней; watertight; объём, площадь и инерция на CPU.
+- **CSG и примитивы**: sphere, ellipsoid, box (с `rot_deg`), capsule, torus; union / smooth_union (blend) / subtract / intersect.
+- **Правки**: inflate, smooth, stroke (inflate/crease/pinch/flatten), grab, warp (сдвиг/поворот/масштаб), deform (twist/taper/bend), symmetrize; fast-sweeping redistance в ROI после каждой правки.
+- **Регионы и замки**: метки регионов; жёсткие замки (`LOCKED`) для inflate/stroke/symmetrize, мягкий пропуск с `locked_skipped` для остальных.
+- **Ревизии**: DAG, `rollback`, `checkout` и ветки, `diff_revs` (IoU, Δобъёма, точные расстояния до поверхности), `history`.
+- **Измерения**: probe, raycast (first/last/all), project (точная ближайшая точка меша), slice (marching squares, площадь/периметр/дырки, PNG с осями и линейкой, SVG), mass_props, components, thickness_at/report, symmetry_error, diff.
+- **Критерии**: `criteria_set` / `criteria_check`; метрики volume, surface_area, components.count, symmetry.*, thickness.*, revision.*, lock.violation_mm, silhouette.iou, landmark.error_p95_mm; операторы `>=`, `<=`, `==`, `within`; `margin >= 0` = PASS.
+- **Референсы**: `ref_add` (PNG/JPEG, world_rect, извлечение силуэта), `ref_landmarks`, `landmark_error` (3D-цель по двум видам), `silhouette` (IoU / chamfer / PNG), `fit_to_reference` (морфы + контур, `iou_before/after`).
+- **Рендер**: clay, curvature (средняя кривизна), deviation (наложение силуэта на референс); ортографические виды.
+- **Экспорт**: STL, OBJ, GLB (glTF 2.0, метры), `.field`-снапшот поля.
+- **Интерфейсы**: MCP-сервер (stdio, JSON-RPC 2.0, 33 инструмента), CLI, [SKILL.md](SKILL.md) для агента.
+
+| curvature (`render mode:"curvature"`) | slice (`slice want:"png"`) |
+|---|---|
+| ![curvature](docs/preview_curvature.png) | ![slice](docs/preview_slice.png) |
+
+## Быстрый старт
+
+```bash
+cargo build --release          # бинарь target/release/sculpt
+cargo test --release           # 57 тестов
+```
+
+Нужен Rust с edition 2024 (проверено на 1.100).
+
+### MCP-сервер
+
+```bash
+sculpt mcp --out out           # JSON-RPC 2.0 по stdio (newline-delimited), PNG/SVG-артефакты в out/
+```
+
+Пример подключения в `opencode.json` (OpenCode):
+
+```json
+{
+  "mcp": {
+    "ai-sculpt": {
+      "type": "local",
+      "command": ["F:/APPS/ai-sculpt/target/release/sculpt.exe", "mcp", "--out", "F:/APPS/ai-sculpt/out"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Подойдёт любой MCP-клиент: сервер реализует `initialize`, `tools/list`, `tools/call`, `ping`. Инструменты возвращают `{ok:true, rev, data, summary}` или `{ok:false, rev, error:{code, message}}`; списки ≤ 20, числа округлены, `summary` на русском.
+
+### CLI
+
+```bash
+sculpt edit model.field add_primitive '{"kind":"sphere","radius_mm":10,"center":[0,0,0]}'
+sculpt edit model.field inflate '{"selector":{"sphere":{"center":[10,0,0],"radius_mm":3}},"amount_mm":0.6}'
+sculpt measure model.field slice '{"plane_normal":[0,0,1],"extent_mm":30,"want":"png"}'
+sculpt measure model.field mass_props
+sculpt export model.field model.stl      # .stl / .obj / .glb / .field
+```
+
+Снапшот `.field` — бинарный файл поля; отсутствующий файл означает пустой документ.
+
+## Как это работает
+
+```mermaid
+flowchart LR
+    A[get_state] --> B[criteria_set]
+    B --> C[блок-аут: add_primitive]
+    C --> D[assign_region / lock_region]
+    D --> E[формовка: inflate/smooth/stroke/grab/warp/deform/symmetrize]
+    E --> F[измерения: probe/slice/mass_props/silhouette/...]
+    F --> G{criteria_check}
+    G -- PASS --> H[export_mesh]
+    G -- FAIL --> I[rollback / новая правка]
+    I --> E
+```
+
+| шаг | вызов | результат |
+|---|---|---|
+| 1 | `add_primitive {"kind":"sphere","radius_mm":10}` | rev 1, объём 4187 мм³ |
+| 2 | `assign_region`, затем `inflate {"selector":{"region":"nose"},"amount_mm":0.6}` | rev 2–3, Δобъёма, IoU с прошлой ревизией |
+| 3 | `criteria_set` (volume, symmetry.iou, components.count, …) | — |
+| 4 | `criteria_check` | `{pass, passed, total, items:[{value, target, margin}]}` |
+| 5 | `rollback {"rev":1}` после FAIL | новая ревизия = состояние rev 1 |
+| 6 | `export_mesh {"path":"out/model.glb"}` | watertight-меш |
+
+Подробный сценарий для агента — в [SKILL.md](SKILL.md).
+
+## Инструменты MCP (33)
+
+| Группа | Инструменты |
+|---|---|
+| Документ | `get_state`, `history`, `diff_revs`, `rollback` |
+| Измерения | `probe`, `raycast`, `project`, `slice`, `mass_props`, `thickness_at`, `thickness_report`, `components`, `symmetry_error`, `silhouette`, `render` |
+| Критерии | `criteria_set`, `criteria_check` |
+| Референсы | `ref_add`, `ref_landmarks`, `landmark_error`, `fit_to_reference` |
+| Правки | `add_primitive`, `inflate`, `smooth`, `stroke`, `grab`, `warp`, `deform`, `symmetrize`, `assign_region`, `lock_region` |
+| Экспорт | `export_mesh`, `export_field` |
+
+У каждого инструмента есть JSON Schema (schemars) и аннотации read-only / mutating.
+
+## Архитектура
+
+```
+crates/
+  sdf/      sculpt-sdf      SDF-ядро: блоки, примитивы, CSG, правки, redistance, Dual Contouring, экспорт STL/OBJ/GLB, .field
+  measure/  sculpt-measure  probe, raycast, project, slice (marching squares + PNG/SVG), mass_props, components, thickness, symmetry, diff
+  refs/     sculpt-refs     референсы и маски, лендмарки, IoU/chamfer силуэтов, fit_morphs + fit_silhouette, deviation overlay
+  render/   sculpt-render   CPU-рендер: clay, curvature
+  ops/      sculpt-ops      Document и COW-ревизии, критерии, реестр из 33 инструментов (serde + JSON Schema), dispatch
+  mcp/      sculpt-mcp      MCP stdio-сервер (JSON-RPC 2.0)
+  cli/      sculpt-cli      CLI: mcp, state, measure, edit, export
+```
+
+Зависимости: `sdf ← measure ← refs ← ops ← mcp ← cli`, `sdf ← render ← ops`.
+
+## Числа (синтетические тесты)
+
+- Сфера r=10, h=0.25: объём и площадь в пределах 0.3%, меш watertight.
+- Срез экватора: площадь и периметр в пределах 1%; raycast ±h/10.
+- Подгонка под референсы, сфера → эллипсоид 13×7.5×10 с бугром: IoU 0.749 → **0.986** (front 0.993, side 0.979), ошибка лендмарка 5.4 → <1.0 мм, повтор после rollback побитово совпадает.
+- 57 тестов (sdf 23, measure 12, refs 2, render 3, ops 12, mcp 3, cli 2) — зелёные в release и debug; `clippy -D warnings` и `rustfmt` чисты.
+
+## Ограничения и планы
+
+- Нет встроенного LLM-агента и UI: только MCP + CLI + файлы.
+- `fit_silhouette` — эвристика по пятнам контура (не ARAP/лапласиан); `selector` и `weight` в `fit_to_reference` пока игнорируются.
+- CLI-снапшот `.field` не хранит референсы и историю ревизий (референсы живут в MCP-сессии).
+- Нет: alpha-штампов/fine-блоков, `ref_auto_landmarks`, `apply_stamp`, 3MF, matcap/WGPU.
+- Этапы M0–M4 завершены; M5-бэклог — по потребности.
+
+## Разработка
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --release --workspace
+```
+
+## Лицензия
+
+[MIT](LICENSE) © ai-sculpt contributors.
