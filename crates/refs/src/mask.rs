@@ -153,7 +153,7 @@ pub fn load_mask(path: &Path) -> Result<Mask, RefError> {
     extract_mask_from_image(&img)
 }
 
-fn encode_png(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub(crate) fn encode_rgb_png(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut bytes: Vec<u8> = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut bytes, w as u32, h as u32);
@@ -176,7 +176,7 @@ pub fn mask_to_png(mask: &Mask) -> Vec<u8> {
         };
         rgb[i * 3..i * 3 + 3].copy_from_slice(&col);
     }
-    encode_png(&rgb, mask.width, mask.height)
+    encode_rgb_png(&rgb, mask.width, mask.height)
 }
 
 /// Renders a mask as a high-contrast reference image: black shape on white.
@@ -187,7 +187,7 @@ pub fn mask_to_reference_png(mask: &Mask) -> Vec<u8> {
         let v = if inside { 0u8 } else { 255u8 };
         rgb[i * 3..i * 3 + 3].copy_from_slice(&[v, v, v]);
     }
-    encode_png(&rgb, mask.width, mask.height)
+    encode_rgb_png(&rgb, mask.width, mask.height)
 }
 
 /// Writes PNG bytes to a file.

@@ -10,4 +10,6 @@ name = "sculpt_render"
 path = "src/lib.rs"
 
 [dependencies]
+glam = "0.30"
+png = "0.18"
 sculpt-sdf = { path = "../sdf" }

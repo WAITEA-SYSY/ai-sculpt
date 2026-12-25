@@ -3,6 +3,7 @@
 pub mod fit;
 pub mod landmark;
 pub mod mask;
+pub mod overlay;
 pub mod store;
 
 pub use fit::{
@@ -14,6 +15,7 @@ pub use mask::{
     Mask, MaskStats, boundary_pixels, chamfer_mm, decode_png, downsample_mask,
     extract_mask_from_image, iou_masks, load_mask, mask_to_png, mask_to_reference_png, write_png,
 };
+pub use overlay::{OverlayResult, deviation_overlay};
 pub use store::{Landmark, RefImage, RefStore, WorldRect};
 
 /// Errors returned by reference handling.

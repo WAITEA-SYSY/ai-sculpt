@@ -80,6 +80,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `landmark_error` | read | `ref_id?, names?` | p95_mm, max_mm, count, items[{name,error_mm,target}] |
 | `silhouette` | read | `ref_id?` / `view?`, `px?` | size_px, iou, chamfer_mm, bounds_px, foreground_frac, mask_png |
 | `fit_to_reference` | edit | `ref_id?`/`view?`, `mode?` (both/morphs/silhouette), `max_iter?` | fit:{iou_before, iou_after, per_view, displacement, morph, evals, silhouette_iterations}, delta |
+| `render` | read | `views?` (front/back/left/right/top/bottom/iso..iso4/"x,y,z"), `mode?` (clay/curvature/deviation), `size_px?`, `extent_mm?`, `ref_id?`/`view?` | images[{view, path, width, height, coverage}]; у deviation ещё iou, missing_frac, excess_frac, overlap_frac |
 | `criteria_set` | state | `items:[{name, metric, args?, op, value}]` | count, names |
 | `criteria_check` | read | — | pass, passed, total, items[{name,metric,value,target,pass,margin,error?}] |
 | `add_primitive` | edit | `kind, center?, radius_mm?, radii_mm?, half_extents_mm?, a?, b?, combine?, blend_mm?, region?` | delta |
@@ -125,6 +126,17 @@ id референса или имя вида, либо `args.view`), `landmark.e
 5. Недоволен — `rollback` и другой `fit_to_reference`/ручные правки; PASS — только
    `criteria_check`.
 
+## Визуальная проверка (`render`)
+
+- `render {"views":["front","iso"],"mode":"clay"}` — глиняный рендер (мягкий свет,
+  блик); `mode:"curvature"` — карта средней кривизны (выпуклое тёплое, вогнутое
+  синее, плоское серое); `mode:"deviation","ref_id":1` — наложение силуэта модели
+  на референс: серо-зелёное — совпало, синее — не хватает материала, красное —
+  лишнее, белый контур — граница референса.
+- PNG-файлы лежат в каталоге `--out`; в ответе — пути, размер и доля покрытия
+  (`coverage`). Решения всё равно принимай по числам и критериям: рендер — для
+  глаз человека/агента, PASS даёт только `criteria_check`.
+
 ## Параметры и ограничения
 
 - Ячейка `h` и полоса задаются при старте сервера (`--h 0.25 --band 4` → полоса
@@ -136,8 +148,10 @@ id референса или имя вида, либо `args.view`), `landmark.e
 - `grab`/`warp`/`deform`/`smooth` — мягкие к замкам (`locked_skipped`);
   `inflate`/`stroke`/`symmetrize` — жёсткие (`LOCKED`).
 - `fit_to_reference` использует **все** референсы документа; `selector` и
-  `weight` пока игнорируются; `apply_stamp`, `ref_auto_landmarks` и 3D-рендер
-  видов (`render`) не реализованы.
+  `weight` пока игнорируются; `apply_stamp` и `ref_auto_landmarks` не реализованы.
+- `render` работает на CPU: clay 320 px ≈ 0.2 с на вид, curvature ≈ 0.5 с,
+  512 px ≈ 0.5–1 с (на модели ~150 блоков); `deviation` всегда рисуется в
+  разрешении референса.
 - Пока не поддерживается: `torus` и повороты примитивов в `add_primitive`,
   форматы `glb`/`3mf`.
 - Ответ об ошибке: `{ok:false, rev, error:{code,message}}`; коды: `INVALID_ARGS`,

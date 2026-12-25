@@ -455,6 +455,7 @@ dependencies = [
  "schemars",
  "sculpt-measure",
  "sculpt-refs",
+ "sculpt-render",
  "sculpt-sdf",
  "serde",
  "serde_json",
@@ -477,6 +478,8 @@ dependencies = [
 name = "sculpt-render"
 version = "0.1.0"
 dependencies = [
+ "glam",
+ "png",
  "sculpt-sdf",
 ]
 

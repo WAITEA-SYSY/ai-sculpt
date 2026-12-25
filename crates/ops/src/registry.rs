@@ -8,6 +8,7 @@ use glam::Vec3;
 use schemars::JsonSchema;
 use sculpt_measure as m;
 use sculpt_refs as refs;
+use sculpt_render as render;
 use sculpt_sdf::{
     Aabb, Combine, DeformKind, Grid, Primitive, SdfError, Selector, StrokeKind, export, field_io,
 };
@@ -564,6 +565,29 @@ pub struct SilhouetteArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct RenderArgs {
+    /// Views: "front" (+Z), "back", "left", "right", "top" (+Y), "bottom", "iso", "iso2", "iso3", "iso4" or "x,y,z".
+    /// Default: ["front", "iso"]. Ignored for mode "deviation".
+    #[serde(default)]
+    pub views: Option<Vec<String>>,
+    /// "clay" (default), "curvature" (mean curvature colours) or "deviation" (silhouette difference against a reference).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Square image size in pixels, 64..=768 (default 320).
+    #[serde(default)]
+    pub size_px: Option<u32>,
+    /// Square view side in mm; default fits the model bounds.
+    #[serde(default)]
+    pub extent_mm: Option<f32>,
+    /// Reference id for mode "deviation".
+    #[serde(default)]
+    pub ref_id: Option<u32>,
+    /// Reference view name for mode "deviation".
+    #[serde(default)]
+    pub view: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct FitArgs {
     /// Primary reference id (the fit uses all references of the document).
     #[serde(default)]
@@ -729,6 +753,13 @@ fn tool_defs() -> Vec<ToolDef> {
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<SilhouetteArgs>,
+        },
+        ToolDef {
+            name: "render",
+            description: "Render orthographic PNG views of the model: clay shading, curvature colours, or a deviation overlay against a reference view.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<RenderArgs>,
         },
         ToolDef {
             name: "fit_to_reference",
@@ -2133,6 +2164,108 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 mb, ma, disp.mean_surface_mm, disp.p95_surface_mm
             );
             edited("fit_to_reference", working, data, summary)
+        }
+        "render" => {
+            let a: RenderArgs = parse(args)?;
+            let mode = a.mode.as_deref().unwrap_or("clay");
+            let size = a.size_px.unwrap_or(320).clamp(64, 768);
+            if session.doc.grid().bounds_mm().is_none() {
+                return Err(ToolError::new(
+                    "INVALID_STATE",
+                    "модель пуста: нечего рендерить",
+                ));
+            }
+            match mode {
+                "clay" | "curvature" => {
+                    let rmode = if mode == "clay" {
+                        render::RenderMode::Clay
+                    } else {
+                        render::RenderMode::Curvature
+                    };
+                    let views = a
+                        .views
+                        .clone()
+                        .unwrap_or_else(|| vec!["front".to_string(), "iso".to_string()]);
+                    if views.is_empty() || views.len() > 6 {
+                        return Err(ToolError::new("INVALID_ARGS", "views: 1..=6"));
+                    }
+                    let mut dirs = Vec::with_capacity(views.len());
+                    for v in &views {
+                        let d = render::parse_view(v).ok_or_else(|| {
+                            ToolError::new(
+                                "INVALID_ARGS",
+                                format!("неизвестный вид «{v}» (front/back/left/right/top/bottom/iso..iso4 или \"x,y,z\")"),
+                            )
+                        })?;
+                        dirs.push(d);
+                    }
+                    let opts = render::RenderOptions {
+                        mode: rmode,
+                        size_px: size,
+                        extent_mm: a.extent_mm,
+                    };
+                    let mut images: Vec<Value> = Vec::new();
+                    for (v, d) in views.iter().zip(dirs) {
+                        let img = render::render_view(session.doc.grid(), d, &opts);
+                        let path = session.save_artifact("png", &img.png)?;
+                        images.push(json!({
+                            "view": v,
+                            "path": path,
+                            "width": img.width,
+                            "height": img.height,
+                            "coverage": round(img.coverage, 3),
+                        }));
+                    }
+                    let paths: Vec<String> = images
+                        .iter()
+                        .filter_map(|i| i["path"].as_str().map(String::from))
+                        .collect();
+                    observed(
+                        json!({"mode": mode, "size_px": size, "images": images}),
+                        format!(
+                            "рендер ({mode}, {size} px): {} вид(ов) → {}",
+                            images.len(),
+                            paths.join(", ")
+                        ),
+                    )
+                }
+                "deviation" => {
+                    if session.doc.refs.is_empty() {
+                        return Err(ToolError::new(
+                            "INVALID_STATE",
+                            "для режима deviation нужен референс: сначала ref_add",
+                        ));
+                    }
+                    let r = resolve_ref_by(&session.doc, a.ref_id, a.view.as_deref())?.clone();
+                    let ov = refs::deviation_overlay(session.doc.grid(), &r);
+                    let path = session.save_artifact("png", &ov.png)?;
+                    observed(
+                        json!({
+                            "mode": "deviation",
+                            "ref_id": r.id,
+                            "view": r.view,
+                            "path": path,
+                            "width": ov.width,
+                            "height": ov.height,
+                            "iou": round(ov.iou, 4),
+                            "missing_frac": round(ov.missing_frac, 3),
+                            "excess_frac": round(ov.excess_frac, 3),
+                            "overlap_frac": round(ov.overlap_frac, 3),
+                        }),
+                        format!(
+                            "отклонения от «{}»: IoU {:.3}, не хватает {:.1}% кадра, лишнее {:.1}%, PNG: {path}",
+                            r.view,
+                            ov.iou,
+                            ov.missing_frac * 100.0,
+                            ov.excess_frac * 100.0
+                        ),
+                    )
+                }
+                other => Err(ToolError::new(
+                    "INVALID_ARGS",
+                    format!("mode должен быть clay, curvature или deviation, получено «{other}»"),
+                )),
+            }
         }
         "export_mesh" => {
             let a: ExportMeshArgs = parse(args)?;

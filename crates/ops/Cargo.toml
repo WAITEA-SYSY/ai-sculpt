@@ -14,6 +14,7 @@ glam = "0.30"
 sculpt-sdf = { path = "../sdf" }
 sculpt-measure = { path = "../measure" }
 sculpt-refs = { path = "../refs" }
+sculpt-render = { path = "../render" }
 schemars = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

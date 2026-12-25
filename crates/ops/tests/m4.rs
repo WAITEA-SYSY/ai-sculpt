@@ -177,6 +177,54 @@ fn fit_to_reference_synthetic_e2e() {
     assert!(r["data"]["chamfer_mm"].as_f64().unwrap() > 0.3);
     assert!(PathBuf::from(r["data"]["mask_png"].as_str().unwrap()).exists());
 
+    // Render: clay views, curvature and the deviation overlay vs the reference.
+    let r = call(
+        &mut s,
+        "render",
+        json!({"views": ["front", "iso"], "mode": "clay", "size_px": 128}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let imgs = r["data"]["images"].as_array().unwrap();
+    assert_eq!(imgs.len(), 2);
+    for im in imgs {
+        let p = im["path"].as_str().unwrap();
+        assert!(
+            PathBuf::from(p).exists() && p.ends_with(".png"),
+            "render path {p}"
+        );
+        assert_eq!(im["width"], 128);
+        assert!(im["coverage"].as_f64().unwrap() > 0.1);
+    }
+    assert!(r["summary"].as_str().unwrap().contains("рендер"));
+    let r = call(
+        &mut s,
+        "render",
+        json!({"views": ["front"], "mode": "curvature", "size_px": 96}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(PathBuf::from(r["data"]["images"][0]["path"].as_str().unwrap()).exists());
+    let r = call(
+        &mut s,
+        "render",
+        json!({"mode": "deviation", "ref_id": front_id}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let ov_iou = r["data"]["iou"].as_f64().unwrap();
+    assert!(
+        (ov_iou - iou_before_front).abs() < 1e-3,
+        "deviation iou {ov_iou} vs {iou_before_front}"
+    );
+    // The starting circle lies inside the reference ellipse: material is only
+    // missing, there is no excess.
+    assert!(r["data"]["missing_frac"].as_f64().unwrap() > 0.01);
+    assert_eq!(r["data"]["excess_frac"].as_f64().unwrap(), 0.0);
+    assert!(r["data"]["overlap_frac"].as_f64().unwrap() > 0.05);
+    assert!(PathBuf::from(r["data"]["path"].as_str().unwrap()).exists());
+    let r = call(&mut s, "render", json!({"mode": "nope"}));
+    assert_eq!(r["error"]["code"], "INVALID_ARGS");
+    let r = call(&mut s, "render", json!({"views": ["nope"]}));
+    assert_eq!(r["error"]["code"], "INVALID_ARGS");
+
     let cc = call(&mut s, "criteria_check", json!({}));
     assert_eq!(cc["ok"], true, "{cc}");
     assert_eq!(cc["data"]["pass"], false);
