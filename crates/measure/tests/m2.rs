@@ -1,8 +1,12 @@
 //! M2 tests: probe, raycast, project.
 
+use std::f32::consts::PI;
+
 use glam::Vec3;
-use sculpt_measure::{RayMode, SurfaceIndex, probe, project, project_indexed, raycast};
-use sculpt_sdf::{Grid, Primitive, Selector};
+use sculpt_measure::{
+    MeasureError, RayMode, SliceSpec, SurfaceIndex, probe, project, project_indexed, raycast, slice,
+};
+use sculpt_sdf::{Combine, Grid, Primitive, Selector};
 
 fn sphere(r: f32) -> Grid {
     let mut g = Grid::new(0.25, 4.0);
@@ -350,4 +354,171 @@ fn project_lands_on_surface_with_normal_and_region() {
     // Empty grid: nothing to project onto.
     let empty = Grid::new(0.25, 4.0);
     assert!(project(&empty, Vec3::ZERO).is_none());
+}
+
+#[test]
+fn slice_sphere_equator_matches_analytic() {
+    let g = sphere(10.0);
+    let mut spec = SliceSpec::new(Vec3::ZERO, Vec3::Z);
+    spec.extent_mm = Some(30.0);
+    let s = slice(&g, &spec).unwrap();
+    let exact_area = PI * 100.0;
+    let exact_per = 2.0 * PI * 10.0;
+    assert!(
+        (s.area_mm2 - exact_area).abs() / exact_area < 0.01,
+        "slice area {} vs {exact_area}",
+        s.area_mm2
+    );
+    assert!(
+        (s.perimeter_mm - exact_per).abs() / exact_per < 0.01,
+        "slice perimeter {} vs {exact_per}",
+        s.perimeter_mm
+    );
+    assert_eq!(s.loops.len(), 1);
+    assert_eq!(s.hole_count, 0);
+    let lp = &s.loops[0];
+    assert_eq!(lp.holes, 0);
+    assert_eq!(lp.depth, 0);
+    assert!((lp.area_mm2 - exact_area).abs() / exact_area < 0.01);
+    assert_eq!(lp.perimeter_mm, s.perimeter_mm);
+    assert!(lp.points.len() > 100);
+    // All contour points lie on the plane z = 0 and on the sphere.
+    for p in &lp.points {
+        assert!(p.z.abs() < 1e-4, "point off the plane: {p:?}");
+        assert!(
+            (p.length() - 10.0).abs() < 0.15,
+            "point off the sphere: {p:?}"
+        );
+    }
+    let bb = s.bounds_mm.unwrap();
+    assert!(bb.min.x < -9.8 && bb.max.x > 9.8 && bb.min.y < -9.8 && bb.max.y > 9.8);
+    assert!(bb.max.z.abs() < 1e-4 && bb.min.z.abs() < 1e-4);
+    assert!(s.png.is_none() && s.svg.is_none());
+
+    // Auto extent covers the whole model.
+    let spec = SliceSpec::new(Vec3::ZERO, Vec3::Z);
+    let auto = slice(&g, &spec).unwrap();
+    assert!(auto.view.side_mm >= 22.0, "auto side {}", auto.view.side_mm);
+    assert!((auto.area_mm2 - s.area_mm2).abs() < exact_area * 0.01);
+
+    // Slice normal along X: the frame is (u=Y, v=Z), same area.
+    let spec = SliceSpec::new(Vec3::ZERO, Vec3::X);
+    let sx = slice(&g, &spec).unwrap();
+    assert!((sx.area_mm2 - exact_area).abs() / exact_area < 0.01);
+    let bb = sx.bounds_mm.unwrap();
+    assert!(bb.max.x.abs() < 1e-4, "plane x = 0 expected, got {bb:?}");
+
+    // Zero normal is rejected.
+    let bad = slice(&g, &SliceSpec::new(Vec3::ZERO, Vec3::ZERO));
+    assert_eq!(bad.unwrap_err(), MeasureError::ZeroNormal);
+}
+
+#[test]
+fn slice_caps_and_hollow_shell() {
+    // Sphere r=10 cut at z=6: circle of radius 8.
+    let g = sphere(10.0);
+    let s = slice(&g, &SliceSpec::new(Vec3::new(0.0, 0.0, 6.0), Vec3::Z)).unwrap();
+    let exact = PI * 64.0;
+    assert!(
+        (s.area_mm2 - exact).abs() / exact < 0.01,
+        "cap slice area {} vs {exact}",
+        s.area_mm2
+    );
+    assert_eq!(s.loops.len(), 1);
+
+    // Above the sphere: empty slice.
+    let s = slice(&g, &SliceSpec::new(Vec3::new(0.0, 0.0, 12.0), Vec3::Z)).unwrap();
+    assert_eq!(s.area_mm2, 0.0);
+    assert_eq!(s.perimeter_mm, 0.0);
+    assert!(s.loops.is_empty());
+    assert!(s.bounds_mm.is_none());
+
+    // Hollow shell: sphere r=10 minus sphere r=5 -> annulus with one hole.
+    let mut shell = g.clone();
+    let inner = Primitive::sphere(Vec3::ZERO, 5.0);
+    shell.combine_primitive(&inner, Combine::Subtract, 0.0, 0);
+    let s = slice(&shell, &SliceSpec::new(Vec3::ZERO, Vec3::Z)).unwrap();
+    let exact_area = PI * (100.0 - 25.0);
+    let exact_per = 2.0 * PI * 15.0;
+    assert!(
+        (s.area_mm2 - exact_area).abs() / exact_area < 0.015,
+        "annulus area {} vs {exact_area}",
+        s.area_mm2
+    );
+    assert!(
+        (s.perimeter_mm - exact_per).abs() / exact_per < 0.015,
+        "annulus perimeter {} vs {exact_per}",
+        s.perimeter_mm
+    );
+    assert_eq!(s.loops.len(), 1, "one outer loop: {:?}", s.loops);
+    assert_eq!(s.hole_count, 1);
+    assert_eq!(s.loops[0].holes, 1);
+    assert!((s.loops[0].area_mm2 - exact_area).abs() / exact_area < 0.015);
+}
+
+#[test]
+fn slice_png_and_svg_outputs() {
+    let g = sphere(10.0);
+    let mut spec = SliceSpec::new(Vec3::ZERO, Vec3::Z);
+    spec.extent_mm = Some(30.0);
+    spec.px_per_mm = 4.0;
+    spec.want_png = true;
+    spec.want_svg = true;
+    let s = slice(&g, &spec).unwrap();
+    assert_eq!(s.image_px, Some((120, 120)));
+
+    // PNG: valid signature, 120x120 RGB, background corners, clay inside.
+    let png_bytes = s.png.as_ref().unwrap();
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    dec.set_transformations(png::Transformations::EXPAND);
+    let mut reader = dec.read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height), (120, 120));
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    let px = |x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * 120 + x) * 3) as usize;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    // Top-left corner: background (u = 15, v = 15 -> outside).
+    assert_eq!(px(2, 2), [26, 28, 32], "corner must be background");
+    // 3 mm right and 3 mm up from the centre: clay (the centre row and column
+    // are the v=0 / u=0 axes, so sample off both).
+    let center_px = 60u32;
+    let off = (3.0f32 * 4.0) as u32;
+    assert_eq!(
+        px(center_px + off, center_px - off),
+        [206, 196, 180],
+        "inside must be clay"
+    );
+    // Just outside the surface (r > 10) is background.
+    let out = (11.5f32 * 4.0) as u32;
+    assert_eq!(px(center_px + out, center_px - off), [26, 28, 32]);
+    // The axes through the origin are drawn: the centre pixel sits on them.
+    assert_eq!(px(center_px, center_px), [124, 146, 176]);
+    // Just off the vertical axis is plain clay again.
+    assert_eq!(px(center_px - 2, center_px - off), [206, 196, 180]);
+
+    // SVG: has a path with even-odd fill and the expected viewBox.
+    let svg = s.svg.as_ref().unwrap();
+    assert!(svg.starts_with("<svg"), "svg header");
+    assert!(svg.contains("viewBox=\"0 0 30.00 30.00\""));
+    assert!(svg.contains("<path"));
+    assert!(svg.contains("fill-rule=\"evenodd\""));
+    assert!(svg.trim_end().ends_with("</svg>"));
+}
+
+#[test]
+fn slice_empty_grid_is_empty() {
+    let g = Grid::new(0.25, 4.0);
+    let mut spec = SliceSpec::new(Vec3::ZERO, Vec3::Z);
+    spec.want_png = true;
+    let s = slice(&g, &spec).unwrap();
+    assert_eq!(s.area_mm2, 0.0);
+    assert_eq!(s.perimeter_mm, 0.0);
+    assert!(s.loops.is_empty());
+    assert!(s.bounds_mm.is_none());
+    assert_eq!(s.view.side_mm, 10.0);
+    assert!(s.png.is_some());
 }
