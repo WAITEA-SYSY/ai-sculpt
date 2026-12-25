@@ -2,8 +2,14 @@ ai-sculpt — authorship, provenance and prior-art notice
 ======================================================
 
 Copyright (c) 2026 ai-sculpt contributors (GitHub: WAITEA-SYSY)
-License: MIT (see LICENSE) for the commits published on GitHub up to and
-including tag v0.1.0.
+
+License:
+- Commits up to and including tag v0.1.0 (first public release, 2026-12-25)
+  were published under the MIT license; they remain available under MIT.
+- From the commits after v0.1.0 the project is licensed under the
+  PolyForm Noncommercial License 1.0.0 (see LICENSE): free for any
+  noncommercial purpose; commercial use requires a separate commercial
+  license agreement with the author (contact: GitHub @WAITEA-SYSY).
 
 1. Authorship
 ------------

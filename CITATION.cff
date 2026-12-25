@@ -4,7 +4,7 @@ message: "If you use or refer to this software, please cite it as below."
 type: software
 version: 0.1.0
 date-released: 2026-12-25
-license: MIT
+license: PolyForm-Noncommercial-1.0.0
 authors:
   - name: "ai-sculpt contributors (WAITEA-SYSY)"
 repository-code: "https://github.com/WAITEA-SYSY/ai-sculpt"

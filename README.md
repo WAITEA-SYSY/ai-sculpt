@@ -1,6 +1,6 @@
 # ai-sculpt
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org)
 [![MCP](https://img.shields.io/badge/MCP-stdio-6b5bd6.svg)](SKILL.md)
 
@@ -161,4 +161,8 @@ cargo test --release --workspace
 
 ## Лицензия
 
-[MIT](LICENSE) © ai-sculpt contributors.
+[PolyForm Noncommercial 1.0.0](LICENSE) © 2026 ai-sculpt contributors (WAITEA-SYSY).
+
+- **Некоммерческое использование** — бесплатно: личные, учебные, исследовательские и хобби-проекты, некоммерческие организации (условия PolyForm Noncommercial 1.0.0: сохранять текст лицензии и `Required Notice`).
+- **Коммерческое использование** (продукт или сервис с извлечением прибыли, использование компанией) — только по отдельному коммерческому соглашению с автором: [@WAITEA-SYSY](https://github.com/WAITEA-SYSY).
+- Коммиты до тега `v0.1.0` включительно (первая публикация 2026-12-25) были опубликованы под MIT и остаются доступными на условиях MIT; начиная со следующего коммита действует PolyForm Noncommercial 1.0.0. Подробности — в [NOTICE](NOTICE).
