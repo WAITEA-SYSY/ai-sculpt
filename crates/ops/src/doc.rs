@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sculpt_sdf::Grid;
 
 use crate::OpsError;
+use crate::criteria::Criterion;
 use crate::diff::{DeltaSummary, delta_summary};
 
 pub type RevId = u32;
@@ -64,6 +65,8 @@ pub struct HistoryEntry {
 pub struct Document {
     revs: Vec<Revision>,
     current: RevId,
+    /// Acceptance criteria, checked by [`crate::criteria::criteria_check`].
+    pub criteria: Vec<Criterion>,
 }
 
 impl Document {
@@ -80,6 +83,7 @@ impl Document {
                 created_ms: now_ms(),
             }],
             current: 0,
+            criteria: Vec::new(),
         }
     }
 

@@ -7,11 +7,14 @@
 //!   (`Arc` + `im` maps) and edits only replace the blocks they touched, so old
 //!   revisions stay cheap.
 //! * [`diff`] compares grids and revisions: IoU, volume delta, surface
-//!   distances and the changed bounds.
+//!   distances and the changed bounds (metrics live in `sculpt-measure`).
+//! * [`criteria`] is the acceptance-criteria engine: the only source of PASS.
 
+pub mod criteria;
 pub mod diff;
 pub mod doc;
 
+pub use criteria::{CheckResult, CmpOp, Criterion, criteria_check, criteria_set};
 pub use diff::{DeltaSummary, DiffSummary, changed_region, delta_summary, diff_grids, diff_revs};
 pub use doc::{Document, HistoryEntry, OpRecord, RevId, Revision, now_ms};
 pub use sculpt_measure::SurfaceIndex;
