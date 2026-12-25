@@ -1,8 +1,10 @@
-//! Mesh export: binary STL and OBJ.
+//! Mesh export: binary STL, OBJ and binary glTF 2.0 (.glb).
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+
+use glam::Vec3;
 
 use crate::mesh::Mesh;
 
@@ -39,5 +41,105 @@ pub fn write_obj(path: impl AsRef<Path>, mesh: &Mesh) -> io::Result<()> {
     for t in &mesh.triangles {
         writeln!(w, "f {} {} {}", t[0] + 1, t[1] + 1, t[2] + 1)?;
     }
+    w.flush()
+}
+
+/// Area-weighted smooth vertex normals of a mesh.
+pub fn vertex_normals(mesh: &Mesh) -> Vec<Vec3> {
+    let mut acc = vec![Vec3::ZERO; mesh.positions.len()];
+    for t in &mesh.triangles {
+        let a = mesh.positions[t[0] as usize];
+        let b = mesh.positions[t[1] as usize];
+        let c = mesh.positions[t[2] as usize];
+        let n = (b - a).cross(c - a); // length = 2 * triangle area
+        for &i in t {
+            acc[i as usize] += n;
+        }
+    }
+    acc.into_iter()
+        .map(|v| v.try_normalize().unwrap_or(Vec3::Z))
+        .collect()
+}
+
+/// Writes a binary glTF 2.0 (.glb) file with one mesh: POSITION, NORMAL and
+/// u32 indices. glTF units are metres, so coordinates are converted from
+/// millimetres (mm -> m, x0.001).
+pub fn write_glb(path: impl AsRef<Path>, mesh: &Mesh) -> io::Result<()> {
+    if mesh.triangles.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty mesh: nothing to export",
+        ));
+    }
+    let normals = vertex_normals(mesh);
+    let n_verts = mesh.positions.len();
+    let n_idx = mesh.triangles.len() * 3;
+    let mut bin: Vec<u8> = Vec::with_capacity(n_verts * 24 + n_idx * 4);
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for p in &mesh.positions {
+        let q = *p * 0.001;
+        min = min.min(q);
+        max = max.max(q);
+        for f in q.to_array() {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    for n in &normals {
+        for f in n.to_array() {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    for t in &mesh.triangles {
+        for &i in t {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let pos_bytes = n_verts * 12;
+    let nrm_bytes = n_verts * 12;
+    let idx_bytes = n_idx * 4;
+    let fmt3 = |v: Vec3| format!("[{:.6},{:.6},{:.6}]", v.x, v.y, v.z);
+    let json = format!(
+        concat!(
+            "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"ai-sculpt\"}},",
+            "\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],",
+            "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1}},\"indices\":2,\"mode\":4}}]}}],",
+            "\"buffers\":[{{\"byteLength\":{bin_len}}}],",
+            "\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{pos_len},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{nrm_off},\"byteLength\":{nrm_len},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{idx_off},\"byteLength\":{idx_len},\"target\":34963}}],",
+            "\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":{nv},\"type\":\"VEC3\",\"min\":{min},\"max\":{max}}},",
+            "{{\"bufferView\":1,\"componentType\":5126,\"count\":{nv},\"type\":\"VEC3\"}},",
+            "{{\"bufferView\":2,\"componentType\":5125,\"count\":{nidx},\"type\":\"SCALAR\"}}]}}"
+        ),
+        bin_len = bin.len(),
+        pos_len = pos_bytes,
+        nrm_off = pos_bytes,
+        nrm_len = nrm_bytes,
+        idx_off = pos_bytes + nrm_bytes,
+        idx_len = idx_bytes,
+        nv = n_verts,
+        nidx = n_idx,
+        min = fmt3(min),
+        max = fmt3(max),
+    );
+    let mut jbytes = json.into_bytes();
+    while !jbytes.len().is_multiple_of(4) {
+        jbytes.push(b' ');
+    }
+    let total = 12 + 8 + jbytes.len() + 8 + bin.len();
+    let mut w = BufWriter::new(File::create(path)?);
+    w.write_all(b"glTF")?;
+    w.write_all(&2u32.to_le_bytes())?;
+    w.write_all(&(total as u32).to_le_bytes())?;
+    w.write_all(&(jbytes.len() as u32).to_le_bytes())?;
+    w.write_all(b"JSON")?;
+    w.write_all(&jbytes)?;
+    w.write_all(&(bin.len() as u32).to_le_bytes())?;
+    w.write_all(&[0x42, 0x49, 0x4E, 0x00])?;
+    w.write_all(&bin)?;
     w.flush()
 }

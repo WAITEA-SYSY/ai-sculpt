@@ -332,7 +332,7 @@ pub struct CriteriaSetArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AddPrimitiveArgs {
-    /// "sphere", "ellipsoid", "capsule" or "box".
+    /// "sphere", "ellipsoid", "box", "capsule" or "torus".
     pub kind: String,
     /// Center [x, y, z] in mm for sphere/ellipsoid/box.
     #[serde(default)]
@@ -346,6 +346,18 @@ pub struct AddPrimitiveArgs {
     /// Half extents [hx, hy, hz] in mm for box.
     #[serde(default)]
     pub half_extents_mm: Option<P3>,
+    /// Torus major radius in mm (radius of the generating circle).
+    #[serde(default)]
+    pub major_radius_mm: Option<f32>,
+    /// Torus minor (tube) radius in mm.
+    #[serde(default)]
+    pub minor_radius_mm: Option<f32>,
+    /// Torus axis (hole direction), default [0, 0, 1].
+    #[serde(default)]
+    pub axis: Option<P3>,
+    /// Rotation in degrees around X, Y, Z for box / ellipsoid (applied X, then Y, then Z).
+    #[serde(default)]
+    pub rot_deg: Option<P3>,
     /// Capsule start [x, y, z] in mm.
     #[serde(default)]
     pub a: Option<P3>,
@@ -847,7 +859,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "export_mesh",
-            description: "Export the current mesh to STL or OBJ.",
+            description: "Export the current mesh to STL, OBJ or GLB (glTF 2.0 binary; glTF coordinates are metres, converted from mm).",
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<ExportMeshArgs>,
@@ -1515,14 +1527,22 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     let r = a
                         .radii_mm
                         .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен radii_mm"))?;
+                    let c = center()?;
+                    let (prim, rot_note) = match a.rot_deg {
+                        Some(rot) if rot != [0.0; 3] => (
+                            Primitive::ellipsoid_rotated(c, vec3(r), vec3(rot)),
+                            format!(", поворот ({:.0},{:.0},{:.0})°", rot[0], rot[1], rot[2]),
+                        ),
+                        _ => (Primitive::ellipsoid(c, vec3(r)), String::new()),
+                    };
                     (
-                        Primitive::ellipsoid(center()?, vec3(r)),
+                        prim,
                         format!(
-                            "эллипсоид ({:.1},{:.1},{:.1}) мм в {}",
+                            "эллипсоид ({:.1},{:.1},{:.1}) мм в {}{rot_note}",
                             r[0],
                             r[1],
                             r[2],
-                            fmt3(center()?)
+                            fmt3(c)
                         ),
                     )
                 }
@@ -1530,15 +1550,44 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     let h = a
                         .half_extents_mm
                         .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен half_extents_mm"))?;
+                    let c = center()?;
+                    let (prim, rot_note) = match a.rot_deg {
+                        Some(rot) if rot != [0.0; 3] => (
+                            Primitive::box_rotated(c, vec3(h), vec3(rot)),
+                            format!(", поворот ({:.0},{:.0},{:.0})°", rot[0], rot[1], rot[2]),
+                        ),
+                        _ => (Primitive::boxy(c, vec3(h)), String::new()),
+                    };
                     (
-                        Primitive::boxy(center()?, vec3(h)),
+                        prim,
                         format!(
-                            "коробка half=({:.1},{:.1},{:.1}) мм в {}",
+                            "коробка half=({:.1},{:.1},{:.1}) мм в {}{rot_note}",
                             h[0],
                             h[1],
                             h[2],
-                            fmt3(center()?)
+                            fmt3(c)
                         ),
+                    )
+                }
+                "torus" => {
+                    let big = a.major_radius_mm.ok_or_else(|| {
+                        ToolError::new("INVALID_ARGS", "нужен major_radius_mm (радиус кольца)")
+                    })?;
+                    let small = a.minor_radius_mm.ok_or_else(|| {
+                        ToolError::new("INVALID_ARGS", "нужен minor_radius_mm (радиус трубки)")
+                    })?;
+                    if !big.is_finite() || !small.is_finite() || small <= 0.0 || big <= small {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "для тора нужны 0 < minor_radius_mm < major_radius_mm",
+                        ));
+                    }
+                    let c = center()?;
+                    let axis = a.axis.map(vec3).unwrap_or(Vec3::Z);
+                    let an = axis.try_normalize().unwrap_or(Vec3::Z);
+                    (
+                        Primitive::torus(c, big, small, an),
+                        format!("тор R={big} r={small} мм в {}, ось {}", fmt3(c), fmt3(an)),
                     )
                 }
                 "capsule" => {
@@ -1560,7 +1609,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     return Err(ToolError::new(
                         "INVALID_ARGS",
                         format!(
-                            "kind должен быть sphere, ellipsoid, box или capsule, получено «{other}»"
+                            "kind должен быть sphere, ellipsoid, box, capsule или torus, получено «{other}»"
                         ),
                     ));
                 }
@@ -2296,10 +2345,12 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     .map_err(|e| ToolError::new("IO", e.to_string()))?,
                 "obj" => export::write_obj(&path, &mesh)
                     .map_err(|e| ToolError::new("IO", e.to_string()))?,
+                "glb" => export::write_glb(&path, &mesh)
+                    .map_err(|e| ToolError::new("IO", e.to_string()))?,
                 other => {
                     return Err(ToolError::new(
                         "INVALID_ARGS",
-                        format!("формат «{other}» пока не поддерживается (есть stl, obj)"),
+                        format!("формат «{other}» пока не поддерживается (есть stl, obj, glb)"),
                     ));
                 }
             }
@@ -2310,6 +2361,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             let data = json!({
                 "path": path.to_string_lossy().replace('\\', "/"),
                 "format": fmt,
+                "units": if fmt == "glb" { "m" } else { "mm" },
                 "bytes": bytes,
                 "triangles": tris,
                 "watertight": wt,

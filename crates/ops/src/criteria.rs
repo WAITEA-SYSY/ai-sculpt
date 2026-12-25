@@ -67,13 +67,26 @@ pub fn criteria_set(doc: &mut Document, items: Vec<Criterion>) -> usize {
 }
 
 /// Evaluates every criterion of the document against its current revision.
+/// Metrics are memoised within one check, so criteria sharing a metric and
+/// arguments (e.g. several thresholds on `volume.mm3`) are computed once.
 pub fn criteria_check(doc: &Document) -> Vec<CheckResult> {
-    doc.criteria.iter().map(|c| check_one(doc, c)).collect()
+    let mut memo: std::collections::HashMap<String, Result<f64, String>> =
+        std::collections::HashMap::new();
+    doc.criteria
+        .iter()
+        .map(|c| {
+            let args = c.args.clone().unwrap_or(Value::Null);
+            let key = format!("{}|{}", c.metric, args);
+            let measured = memo
+                .entry(key)
+                .or_insert_with(|| eval_metric(doc, &c.metric, &args))
+                .clone();
+            check_one(c, &args, measured)
+        })
+        .collect()
 }
 
-fn check_one(doc: &Document, c: &Criterion) -> CheckResult {
-    let args = c.args.clone().unwrap_or(Value::Null);
-    let measured = eval_metric(doc, &c.metric, &args);
+fn check_one(c: &Criterion, args: &Value, measured: Result<f64, String>) -> CheckResult {
     match measured {
         Ok(v) => {
             let (target, margin) = match c.op {

@@ -250,7 +250,46 @@ fn scenario_add_inflate_slice_criteria_export() {
     );
     assert_eq!(r["ok"], true, "{r}");
     assert!(obj.exists());
-    let r = call(&mut s, "export_mesh", json!({"path": "x.glb"}));
+    // GLB: binary glTF 2.0 with one mesh; positions are in metres.
+    let glb = out.join("model.glb");
+    let r = call(
+        &mut s,
+        "export_mesh",
+        json!({"path": glb.to_string_lossy()}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["watertight"], true);
+    assert_eq!(r["data"]["units"], "m");
+    let bytes = std::fs::read(&glb).unwrap();
+    assert_eq!(&bytes[..4], b"glTF");
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 2);
+    let total = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    assert_eq!(total, bytes.len(), "GLB header length must match the file");
+    let jlen = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[16..20], b"JSON");
+    assert_eq!(jlen % 4, 0);
+    let json: Value = serde_json::from_slice(&bytes[20..20 + jlen]).unwrap();
+    assert_eq!(json["asset"]["version"], "2.0");
+    assert_eq!(json["meshes"][0]["primitives"][0]["mode"], 4);
+    let n_tris = r["data"]["triangles"].as_u64().unwrap() as usize;
+    let n_verts = json["accessors"][0]["count"].as_u64().unwrap() as usize;
+    assert!(n_verts > 1000);
+    assert_eq!(
+        json["accessors"][2]["count"].as_u64().unwrap() as usize,
+        n_tris * 3
+    );
+    // BIN chunk: positions + normals (f32x3 per vertex) + u32 indices.
+    let bin_off = 20 + jlen;
+    let blen = u32::from_le_bytes(bytes[bin_off..bin_off + 4].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[bin_off + 4..bin_off + 8], b"BIN\0");
+    assert_eq!(blen, n_verts * 24 + n_tris * 3 * 4);
+    let p0 = f32::from_le_bytes(bytes[bin_off + 8..bin_off + 12].try_into().unwrap());
+    assert!(p0.abs() < 0.02, "positions are in metres, got {p0}");
+    let mmax = json["accessors"][0]["max"][0].as_f64().unwrap();
+    assert!((mmax - 0.011).abs() < 0.004, "bound max in metres: {mmax}");
+
+    // Unsupported format.
+    let r = call(&mut s, "export_mesh", json!({"path": "x.3mf"}));
     assert_eq!(r["ok"], false);
     assert_eq!(r["error"]["code"], "INVALID_ARGS");
 
@@ -472,4 +511,117 @@ fn registry_errors_and_more_tools() {
     assert_eq!(r["data"]["criteria_count"], 0);
 
     let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn torus_and_rotated_primitives() {
+    // Torus around Z: R=8, tube r=2.5 -> volume 2 pi^2 R r^2.
+    let out = tmp_out("torus");
+    let mut s = Session::new(0.25, 4.0, &out);
+    let r = call(
+        &mut s,
+        "add_primitive",
+        json!({"kind": "torus", "center": [0, 0, 0], "major_radius_mm": 8.0, "minor_radius_mm": 2.5}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("тор R=8"));
+    let exact = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 8.0 * 6.25;
+    let vol = r["data"]["delta"]["volume_mm3"].as_f64().unwrap();
+    assert!(
+        (vol - exact).abs() / exact < 0.015,
+        "torus volume {vol} vs {exact}"
+    );
+    // The hole is empty, the tube is solid, above the tube is empty.
+    let r = call(&mut s, "probe", json!({"point": [0.0, 0.0, 0.0]}));
+    assert_eq!(r["data"]["inside"], false, "torus hole must be empty");
+    let r = call(&mut s, "probe", json!({"point": [8.0, 0.0, 0.0]}));
+    assert_eq!(r["data"]["inside"], true, "tube at R=8 must be solid");
+    let r = call(&mut s, "probe", json!({"point": [8.0, 0.0, 2.8]}));
+    assert_eq!(r["data"]["inside"], false, "above the tube must be empty");
+    let r = call(&mut s, "mass_props", json!({}));
+    let bb = &r["data"]["bounds"];
+    let dz = bb["max"][2].as_f64().unwrap() - bb["min"][2].as_f64().unwrap();
+    assert!((dz - 5.0).abs() < 0.4, "torus z extent {dz}");
+    let dx = bb["max"][0].as_f64().unwrap() - bb["min"][0].as_f64().unwrap();
+    assert!((dx - 21.0).abs() < 0.4, "torus x extent {dx}");
+    // Watertight mesh; the torus is a single component.
+    let obj = out.join("torus.obj").to_string_lossy().to_string();
+    let e = call(&mut s, "export_mesh", json!({"path": obj}));
+    assert_eq!(e["ok"], true, "{e}");
+    assert_eq!(e["data"]["watertight"], true);
+    let r = call(&mut s, "components", json!({}));
+    assert_eq!(r["data"]["count"], 1);
+
+    // Torus around X (axis rotated): x extent = 2*r, y/z extent = 2*(R+r).
+    let mut sx = Session::new(0.25, 4.0, tmp_out("torusx"));
+    let r = call(
+        &mut sx,
+        "add_primitive",
+        json!({"kind": "torus", "center": [0, 0, 0], "major_radius_mm": 8.0, "minor_radius_mm": 2.5, "axis": [1.0, 0.0, 0.0]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let r = call(&mut sx, "probe", json!({"point": [0.0, 8.0, 0.0]}));
+    assert_eq!(r["data"]["inside"], true, "tube along Y for axis X");
+    let r = call(&mut sx, "probe", json!({"point": [0.0, 0.0, 8.0]}));
+    assert_eq!(r["data"]["inside"], true, "tube along Z for axis X");
+    // Invalid radii are rejected.
+    let r = call(
+        &mut sx,
+        "add_primitive",
+        json!({"kind": "torus", "major_radius_mm": 2.0, "minor_radius_mm": 3.0}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS");
+
+    // Rotated box: 12 x 4 x 16 (half 6, 2, 8) rotated 90 deg around Z -> 4 x 12 x 16.
+    let out2 = tmp_out("rotbox");
+    let mut s2 = Session::new(0.25, 4.0, &out2);
+    let r = call(
+        &mut s2,
+        "add_primitive",
+        json!({"kind": "box", "center": [0, 0, 0], "half_extents_mm": [6.0, 2.0, 8.0], "rot_deg": [0.0, 0.0, 90.0]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("поворот"));
+    let r = call(&mut s2, "mass_props", json!({}));
+    let vol = r["data"]["volume_mm3"].as_f64().unwrap();
+    assert!(
+        (vol - 768.0).abs() / 768.0 < 0.02,
+        "rotated box volume {vol}"
+    );
+    let bb = &r["data"]["bounds"];
+    let dx = bb["max"][0].as_f64().unwrap() - bb["min"][0].as_f64().unwrap();
+    let dy = bb["max"][1].as_f64().unwrap() - bb["min"][1].as_f64().unwrap();
+    let dz = bb["max"][2].as_f64().unwrap() - bb["min"][2].as_f64().unwrap();
+    assert!((dx - 4.0).abs() < 0.3, "x extent after Z rotation: {dx}");
+    assert!((dy - 12.0).abs() < 0.3, "y extent after Z rotation: {dy}");
+    assert!((dz - 16.0).abs() < 0.3, "z extent: {dz}");
+    let r = call(&mut s2, "probe", json!({"point": [0.5, 5.5, 0.0]}));
+    assert_eq!(r["data"]["inside"], true, "rotated box is long along Y");
+    let r = call(&mut s2, "probe", json!({"point": [5.5, 0.5, 0.0]}));
+    assert_eq!(r["data"]["inside"], false, "rotated box is thin along X");
+
+    // Rotated ellipsoid: radii (10, 4, 6) rotated 90 deg around Z -> long axis Y.
+    let out3 = tmp_out("rotell");
+    let mut s3 = Session::new(0.25, 4.0, &out3);
+    let r = call(
+        &mut s3,
+        "add_primitive",
+        json!({"kind": "ellipsoid", "center": [0, 0, 0], "radii_mm": [10.0, 4.0, 6.0], "rot_deg": [0.0, 0.0, 90.0]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let r = call(&mut s3, "probe", json!({"point": [0.0, 9.0, 0.0]}));
+    assert_eq!(r["data"]["inside"], true, "long axis is now Y");
+    let r = call(&mut s3, "probe", json!({"point": [9.0, 0.0, 0.0]}));
+    assert_eq!(r["data"]["inside"], false, "X extent is only 4 mm");
+    let r = call(&mut s3, "mass_props", json!({}));
+    let exact = 4.0 / 3.0 * std::f64::consts::PI * 10.0 * 4.0 * 6.0;
+    let vol = r["data"]["volume_mm3"].as_f64().unwrap();
+    assert!(
+        (vol - exact).abs() / exact < 0.02,
+        "rotated ellipsoid volume {vol} vs {exact}"
+    );
+
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&out2);
+    let _ = std::fs::remove_dir_all(&out3);
 }

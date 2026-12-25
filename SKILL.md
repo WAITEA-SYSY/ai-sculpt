@@ -83,7 +83,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `render` | read | `views?` (front/back/left/right/top/bottom/iso..iso4/"x,y,z"), `mode?` (clay/curvature/deviation), `size_px?`, `extent_mm?`, `ref_id?`/`view?` | images[{view, path, width, height, coverage}]; у deviation ещё iou, missing_frac, excess_frac, overlap_frac |
 | `criteria_set` | state | `items:[{name, metric, args?, op, value}]` | count, names |
 | `criteria_check` | read | — | pass, passed, total, items[{name,metric,value,target,pass,margin,error?}] |
-| `add_primitive` | edit | `kind, center?, radius_mm?, radii_mm?, half_extents_mm?, a?, b?, combine?, blend_mm?, region?` | delta |
+| `add_primitive` | edit | `kind` (sphere/ellipsoid/box/capsule/torus), `center?, radius_mm?, radii_mm?, half_extents_mm?, rot_deg?, major_radius_mm?, minor_radius_mm?, axis?, a?, b?, combine?, blend_mm?, region?` | delta |
 | `inflate` | edit | `selector, amount_mm, falloff_mm?` | cells_changed, roi_blocks, delta |
 | `smooth` | edit | `selector, strength?, iterations?, falloff_mm?` | cells_changed, locked_skipped, delta |
 | `stroke` | edit | `kind, path:[Vec3], radius_mm, amount_mm` | cells_changed, delta |
@@ -94,7 +94,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `assign_region` | edit | `selector, name, parent?` | name, cells_labelled |
 | `lock_region` | edit | `name, locked` | name, locked |
 | `rollback` | edit | `rev` | rollback_to, delta (относительно прошлой головы) |
-| `export_mesh` | read | `path, format?` (stl / obj) | path, bytes, triangles, watertight, volume_mm3 |
+| `export_mesh` | read | `path, format?` (stl / obj / glb) | path, format, units, bytes, triangles, watertight, volume_mm3 |
 | `export_field` | read | `path` | path, bytes |
 
 Метрики для критериев: `volume.mm3`, `surface_area.mm2`, `components.count`,
@@ -152,8 +152,14 @@ id референса или имя вида, либо `args.view`), `landmark.e
 - `render` работает на CPU: clay 320 px ≈ 0.2 с на вид, curvature ≈ 0.5 с,
   512 px ≈ 0.5–1 с (на модели ~150 блоков); `deviation` всегда рисуется в
   разрешении референса.
-- Пока не поддерживается: `torus` и повороты примитивов в `add_primitive`,
-  форматы `glb`/`3mf`.
+- Экспорт: `stl`, `obj`, `glb` (glTF 2.0: координаты в метрах, мм × 0.001;
+  `units: "m"`); формат `3mf` не поддерживается.
+- `add_primitive`: `box` и `ellipsoid` принимают `rot_deg` (градусы вокруг X, Y, Z,
+  применяются X → Y → Z); `torus` — `major_radius_mm` (радиус кольца),
+  `minor_radius_mm` (радиус трубки, 0 < minor < major), `axis?` (ось отверстия,
+  по умолчанию [0,0,1]). `sphere` и `capsule` без поворотов.
+- `criteria_check` запоминает метрики внутри одного вызова: критерии с одинаковыми
+  `metric` и `args` считаются один раз.
 - Ответ об ошибке: `{ok:false, rev, error:{code,message}}`; коды: `INVALID_ARGS`,
   `UNKNOWN_TOOL`, `NOT_FOUND`, `LOCKED`, `INVALID_STATE`, `IO`.
 
