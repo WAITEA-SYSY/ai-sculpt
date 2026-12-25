@@ -480,6 +480,12 @@ impl Grid {
         n
     }
 
+    /// True when the lattice cell `c` lies inside the selector's core (the
+    /// region with full weight, ignoring any falloff).
+    pub fn selector_contains(&self, sel: &Selector, c: IVec3) -> bool {
+        SelCtx::new(self, sel, 0.0, 0.0).contains(self, c)
+    }
+
     /// Redistances the changed blocks plus one layer of neighbours.
     fn redistance_changed(&mut self, changed: &[BlockKey]) {
         if !changed.is_empty() {

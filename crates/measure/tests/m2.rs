@@ -5,7 +5,7 @@ use std::f32::consts::PI;
 use glam::Vec3;
 use sculpt_measure::{
     MeasureError, RayMode, SliceSpec, SurfaceIndex, components, mass_props, probe, project,
-    project_indexed, raycast, slice,
+    project_indexed, raycast, slice, symmetry_error, thickness_at, thickness_report,
 };
 use sculpt_sdf::{Combine, Grid, Primitive, Selector};
 
@@ -687,4 +687,131 @@ fn components_split_and_merge() {
 
     // Empty grid: no components.
     assert!(components(&Grid::new(0.25, 4.0)).is_empty());
+}
+
+#[test]
+fn thickness_sphere_slab_and_report() {
+    // Sphere r=10: inward rays through the centre hit the far side at 20 mm.
+    let g = sphere(10.0);
+    let t = thickness_at(&g, Vec3::new(10.0, 0.0, 0.0), None).unwrap();
+    assert_close(t.thickness_mm, 20.0, 0.3, "sphere thickness");
+    assert_eq!(t.samples, 1);
+    assert_eq!(t.confidence, 1.0);
+    // An off-surface point is projected first.
+    let t2 = thickness_at(&g, Vec3::new(15.0, 0.0, 0.0), None).unwrap();
+    assert_close(t2.thickness_mm, 20.0, 0.3, "projected sphere thickness");
+    // Several explicit directions: all hit the opposite side.
+    let dirs = [
+        Vec3::NEG_X,
+        Vec3::new(-1.0, 0.1, 0.0),
+        Vec3::new(-1.0, -0.1, 0.2),
+    ];
+    let t3 = thickness_at(&g, Vec3::new(10.0, 0.0, 0.0), Some(&dirs)).unwrap();
+    assert_eq!(t3.samples, 3);
+    assert_eq!(t3.confidence, 1.0);
+    assert!(
+        t3.thickness_mm > 18.5 && t3.thickness_mm < 20.2,
+        "dirs thickness {}",
+        t3.thickness_mm
+    );
+    // An outward direction is flipped inward automatically.
+    let t4 = thickness_at(&g, Vec3::new(10.0, 0.0, 0.0), Some(&[Vec3::X])).unwrap();
+    assert_close(t4.thickness_mm, 20.0, 0.3, "flipped direction thickness");
+
+    // Thin slab: box half extents (10, 10, 2), 4 mm thick along Z.
+    let mut slab = Grid::new(0.25, 4.0);
+    slab.add_primitive(&Primitive::boxy(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)));
+    let t = thickness_at(&slab, Vec3::new(0.0, 0.0, 2.0), None).unwrap();
+    assert_close(t.thickness_mm, 4.0, 0.2, "slab thickness");
+    let report = thickness_report(&slab, None, 5.0, Some(2000));
+    assert!(report.samples > 100, "samples {}", report.samples);
+    assert_close(report.min_mm, 4.0, 0.3, "slab report min");
+    assert_close(report.median_mm, 4.0, 0.3, "slab report median");
+    assert!(
+        report.max_mm > 18.0,
+        "slab report max (long rim directions) {}",
+        report.max_mm
+    );
+    assert!(report.p05_mm <= report.median_mm && report.median_mm <= report.max_mm);
+    assert!(
+        report.below_min_cells > 0,
+        "cells under 5 mm must be counted"
+    );
+    assert!(report.below_min_cells < report.samples as u64);
+
+    // Sphere report: every normal chord is a diameter, ~20 mm.
+    let report = thickness_report(&g, None, 15.0, Some(300));
+    assert!(report.samples > 50, "samples {}", report.samples);
+    assert_close(report.min_mm, 20.0, 1.0, "sphere report min");
+    assert_close(report.max_mm, 20.0, 1.0, "sphere report max");
+    assert_eq!(report.below_min_cells, 0);
+    // Selector filter: only the +X cap is probed.
+    let cap = Selector::Sphere {
+        center: Vec3::new(10.0, 0.0, 0.0),
+        radius: 3.0,
+    };
+    let report_cap = thickness_report(&g, Some(&cap), 15.0, Some(300));
+    assert!(report_cap.samples > 10 && report_cap.samples < report.samples);
+    assert_close(report_cap.median_mm, 20.0, 1.5, "cap thickness");
+
+    // Empty grid: nothing to measure.
+    let empty = Grid::new(0.25, 4.0);
+    assert!(thickness_at(&empty, Vec3::ZERO, None).is_none());
+    let report = thickness_report(&empty, None, 1.0, None);
+    assert_eq!(report.samples, 0);
+}
+
+#[test]
+fn symmetry_error_detects_shift_and_restores_after_symmetrize() {
+    // Symmetric sphere: perfect symmetry on every axis.
+    let g = sphere(10.0);
+    let s = symmetry_error(&g, 0);
+    assert!((s.iou - 1.0).abs() < 1e-3, "symmetric iou {}", s.iou);
+    assert!(s.mean_mm < 0.01, "symmetric mean {}", s.mean_mm);
+    assert!(s.p95_mm < 0.02, "symmetric p95 {}", s.p95_mm);
+    assert!(
+        s.volume_asym_mm3 < 1.0,
+        "symmetric asym volume {}",
+        s.volume_asym_mm3
+    );
+    assert!(s.band_points > 1000);
+
+    // Sphere shifted +2 mm on X: its mirror image sits at -2 mm.
+    let mut shifted = Grid::new(0.25, 4.0);
+    shifted.add_primitive(&Primitive::sphere(Vec3::new(2.0, 0.0, 0.0), 10.0));
+    let s = symmetry_error(&shifted, 0);
+    // Two equal spheres 4 mm apart: lens = pi (4r + d)(2r - d)^2 / 12.
+    let lens = PI * (4.0 * 10.0 + 4.0) * (2.0 * 10.0 - 4.0f32).powi(2) / 12.0;
+    let vol = 4.0 / 3.0 * PI * 1000.0;
+    let iou_exact = lens / (2.0 * vol - lens);
+    assert!(
+        (s.iou - iou_exact).abs() < 0.03,
+        "shifted iou {} vs {iou_exact}",
+        s.iou
+    );
+    let asym_exact = vol - lens; // material without a mirror partner
+    assert!(
+        (s.volume_asym_mm3 - asym_exact).abs() / asym_exact < 0.1,
+        "asym volume {} vs {asym_exact}",
+        s.volume_asym_mm3
+    );
+    assert!(s.mean_mm > 0.2, "shifted mean {}", s.mean_mm);
+    assert!(s.p95_mm > 1.0, "shifted p95 {}", s.p95_mm);
+    // Still symmetric across Y and Z.
+    let sy = symmetry_error(&shifted, 1);
+    assert!((sy.iou - 1.0).abs() < 1e-3 && sy.mean_mm < 0.01);
+    let sz = symmetry_error(&shifted, 2);
+    assert!((sz.iou - 1.0).abs() < 1e-3 && sz.mean_mm < 0.01);
+
+    // Symmetrizing across X restores the symmetry.
+    let mut fixed = shifted.clone();
+    fixed.symmetrize(0, 1).unwrap();
+    let sf = symmetry_error(&fixed, 0);
+    assert!(sf.iou > 0.995, "symmetrized iou {}", sf.iou);
+    assert!(sf.mean_mm < 0.02, "symmetrized mean {}", sf.mean_mm);
+    assert!(
+        sf.volume_asym_mm3 < 10.0,
+        "symmetrized asym volume {}",
+        sf.volume_asym_mm3
+    );
 }
