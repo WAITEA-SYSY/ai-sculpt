@@ -94,7 +94,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `render` | read | `views?` (front/back/left/right/top/bottom/iso..iso4/"x,y,z"), `mode?` (clay/curvature/textured/deviation), `size_px?`, `extent_mm?`, `ref_id?`/`view?` | images[{view, path, width, height, coverage}]; у deviation ещё iou, missing_frac, excess_frac, overlap_frac; textured — цвета референса, спроецированные на поверхность с камеры референса (`views` игнорируется) |
 | `criteria_set` | state | `items:[{name, metric, args?, op, value}]` | count, names |
 | `criteria_check` | read | — | pass, passed, total, items[{name,metric,value,target,pass,margin,error?}] |
-| `add_primitive` | edit | `kind` (sphere/ellipsoid/box/capsule/torus/prism/cone), `center?, radius_mm?, radii_mm?, half_extents_mm?, rot_deg?, major_radius_mm?, minor_radius_mm?, axis?, a?, b?, vertices_mm? ([[x,z],...], 3..16 вершин, выпуклый XZ-полигон для prism), half_depth_mm? (>0, полутолщина по Y для prism), base?, apex? ([x,y,z], для cone — правый круговой конус с круглым сечением), combine?, blend_mm?, region?` (создаёт регион, имя 1..40 символов, и метит активную геометрию) | delta |
+| `add_primitive` | edit | `kind` (sphere/ellipsoid/box/capsule/torus/prism/cone), `center?, radius_mm?, radii_mm?, half_extents_mm?, rot_deg?, round_mm? (скругление box, 0..min half_extents), major_radius_mm?, minor_radius_mm?, axis?, a?, b?, vertices_mm? ([[x,z],...], 3..16 вершин, выпуклый XZ-полигон для prism), half_depth_mm? (>0, полутолщина по Y для prism), base?, apex? ([x,y,z], для cone — правый круговой конус с круглым сечением), combine?, blend_mm?, region?` (создаёт регион, имя 1..40 символов, и метит активную геометрию) | delta |
 | `inflate` | edit | `selector, amount_mm, falloff_mm?` | cells_changed, roi_blocks, delta |
 | `smooth` | edit | `selector, strength?, iterations?, falloff_mm?` | cells_changed, locked_skipped, delta |
 | `stroke` | edit | `kind, path:[Vec3], radius_mm, amount_mm` | cells_changed, delta |
@@ -107,6 +107,8 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `rollback` | edit | `rev` | rollback_to, delta (относительно прошлой головы) |
 | `export_mesh` | read | `path, format?` (stl / obj / glb) | path, format, units, bytes, triangles, watertight, volume_mm3 |
 | `export_field` | read | `path` | path, bytes |
+| `ui_messages` | read | `after?` | pending:[{id,text,ts_ms,rev,selection?}], pending_count, last_id, total; с `after` ещё `messages` (все сообщения с id > after) — комментарии пользователя из веб-UI с выделением |
+| `ui_reply` | state | `text` (1..4000), `to?` (id пользовательского сообщения) | id, answered, last_id, rev — ответ агенту в чат веб-UI |
 
 Метрики для критериев: `volume.mm3`, `surface_area.mm2`, `components.count`,
 `symmetry.iou` (`args.axis`), `symmetry.mean_mm` (`args.axis`),
@@ -163,6 +165,15 @@ id референса или имя вида, либо `args.view`), `region.iou
 Ориентиры реального прогона: силуэт с конусами IoU 0.973 (призмы 0.972, эллипсоиды 0.893),
 `region.iou` рта 0.901, глаз 0.768/0.767, max ошибка лендмарков на лучах/роге/
 глазах 1.34 мм; остаточное расхождение — угол рта справа 7.14 мм.
+
+## Веб-интерфейс и комментарии пользователя (`ui_messages` / `ui_reply`)
+
+Пользователь может работать в веб-UI (`sculpt mcp --ui-port 8765` → http://127.0.0.1:8765 или `ai-sculpt-gui.exe --doc model.field`): он видит модель в 3D, кликает по детали (или выбирает регион/сферу) и пишет комментарий.
+
+1. Периодически (и в начале хода, если пользователь пишет «посмотри в UI») вызывай `ui_messages {}` — вернёт `pending`: непрочитанные сообщения с `text` и `selection`.
+2. `selection`: `{kind:"region", region:"horn", region_id, point_mm}` → правь через `selector: {"region":"horn"}`; `{kind:"sphere", point_mm:[x,y,z], radius_mm}` → `selector: {"sphere":{"center":[…],"radius_mm":…}}`. Для мелких деталей используй `box` с `round_mm` (зубы), `prism`, `cone`, `sphere`/`ellipsoid`, `torus`, `subtract` с `blend_mm`.
+3. После правок измерь (`silhouette`/`region_mask`/`landmark_error`/`criteria_check`) и ответь `ui_reply {"text":"…"}` — сообщение появится в чате UI, модель там обновится сама (ревизия).
+4. `ui_messages {"after": N}` возвращает всю переписку с id > N.
 
 ## Визуальная проверка (`render`)
 

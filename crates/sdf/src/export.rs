@@ -65,6 +65,12 @@ pub fn vertex_normals(mesh: &Mesh) -> Vec<Vec3> {
 /// u32 indices. glTF units are metres, so coordinates are converted from
 /// millimetres (mm -> m, x0.001).
 pub fn write_glb(path: impl AsRef<Path>, mesh: &Mesh) -> io::Result<()> {
+    let bytes = glb_bytes(mesh)?;
+    std::fs::write(path, bytes)
+}
+
+/// Same as [`write_glb`], returning the `.glb` bytes in memory (for the web UI).
+pub fn glb_bytes(mesh: &Mesh) -> io::Result<Vec<u8>> {
     if mesh.triangles.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -131,15 +137,15 @@ pub fn write_glb(path: impl AsRef<Path>, mesh: &Mesh) -> io::Result<()> {
         jbytes.push(b' ');
     }
     let total = 12 + 8 + jbytes.len() + 8 + bin.len();
-    let mut w = BufWriter::new(File::create(path)?);
-    w.write_all(b"glTF")?;
-    w.write_all(&2u32.to_le_bytes())?;
-    w.write_all(&(total as u32).to_le_bytes())?;
-    w.write_all(&(jbytes.len() as u32).to_le_bytes())?;
-    w.write_all(b"JSON")?;
-    w.write_all(&jbytes)?;
-    w.write_all(&(bin.len() as u32).to_le_bytes())?;
-    w.write_all(&[0x42, 0x49, 0x4E, 0x00])?;
-    w.write_all(&bin)?;
-    w.flush()
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&jbytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0x42, 0x49, 0x4E, 0x00]);
+    out.extend_from_slice(&bin);
+    Ok(out)
 }

@@ -201,3 +201,220 @@ fn mcp_tools_call_full_cycle() {
 
     let _ = std::fs::remove_dir_all(&out);
 }
+
+mod ui_http {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex};
+
+    use sculpt_ops::{Session, dispatch};
+    use serde_json::{Value, json};
+
+    fn http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let body = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+        let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, buf[pos + 4..].to_vec())
+    }
+
+    #[test]
+    fn ui_server_serves_page_mesh_labels_and_chat() {
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let mut sess = Session::new(0.5, 4.0, &out);
+        let r = dispatch(
+            &mut sess,
+            "add_primitive",
+            json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 10.0, "region": "ball"}),
+        );
+        assert!(r.ok, "{}", r.summary.clone().unwrap_or_default());
+        let shared = Arc::new(Mutex::new(sess));
+        sculpt_ops::ui::reset(&out);
+
+        // serve_with_ui binds the UI server and returns the handle after EOF.
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+        let handle = sculpt_mcp::serve_with_ui(
+            shared.clone(),
+            std::io::Cursor::new(format!("{init}\n")),
+            Vec::new(),
+            0,
+        )
+        .unwrap();
+        let addr = handle.addr;
+
+        // The single-page app.
+        let (status, body) = http(addr, "GET", "/", None);
+        assert_eq!(status, 200);
+        let html = String::from_utf8_lossy(&body);
+        assert!(
+            html.contains("ai-sculpt") && html.contains("three.module.js"),
+            "html len {}",
+            html.len()
+        );
+
+        // Meta: revision, regions, bounds.
+        let (status, body) = http(addr, "GET", "/api/meta", None);
+        assert_eq!(status, 200);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["rev"], 1);
+        assert!(
+            meta["regions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "ball"),
+            "{meta}"
+        );
+        assert!(
+            meta["bounds_mm"]["min"][0].as_f64().unwrap() < -9.0,
+            "{meta}"
+        );
+
+        // Mesh as GLB (magic "glTF") and u16 labels per vertex (all "ball").
+        let (status, glb) = http(addr, "GET", "/api/mesh.glb", None);
+        assert_eq!(status, 200);
+        assert_eq!(&glb[..4], b"glTF");
+        let (status, labels) = http(addr, "GET", "/api/labels.bin", None);
+        assert_eq!(status, 200);
+        assert!(labels.len() >= 2 && labels.len() % 2 == 0);
+        let ball_id = meta["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "ball")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap() as u16;
+        let first = u16::from_le_bytes([labels[0], labels[1]]);
+        assert_eq!(first, ball_id, "vertex labels carry the region");
+
+        // Pick a point inside the ball: region "ball"; far outside: body (0).
+        let (_, body) = http(addr, "GET", "/api/pick?x=9.5&y=0&z=0", None);
+        let pick: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pick["region"], "ball", "{pick}");
+        let (_, body) = http(addr, "GET", "/api/pick?x=50&y=0&z=0", None);
+        let pick: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pick["region_id"], 0, "{pick}");
+
+        // Chat: POST a user comment with a selection, then read it back.
+        let post = json!({"text": "сделай шипы", "selection": {"kind": "region", "region": "ball", "region_id": ball_id}});
+        let (status, body) = http(addr, "POST", "/api/messages", Some(&post.to_string()));
+        assert_eq!(status, 200);
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sent["message"]["text"], "сделай шипы");
+        let (status, body) = http(addr, "GET", "/api/messages?since=0", None);
+        assert_eq!(status, 200);
+        let msgs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(msgs["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs["pending"], 1);
+        assert_eq!(msgs["messages"][0]["selection"]["region"], "ball");
+        // The agent side sees it through the MCP tool in the same inbox.
+        let mut guard = shared.lock().unwrap();
+        let r = dispatch(&mut guard, "ui_messages", json!({}));
+        assert_eq!(
+            r.data.as_ref().unwrap()["pending_count"],
+            1,
+            "{}",
+            r.summary.clone().unwrap_or_default()
+        );
+        let r = dispatch(&mut guard, "ui_reply", json!({"text": "Готово"}));
+        assert!(r.ok);
+        drop(guard);
+        let (_, body) = http(addr, "GET", "/api/messages?since=1", None);
+        let msgs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(msgs["messages"][0]["role"], "assistant");
+        assert_eq!(msgs["pending"], 0);
+
+        // Bad input is rejected without panicking.
+        let (status, body) = http(addr, "POST", "/api/messages", Some("{\"text\": \"   \"}"));
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+
+        sculpt_ops::ui::reset(&out);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn ui_published_model_and_shared_inbox_across_workers() {
+        // Pooled MCP workers: worker A binds the UI port and serves an empty
+        // session; worker B (another process in real life) edits a different
+        // Session with the same --out directory and publishes snapshots.
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_pool_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let shared_a = Arc::new(Mutex::new(Session::new(0.5, 4.0, &out)));
+        sculpt_ops::ui::reset(&out);
+        let handle = sculpt_mcp::ui::start(shared_a.clone(), 0).unwrap();
+        let addr = handle.addr;
+
+        let mut sess_b = Session::new(0.5, 4.0, &out);
+        let r = dispatch(
+            &mut sess_b,
+            "add_primitive",
+            json!({"kind": "cone", "base": [0, 0, 0], "apex": [0, 0, 20], "radius_mm": 5.0, "region": "ray"}),
+        );
+        assert!(r.ok);
+        let publish_dir = out.join("ui_published");
+        sculpt_mcp::publish_snapshot(&sess_b, &publish_dir, 1).unwrap();
+
+        // The UI served by worker A shows worker B's model.
+        let (status, body) = http(addr, "GET", "/api/meta", None);
+        assert_eq!(status, 200);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["rev"], 1, "{meta}");
+        assert_eq!(meta["published"], true, "{meta}");
+        assert!(
+            meta["regions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "ray"),
+            "{meta}"
+        );
+        let (status, glb) = http(addr, "GET", "/api/mesh.glb", None);
+        assert_eq!(status, 200);
+        assert_eq!(&glb[..4], b"glTF");
+
+        // A comment posted in the UI is visible to worker B and its reply comes back.
+        let post = json!({"text": "вытяни луч", "selection": {"kind": "sphere", "point_mm": [0.0, 0.0, 12.0], "radius_mm": 6.0}});
+        let (_, body) = http(addr, "POST", "/api/messages", Some(&post.to_string()));
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sent["message"]["rev"], 1);
+        let r = dispatch(&mut sess_b, "ui_messages", json!({}));
+        assert_eq!(
+            r.data.as_ref().unwrap()["pending_count"],
+            1,
+            "{}",
+            r.summary.clone().unwrap_or_default()
+        );
+        assert_eq!(
+            r.data.as_ref().unwrap()["pending"][0]["selection"]["kind"],
+            "sphere"
+        );
+        let r = dispatch(&mut sess_b, "ui_reply", json!({"text": "вытянул"}));
+        assert!(r.ok);
+        let (_, body) = http(addr, "GET", "/api/messages?since=1", None);
+        let msgs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(msgs["messages"][0]["text"], "вытянул");
+        assert_eq!(msgs["pending"], 0);
+
+        sculpt_ops::ui::reset(&out);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+}

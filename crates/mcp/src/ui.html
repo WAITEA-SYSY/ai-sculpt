@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-sculpt — 3D просмотр и правки</title>
+<style>
+  :root { --bg:#14161a; --panel:#1b1e24; --line:#2a2f38; --text:#e8e6e1; --muted:#8b93a1; --accent:#ff9a3c; --user:#2a3a52; --bot:#232830; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  header { display: flex; align-items: center; gap: 14px; padding: 0 14px; height: 44px; border-bottom: 1px solid var(--line); background: #17191e; flex: none; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header .spacer { flex: 1; }
+  header .badge { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 10px; padding: 2px 9px; }
+  #main { display: flex; flex: 1; min-height: 0; }
+  #view { position: relative; flex: 1; min-width: 0; }
+  #view canvas { display: block; width: 100%; height: 100%; }
+  #overlay { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); color: var(--muted); font-size: 14px; pointer-events: none; text-align: center; max-width: 70%; }
+  #hint { position: absolute; left: 12px; bottom: 10px; font-size: 12px; color: var(--muted); background: rgba(20,22,26,.72); padding: 5px 9px; border-radius: 8px; pointer-events: none; }
+  #panel { width: 400px; flex: none; border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  .card { padding: 12px 14px; border-bottom: 1px solid var(--line); flex: none; }
+  .card h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); font-weight: 600; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  .row label { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  select, textarea, button { font: inherit; color: var(--text); }
+  select { background: #121418; border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; flex: 1; min-width: 0; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  #selinfo { font-size: 13px; padding: 6px 9px; border-radius: 8px; background: #121418; border: 1px solid var(--line); min-height: 30px; word-break: break-word; }
+  #selinfo .hl { color: var(--accent); font-weight: 600; }
+  #clearSel { background: transparent; border: 1px solid var(--line); border-radius: 7px; padding: 4px 9px; font-size: 12px; color: var(--muted); cursor: pointer; }
+  #clearSel:hover { color: var(--text); border-color: #4a5261; }
+  textarea { width: 100%; resize: vertical; min-height: 64px; max-height: 200px; background: #121418; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
+  textarea:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  #send { margin-top: 8px; width: 100%; padding: 8px 10px; border-radius: 8px; border: 0; background: var(--accent); color: #1a1207; font-weight: 650; cursor: pointer; }
+  #send:disabled { opacity: .45; cursor: default; }
+  #chat { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+  .msg { max-width: 92%; padding: 7px 10px; border-radius: 10px; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
+  .msg.user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 3px; }
+  .msg.assistant { align-self: flex-start; background: var(--bot); border-bottom-left-radius: 3px; border: 1px solid var(--line); }
+  .msg .meta { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .msg .chip { display: inline-block; font-size: 11px; color: #ffcf9e; background: rgba(255,154,60,.14); border: 1px solid rgba(255,154,60,.35); border-radius: 8px; padding: 0 6px; margin-bottom: 3px; }
+  .empty { color: var(--muted); font-size: 13px; text-align: center; margin-top: 20px; }
+  #status { flex: none; padding: 7px 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); display: flex; gap: 10px; }
+  #status .dot { width: 8px; height: 8px; border-radius: 50%; background: #4caf6e; display: inline-block; margin-right: 4px; }
+  #status .dot.wait { background: var(--accent); }
+  #err { color: #ff7d6e; font-size: 12px; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>ai-sculpt</h1>
+    <span class="badge" id="revBadge">ревизия —</span>
+    <span class="badge" id="meshBadge">модель —</span>
+    <span class="spacer"></span>
+    <span class="badge" id="connBadge">подключение…</span>
+  </header>
+  <div id="main">
+    <div id="view">
+      <div id="overlay">Загрузка модели…</div>
+      <div id="hint">ЛКМ + перетаскивание — вращение · колесо — масштаб · ПКМ — сдвиг · клик по детали — выделить</div>
+    </div>
+    <aside id="panel">
+      <div class="card">
+        <h2>Выделение для правки</h2>
+        <div id="selinfo">Ничего не выбрано — кликните по модели или выберите регион.</div>
+        <div class="row">
+          <label for="regionSel">Регион</label>
+          <select id="regionSel"><option value="0">— весь объект (body) —</option></select>
+        </div>
+        <div class="row">
+          <label for="radius">Радиус, мм</label>
+          <input id="radius" type="range" min="2" max="40" step="1" value="10">
+          <span id="radiusVal" style="width:28px;text-align:right">10</span>
+          <button id="clearSel" title="Снять выделение">Снять</button>
+        </div>
+        <textarea id="text" placeholder="Что изменить в выделенной части? Например: «сделай здесь зубы», «углуби рот», «вытяни конус»…"></textarea>
+        <button id="send">Отправить агенту</button>
+        <div id="err"></div>
+      </div>
+      <div id="chat"><div class="empty" id="chatEmpty">Здесь появится переписка с агентом.<br>Он читает ваши комментарии через MCP-инструмент <b>ui_messages</b>.</div></div>
+      <div id="status"><span><i class="dot" id="statusDot"></i><span id="statusText">агент: ожидание</span></span></div>
+    </aside>
+  </div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const $ = (id) => document.getElementById(id);
+const viewEl = $('view'), overlay = $('overlay');
+const BASE = [0.72, 0.70, 0.66];
+const HL = [1.0, 0.50, 0.12];
+
+const state = {
+  rev: -1,
+  meta: null,
+  mesh: null,
+  geometry: null,
+  positions: null,
+  labels: null,
+  selection: null,
+  lastMsgId: 0,
+  pending: 0,
+  seenIds: new Set(),
+};
+
+// ---------- three.js scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(viewEl.clientWidth || 800, viewEl.clientHeight || 600);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+viewEl.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x14161a);
+const camera = new THREE.PerspectiveCamera(38, 1, 0.01, 100);
+camera.position.set(0.22, 0.16, 0.28);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.09;
+controls.minDistance = 0.02;
+controls.maxDistance = 5;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x2a2d36, 1.15));
+const key = new THREE.DirectionalLight(0xfff4e6, 1.9);
+key.position.set(0.6, 0.9, 0.8);
+scene.add(key);
+const fill = new THREE.DirectionalLight(0x9fb4ff, 0.55);
+fill.position.set(-0.8, 0.1, -0.5);
+scene.add(fill);
+const rim = new THREE.DirectionalLight(0xffffff, 0.45);
+rim.position.set(-0.2, 0.4, -0.9);
+scene.add(rim);
+
+const modelRoot = new THREE.Group();
+modelRoot.rotation.x = -Math.PI / 2; // model +Z (up) -> three.js +Y (up)
+scene.add(modelRoot);
+
+function resize() {
+  const w = viewEl.clientWidth, h = viewEl.clientHeight;
+  if (w === 0 || h === 0) return;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+
+function frameCamera() {
+  const box = new THREE.Box3().setFromObject(modelRoot);
+  if (box.isEmpty()) return;
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const radius = Math.max(size.x, size.y, size.z) * 0.5;
+  controls.target.copy(center);
+  const dist = radius / Math.sin((camera.fov * Math.PI / 180) / 2) * 1.15;
+  const dir = new THREE.Vector3(0.55, 0.45, 1).normalize();
+  camera.position.copy(center).addScaledVector(dir, dist);
+  camera.near = Math.max(radius * 0.01, 0.001);
+  camera.far = radius * 40;
+  camera.updateProjectionMatrix();
+  controls.minDistance = radius * 0.2;
+  controls.maxDistance = radius * 12;
+  controls.update();
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+// ---------- model loading ----------
+const loader = new GLTFLoader();
+
+function disposeMesh() {
+  if (state.mesh) {
+    modelRoot.remove(state.mesh);
+    state.mesh.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
+    state.mesh = null;
+    state.geometry = null;
+  }
+}
+
+async function loadModel() {
+  const rev = state.rev;
+  const resp = await fetch(`/api/mesh.glb?v=${rev}`, { cache: 'no-store' });
+  if (resp.status === 204) {
+    disposeMesh();
+    state.labels = null;
+    overlay.style.display = '';
+    overlay.textContent = 'Модель пуста — начните с агентом (add_primitive).';
+    $('meshBadge').textContent = 'пусто';
+    return;
+  }
+  if (!resp.ok) throw new Error(`mesh: HTTP ${resp.status}`);
+  const buf = await resp.arrayBuffer();
+  const labResp = await fetch(`/api/labels.bin?v=${rev}`, { cache: 'no-store' });
+  const labBuf = await labResp.arrayBuffer();
+  const labels = new Uint16Array(labBuf);
+
+  loader.parse(buf, '', (gltf) => {
+    if (rev !== state.rev) return; // a newer revision arrived while parsing
+    disposeMesh();
+    const root = gltf.scene;
+    let found = null;
+    root.traverse((o) => { if (o.isMesh && !found) found = o; });
+    if (!found) { overlay.style.display = ''; overlay.textContent = 'В файле модели нет меша'; return; }
+    const geom = found.geometry;
+    const pos = geom.attributes.position;
+    state.positions = pos.array;
+    state.labels = labels.length === pos.count ? labels : null;
+    if (state.labels) geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(pos.count * 3), 3));
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness: 0.78, metalness: 0.04,
+      vertexColors: !!state.labels, side: THREE.FrontSide,
+    });
+    found.material = mat;
+    found.frustumCulled = false;
+    modelRoot.add(root);
+    state.mesh = root;
+    state.geometry = geom;
+    state.mesh.traverse((o) => { if (o.isMesh) state.viewMesh = o; });
+    overlay.style.display = 'none';
+    const tris = geom.index ? geom.index.count / 3 : pos.count / 3;
+    $('meshBadge').textContent = `${(pos.count / 1000).toFixed(0)}k вершин · ${(tris / 1000).toFixed(0)}k тр.`;
+    if (state.selection && state.selection.kind === 'region' && state.meta &&
+        !state.meta.regions.some((r) => r.name === state.selection.region)) {
+      setSelection(null);
+    }
+    applyColors();
+    frameCamera();
+  }, (e) => {
+    overlay.style.display = '';
+    overlay.textContent = 'Не удалось разобрать GLB: ' + e;
+  });
+}
+
+// ---------- selection ----------
+function applyColors() {
+  if (!state.geometry || !state.labels) return;
+  const pos = state.positions, labels = state.labels, n = labels.length;
+  const attr = state.geometry.attributes.color;
+  if (!attr) return;
+  const col = attr.array;
+  const sel = state.selection;
+  const r2 = sel && sel.kind === 'sphere' ? sel.radius_mm * sel.radius_mm : 0;
+  const px = sel && sel.kind === 'sphere' ? sel.point_mm[0] : 0;
+  const py = sel && sel.kind === 'sphere' ? sel.point_mm[1] : 0;
+  const pz = sel && sel.kind === 'sphere' ? sel.point_mm[2] : 0;
+  for (let i = 0; i < n; i++) {
+    let h = false;
+    if (sel) {
+      if (sel.kind === 'region') h = labels[i] === sel.region_id;
+      else {
+        const dx = pos[i * 3] * 1000 - px, dy = pos[i * 3 + 1] * 1000 - py, dz = pos[i * 3 + 2] * 1000 - pz;
+        h = dx * dx + dy * dy + dz * dz <= r2;
+      }
+    }
+    const c = h ? HL : BASE;
+    col[i * 3] = c[0]; col[i * 3 + 1] = c[1]; col[i * 3 + 2] = c[2];
+    if (h) {
+      col[i * 3] = Math.max(c[0], BASE[0]);
+    }
+  }
+  attr.needsUpdate = true;
+}
+
+function describeSelection(sel) {
+  if (!sel) return '';
+  if (sel.kind === 'region') return `регион «${sel.region}»`;
+  const p = sel.point_mm.map((v) => v.toFixed(1)).join(', ');
+  return `сфера r=${sel.radius_mm} мм @ (${p})`;
+}
+
+function renderSelectionInfo() {
+  const el = $('selinfo');
+  const sel = state.selection;
+  if (!sel) {
+    el.innerHTML = 'Ничего не выбрано — кликните по модели или выберите регион.';
+    $('regionSel').value = '0';
+  } else {
+    const extra = sel.kind === 'region'
+      ? ` <span style="color:var(--muted)">(id ${sel.region_id})</span>`
+      : ` <span style="color:var(--muted)">@ (${sel.point_mm.map((v) => v.toFixed(1)).join(', ')})</span>`;
+    el.innerHTML = `Выбрано: <span class="hl">${sel.kind === 'region' ? sel.region : 'сфера'}</span>${extra}`;
+    $('regionSel').value = sel.kind === 'region' ? String(sel.region_id) : '0';
+  }
+  applyColors();
+}
+
+function setSelection(sel) {
+  state.selection = sel;
+  renderSelectionInfo();
+}
+
+// click picking (ignore drags)
+let downX = 0, downY = 0, downT = 0;
+const raycaster = new THREE.Raycaster();
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  downX = e.clientX; downY = e.clientY; downT = performance.now();
+});
+renderer.domElement.addEventListener('pointerup', async (e) => {
+  if (e.button !== 0) return;
+  const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+  if (moved > 5 || performance.now() - downT > 600) return;
+  if (!state.viewMesh || !state.labels) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1,
+  );
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObject(state.viewMesh, false);
+  if (!hits.length) return;
+  const local = state.viewMesh.worldToLocal(hits[0].point.clone()).multiplyScalar(1000); // mm
+  const p = [local.x, local.y, local.z];
+  try {
+    const pick = await (await fetch(`/api/pick?x=${p[0]}&y=${p[1]}&z=${p[2]}`)).json();
+    if (pick.ok && pick.region_id) {
+      setSelection({ kind: 'region', region: pick.region, region_id: pick.region_id, point_mm: pick.point_mm });
+    } else {
+      const radius = Number($('radius').value);
+      setSelection({ kind: 'sphere', region: 'body', point_mm: p.map((v) => Math.round(v * 100) / 100), radius_mm: radius });
+    }
+  } catch (err) {
+    showError('Не удалось определить деталь: ' + err);
+  }
+});
+
+$('regionSel').addEventListener('change', () => {
+  const id = Number($('regionSel').value);
+  if (!id || !state.meta) { setSelection(null); return; }
+  const r = state.meta.regions.find((x) => x.id === id);
+  if (r) setSelection({ kind: 'region', region: r.name, region_id: id });
+});
+$('clearSel').addEventListener('click', () => setSelection(null));
+$('radius').addEventListener('input', () => {
+  const v = Number($('radius').value);
+  $('radiusVal').textContent = String(v);
+  if (state.selection && state.selection.kind === 'sphere') {
+    state.selection.radius_mm = v;
+    applyColors();
+    renderSelectionInfo();
+  }
+});
+
+// ---------- meta + regions ----------
+function updateRegions(meta) {
+  const sel = $('regionSel');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="0">— весь объект (body) —</option>';
+  for (const r of meta.regions) {
+    if (r.id === 0) continue;
+    const o = document.createElement('option');
+    o.value = String(r.id);
+    o.textContent = r.name + (r.locked ? ' 🔒' : '');
+    sel.appendChild(o);
+  }
+  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  $('revBadge').textContent = `ревизия ${meta.rev}`;
+}
+
+async function refreshMeta() {
+  try {
+    const meta = await (await fetch('/api/meta', { cache: 'no-store' })).json();
+    state.meta = meta;
+    updateRegions(meta);
+    if (typeof meta.chat?.pending === 'number') state.pending = meta.chat.pending;
+    updateStatus();
+    if (meta.rev !== state.rev) {
+      state.rev = meta.rev;
+      $('connBadge').textContent = 'обновление…';
+      await loadModel();
+      $('connBadge').textContent = 'онлайн';
+    } else {
+      $('connBadge').textContent = 'онлайн';
+    }
+  } catch (e) {
+    $('connBadge').textContent = 'нет связи с сервером';
+  }
+}
+
+// ---------- chat ----------
+function fmtTime(ms) {
+  const d = new Date(ms);
+  return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+}
+
+function addMessage(m) {
+  if (state.seenIds.has(m.id)) return;
+  state.seenIds.add(m.id);
+  if (m.id > state.lastMsgId) state.lastMsgId = m.id;
+  const empty = $('chatEmpty');
+  if (empty) empty.remove();
+  const div = document.createElement('div');
+  div.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
+  const meta = document.createElement('span');
+  meta.className = 'meta';
+  meta.textContent = (m.role === 'user' ? 'Вы' : 'Агент') + ' · ' + fmtTime(m.ts_ms) + (m.rev !== undefined ? ' · ревизия ' + m.rev : '');
+  div.appendChild(meta);
+  if (m.selection) {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.textContent = 'выделение: ' + describeSelection(m.selection);
+    div.appendChild(chip);
+    div.appendChild(document.createElement('br'));
+  }
+  div.appendChild(document.createTextNode(m.text));
+  $('chat').appendChild(div);
+  $('chat').scrollTop = $('chat').scrollHeight;
+}
+
+function updateStatus() {
+  const dot = $('statusDot'), txt = $('statusText');
+  if (state.pending > 0) {
+    dot.className = 'dot wait';
+    txt.textContent = `агент: ${state.pending} сообщ. ожидает ответа`;
+  } else {
+    dot.className = 'dot';
+    txt.textContent = 'агент: ожидание';
+  }
+}
+
+async function pollMessages() {
+  try {
+    const r = await (await fetch(`/api/messages?since=${state.lastMsgId}`, { cache: 'no-store' })).json();
+    for (const m of r.messages || []) addMessage(m);
+    state.pending = r.pending ?? state.pending;
+    updateStatus();
+  } catch (e) { /* server restarted; next tick */ }
+}
+
+function showError(msg) { $('err').textContent = msg || ''; }
+
+$('send').addEventListener('click', async () => {
+  const text = $('text').value.trim();
+  if (!text) { showError('Введите текст комментария'); return; }
+  const payload = { text };
+  if (state.selection) payload.selection = state.selection;
+  $('send').disabled = true;
+  try {
+    const r = await (await fetch('/api/messages', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    })).json();
+    if (!r.ok) throw new Error(r.error || 'server error');
+    addMessage(r.message);
+    $('text').value = '';
+    showError('');
+    await pollMessages();
+  } catch (e) {
+    showError('Не удалось отправить: ' + e.message);
+  } finally {
+    $('send').disabled = false;
+  }
+});
+
+$('text').addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') $('send').click();
+});
+
+// ---------- boot ----------
+(async function boot() {
+  resize();
+  animate();
+  window.__uiState = state; // diagnostics
+  await refreshMeta();
+  await pollMessages();
+  setInterval(refreshMeta, 2000);
+  setInterval(pollMessages, 1200);
+})();
+</script>
+</body>
+</html>

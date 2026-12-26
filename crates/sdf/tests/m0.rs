@@ -392,3 +392,42 @@ fn cone_sdf_aabb_and_mesh_volume() {
         "cone volume {vol} vs {exact}"
     );
 }
+
+#[test]
+fn rounded_box_sdf_and_volume() {
+    // Box half extents (10, 6, 4), rounding 2: inner half (8, 4, 2) + radius 2.
+    let prim = Primitive::box_rounded(Vec3::ZERO, Vec3::new(10.0, 6.0, 4.0), 2.0, Vec3::ZERO);
+    // Face centres stay on the surface.
+    assert!(prim.sdf(Vec3::new(10.0, 0.0, 0.0)).abs() < 1e-4);
+    assert!(prim.sdf(Vec3::new(0.0, 6.0, 0.0)).abs() < 1e-4);
+    assert!(prim.sdf(Vec3::new(0.0, 0.0, 4.0)).abs() < 1e-4);
+    // The sharp corner (10, 6, 4) is cut: the nearest rounded corner centre is
+    // (8, 4, 2), distance sqrt(12) = 3.464, minus 2 = +1.464.
+    let corner = Vec3::new(10.0, 6.0, 4.0);
+    assert!((prim.sdf(corner) - (12.0f32.sqrt() - 2.0)).abs() < 1e-3);
+    // Inside along the diagonal.
+    assert!(prim.sdf(Vec3::new(8.5, 4.5, 2.5)) < 0.0);
+    // Rounding is clamped to the smallest half extent: a 2 mm thin plate with
+    // round = 5 becomes a capsule-like slab of half thickness 2.
+    let plate = Primitive::box_rounded(Vec3::ZERO, Vec3::new(8.0, 8.0, 2.0), 5.0, Vec3::ZERO);
+    assert!(plate.sdf(Vec3::new(0.0, 0.0, 2.0)).abs() < 1e-4);
+    // Volume of the rounded box: box - corner/edge cuts, between the inner box
+    // (16*8*4 = 512) and the full box (20*12*8 = 1920).
+    let mut g = Grid::new(0.25, 4.0);
+    g.add_primitive(&prim);
+    let mesh = g.extract_mesh();
+    assert!(mesh.is_watertight());
+    let vol = mesh.volume();
+    assert!(vol > 512.0 && vol < 1920.0, "rounded box volume {vol}");
+    // Sharp box vs rounded: rounding removes material.
+    let mut gs = Grid::new(0.25, 4.0);
+    gs.add_primitive(&Primitive::boxy(Vec3::ZERO, Vec3::new(10.0, 6.0, 4.0)));
+    let vs = gs.extract_mesh().volume();
+    assert!(
+        vs - vol > 20.0 && vs - vol < 300.0,
+        "sharp {vs} vs rounded {vol}"
+    );
+    // The clamped corner (8, 8, 2) is cut: nearest inner corner (6, 6, 0),
+    // distance sqrt(12) = 3.464, minus radius 2 = +1.464.
+    assert!((plate.sdf(Vec3::new(8.0, 8.0, 2.0)) - (12.0f32.sqrt() - 2.0)).abs() < 1e-3);
+}

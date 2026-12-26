@@ -25,7 +25,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 - **Ядро SDF**: разреженное поле — блоки 16³, `i16`, узкая полоса ±B ячеек (по умолчанию 4); COW-ревизии (`im` + `Arc`) — новая ревизия шарит незатронутые блоки.
 - **Меш**: Dual Contouring с QEF и корректной обработкой неоднозначных (checkerboard) граней; watertight; объём, площадь и инерция на CPU.
-- **CSG и примитивы**: sphere, ellipsoid, box (с `rot_deg`), capsule, torus, prism (выпуклый многоугольник в плоскости XZ, выдавленный по Y; `vertices_mm` — 3..16 вершин, `half_depth_mm`), cone (правый круговой конус с круглым сечением: `base`, `apex`, `radius_mm`); union / smooth_union (blend) / subtract (с `blend_mm` — сглаженное вычитание, скругляющее кромку выреза) / intersect.
+- **CSG и примитивы**: sphere, ellipsoid, box (с `rot_deg` и `round_mm` — скруглённая коробка), capsule, torus, prism (выпуклый многоугольник в плоскости XZ, выдавленный по Y; `vertices_mm` — 3..16 вершин, `half_depth_mm`), cone (правый круговой конус с круглым сечением: `base`, `apex`, `radius_mm`); union / smooth_union (blend) / subtract (с `blend_mm` — сглаженное вычитание, скругляющее кромку выреза) / intersect.
 - **Правки**: inflate, smooth, stroke (inflate/crease/pinch/flatten), grab, warp (сдвиг/поворот/масштаб), deform (twist/taper/bend), symmetrize; fast-sweeping redistance в ROI после каждой правки.
 - **Регионы и замки**: метки регионов; `add_primitive` с `region` создаёт регион, если его нет, и метит активную геометрию (добавленный примитив для union/smooth_union, стенки вырезанной полости для subtract, оставленную часть для intersect); жёсткие замки (`LOCKED`) для inflate/stroke/symmetrize, мягкий пропуск с `locked_skipped` для остальных.
 - **Ревизии**: DAG, `rollback`, `checkout` и ветки, `diff_revs` (IoU, Δобъёма, точные расстояния до поверхности), `history`. Производные на ревизию (меш, масс-свойства, компоненты, симметрия, толщина, diff) кэшируются по `RevId`.
@@ -34,7 +34,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 - **Референсы**: `ref_add` (PNG/JPEG, world_rect, извлечение силуэта + RGB для textured-рендера), `ref_shading` (светотень как подсказка глубины/формы: контраст, градиент, направление роста яркости и сетка яркости 0–9 по силуэту, региону или пиксельному bbox), `ref_landmarks` (обычные и региональные: `region`, `anchor: centroid|extreme`, `dir`), `landmark_error` (3D-цель по двум видам; для региональных — от якоря региона до луча/цели), `silhouette` (IoU / chamfer / PNG), `ref_add_mask` (маска фичи), `region_mask` (IoU/chamfer проекции региона против маски фичи, PNG + overlay), `fit_to_reference` (морфы + контур, `iou_before/after`).
 - **Рендер**: clay, curvature (средняя кривизна), textured (цвета референса проецируются на поверхность: камера-маппинг из вида референса, вне силуэта референса — clay), deviation (наложение силуэта на референс); ортографические виды. `ref_add` хранит RGB-пиксели референса для textured-режима.
 - **Экспорт**: STL, OBJ, GLB (glTF 2.0, метры), `.field`-снапшот поля.
-- **Интерфейсы**: MCP-сервер (stdio, JSON-RPC 2.0, 36 инструментов), CLI, [SKILL.md](SKILL.md) для агента.
+- **Интерфейсы**: MCP-сервер (stdio, JSON-RPC 2.0, 38 инструментов), локальный веб-интерфейс (3D-просмотр, выделение детали, комментарий агенту), CLI, лончер `ai-sculpt-gui`, [SKILL.md](SKILL.md) для агента.
 
 | curvature (`render mode:"curvature"`) | slice (`slice want:"png"`) |
 |---|---|
@@ -44,7 +44,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 ```bash
 cargo build --release          # бинарь target/release/sculpt
-cargo test --release           # 76 тестов
+cargo test --release           # 80 тестов
 ```
 
 Нужен Rust с edition 2024 (проверено на 1.100).
@@ -82,6 +82,22 @@ sculpt export model.field model.stl      # .stl / .obj / .glb / .field
 ```
 
 Снапшот `.field` — бинарный файл поля; отсутствующий файл означает пустой документ.
+
+## Веб-интерфейс: 3D-просмотр, выделение и чат с агентом
+
+Локальная веб-страница (один HTML, three.js с CDN, без сборки) показывает модель в 3D, даёт выделить деталь и оставить к ней комментарий для ИИ-агента:
+
+- **Просмотр**: орбита/зум/панорама; регионы подсвечиваются по клику (метка региона на вершину меша из `/api/labels.bin`), регион можно выбрать и из списка; клик по телу (`body`) выделяет сферу радиуса R вокруг точки. Модель сама перезагружается при смене ревизии.
+- **Комментарий**: текст + выделение (`{kind:"region", region, region_id}` или `{kind:"sphere", point_mm, radius_mm}`) уходят сообщением в общий инбокс `<out>/ui_inbox.json`; чат показывает сообщения пользователя и ответы агента.
+- **Мост к агенту (MCP)**: инструменты `ui_messages` (непрочитанные комментарии с выделением) и `ui_reply` (ответ в чат). Любой MCP-клиент (OpenCode и др.) видит их в `tools/list`; агент правит модель обычными инструментами (`selector: {"region": …}` или `{"sphere": …}`), UI показывает новую ревизию.
+
+```bash
+sculpt mcp --out out --h 0.5 --ui-port 8765   # UI в процессе MCP-сервера: http://127.0.0.1:8765
+sculpt ui --doc model.field --port 8765        # только просмотр снапшота .field
+ai-sculpt-gui.exe --doc model.field            # лончер: открывает браузер, сохраняет .field после правок агента
+```
+
+В OpenCode сервер подключается в `opencode.json` (`"mcp": {"servers": {"ai-sculpt": {"type": "local", "command": [".../sculpt.exe", "mcp", "--out", ".../out", "--h", "0.5", "--ui-port", "8765"], "cwd": ".../ai-sculpt"}}}`): страница открывается на `http://127.0.0.1:8765`, агент читает комментарии через `ui_messages`. Пула-воркеры MCP пишут снимок модели в `<out>/ui_published/` (атомарно, `published.field` + `published.json`), поэтому процесс, владеющий портом UI, всегда показывает последнюю ревизию, а инбокс у всех общий. HTTP API: `/api/meta`, `/api/mesh.glb`, `/api/labels.bin`, `/api/pick`, `/api/messages` (GET/POST). Сервер слушает только `127.0.0.1` и не имеет аутентификации — для локальной работы.
 
 ## Живой прогон по референсам
 
@@ -142,7 +158,7 @@ flowchart LR
 
 Подробный сценарий для агента — в [SKILL.md](SKILL.md).
 
-## Инструменты MCP (36)
+## Инструменты MCP (38)
 
 | Группа | Инструменты |
 |---|---|
@@ -150,6 +166,7 @@ flowchart LR
 | Измерения | `probe`, `raycast`, `project`, `slice`, `mass_props`, `thickness_at`, `thickness_report`, `components`, `symmetry_error`, `silhouette`, `region_mask`, `render` |
 | Критерии | `criteria_set`, `criteria_check` |
 | Референсы | `ref_add`, `ref_add_mask`, `ref_shading`, `ref_landmarks`, `landmark_error`, `fit_to_reference` |
+| UI-мост | `ui_messages`, `ui_reply` |
 | Правки | `add_primitive`, `inflate`, `smooth`, `stroke`, `grab`, `warp`, `deform`, `symmetrize`, `assign_region`, `lock_region` |
 | Экспорт | `export_mesh`, `export_field` |
 
@@ -163,7 +180,7 @@ crates/
   measure/  sculpt-measure  probe, raycast, project, slice (marching squares + PNG/SVG), mass_props, components, thickness, symmetry, diff
   refs/     sculpt-refs     референсы и маски, лендмарки, IoU/chamfer силуэтов, fit_morphs + fit_silhouette, deviation overlay
   render/   sculpt-render   CPU-рендер: clay, curvature
-  ops/      sculpt-ops      Document и COW-ревизии, критерии, реестр из 36 инструментов (serde + JSON Schema), dispatch
+  ops/      sculpt-ops      Document и COW-ревизии, критерии, реестр из 38 инструментов (serde + JSON Schema), UI-инбокс, dispatch
   mcp/      sculpt-mcp      MCP stdio-сервер (JSON-RPC 2.0)
   cli/      sculpt-cli      CLI: mcp, state, measure, edit, export
 ```
@@ -177,7 +194,7 @@ crates/
 - Сфера r=10, h=0.25: объём и площадь в пределах 0.3%, меш watertight.
 - Срез экватора: площадь и периметр в пределах 1%; raycast ±h/10.
 - Подгонка под референсы, сфера → эллипсоид 13×7.5×10 с бугром: IoU 0.749 → **0.986** (front 0.993, side 0.979), ошибка лендмарка 5.4 → <1.0 мм, повтор после rollback побитово совпадает.
-- 76 тестов (sdf 27, measure 13, refs 6, render 4, ops 21, mcp 3, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
+- 80 тестов (sdf 28, measure 13, refs 6, render 4, ops 22, mcp 5, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
 
 ### Бенчмарк головы (h = 0.5 мм, ~90 мм, `bench_head_h05`)
 
@@ -224,6 +241,7 @@ watertight, 334 748 мм³. Подробности — [docs/live/RUN.md](docs/l
 - `fit_to_reference` по-прежнему использует только силуэт; textured-рендер — проекция (камера-маппинг), а не UV-текстура; числовая метрика сходства рендера с изображением (SSIM/рёбра) не реализована; GLB экспортируется без текстур и цветов; `ref_shading` — анализ яркости, а не восстановление 3D-рельефа (shape-from-shading нет).
 - CLI-снапшот `.field` не хранит референсы и историю ревизий (референсы живут в MCP-сессии).
 - Нет: alpha-штампов/fine-блоков, `ref_auto_landmarks`, `apply_stamp`, 3MF, matcap/WGPU.
+- Веб-интерфейс: three.js грузится с CDN (нужен интернет у браузера); без аутентификации и только на 127.0.0.1; режим `--ui-port` у MCP публикует снимок модели на диск после каждой правки (для головы h=0.5 — ~10–15 МБ на запись).
 - Этапы M0–M4 завершены; M5-бэклог — по потребности.
 
 ## Разработка

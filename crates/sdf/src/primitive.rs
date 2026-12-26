@@ -65,6 +65,10 @@ pub enum Primitive {
         /// Euler rotation in degrees around X, Y, Z (applied X, then Y, then Z).
         #[serde(default)]
         rot_deg: [f32; 3],
+        /// Corner/edge rounding radius in mm (0 = sharp box, clamped to the
+        /// smallest half extent).
+        #[serde(default)]
+        round: f32,
     },
     Capsule {
         a: [f32; 3],
@@ -203,6 +207,7 @@ impl Primitive {
             center: center.to_array(),
             half_extents: half_extents.to_array(),
             rot_deg: [0.0; 3],
+            round: 0.0,
         }
     }
 
@@ -212,6 +217,17 @@ impl Primitive {
             center: center.to_array(),
             half_extents: half_extents.to_array(),
             rot_deg: rot_deg.to_array(),
+            round: 0.0,
+        }
+    }
+
+    /// Rounded box: a box with corner/edge radius `round` (mm), optionally rotated.
+    pub fn box_rounded(center: Vec3, half_extents: Vec3, round: f32, rot_deg: Vec3) -> Self {
+        Self::Box {
+            center: center.to_array(),
+            half_extents: half_extents.to_array(),
+            rot_deg: rot_deg.to_array(),
+            round,
         }
     }
 
@@ -294,13 +310,16 @@ impl Primitive {
                 center,
                 half_extents,
                 rot_deg,
+                round,
             } => {
                 let mut d = p - Vec3::from_array(center);
                 if rot_deg != [0.0; 3] {
                     d = rot_matrix(rot_deg).transpose() * d;
                 }
-                let q = d.abs() - Vec3::from_array(half_extents);
-                q.max(Vec3::ZERO).length() + q.x.max(q.y.max(q.z)).min(0.0)
+                let he = Vec3::from_array(half_extents);
+                let r = round.clamp(0.0, he.min_element().max(0.0));
+                let q = d.abs() - (he - Vec3::splat(r));
+                q.max(Vec3::ZERO).length() + q.x.max(q.y.max(q.z)).min(0.0) - r
             }
             Primitive::Capsule { a, b, radius } => {
                 let a = Vec3::from_array(a);
@@ -360,6 +379,7 @@ impl Primitive {
                 center,
                 half_extents,
                 rot_deg,
+                ..
             } => {
                 let he = Vec3::from_array(half_extents);
                 let half = if rot_deg == [0.0; 3] {

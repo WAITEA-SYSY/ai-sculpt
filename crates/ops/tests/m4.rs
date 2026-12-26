@@ -883,3 +883,64 @@ fn ref_shading_tool_reports_gradient_grid() {
 
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn ui_bridge_tools_roundtrip() {
+    let out = tmp_out("ui_bridge");
+    let mut s = Session::new(0.25, 4.0, &out);
+    sculpt_ops::ui::reset(&out);
+    let r = call(&mut s, "ui_messages", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["pending_count"], 0);
+    assert_eq!(r["data"]["last_id"], 0);
+
+    // A user comment from the visual UI with a selection attached.
+    let sel = json!({"kind": "region", "region": "mouth", "region_id": 2, "point_mm": [1.0, -30.0, -5.0]});
+    let m1 = sculpt_ops::ui::post_user(&out, "сделай здесь зубы", Some(sel.clone()), 3);
+    assert_eq!(m1.id, 1);
+    assert_eq!(m1.role, "user");
+    let r = call(&mut s, "ui_messages", json!({}));
+    assert_eq!(r["data"]["pending_count"], 1, "{r}");
+    let p0 = &r["data"]["pending"][0];
+    assert_eq!(p0["text"], "сделай здесь зубы");
+    assert_eq!(p0["selection"]["region"], "mouth");
+    assert_eq!(p0["selection"]["region_id"], 2);
+    assert_eq!(p0["rev"], 3);
+    assert!(r["summary"].as_str().unwrap().contains("UI:"), "{r}");
+
+    // The agent answers: pending becomes empty, the message list has both roles.
+    let r = call(
+        &mut s,
+        "ui_reply",
+        json!({"text": "Добавил зубы, проверяю рендер."}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["answered"], 1);
+    assert_eq!(r["data"]["id"], 2);
+    let r = call(&mut s, "ui_messages", json!({"after": 0}));
+    assert_eq!(r["data"]["pending_count"], 0);
+    let msgs = r["data"]["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2, "{r}");
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[0]["answered"], true);
+    assert_eq!(msgs[1]["text"], "Добавил зубы, проверяю рендер.");
+
+    // Empty reply is rejected.
+    let r = call(&mut s, "ui_reply", json!({"text": "   "}));
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+
+    // The bridge is visible in the tool list.
+    assert!(
+        sculpt_ops::list_tools()
+            .iter()
+            .any(|t| t.name == "ui_messages")
+    );
+    assert!(
+        sculpt_ops::list_tools()
+            .iter()
+            .any(|t| t.name == "ui_reply")
+    );
+    sculpt_ops::ui::reset(&out);
+    let _ = std::fs::remove_dir_all(&out);
+}

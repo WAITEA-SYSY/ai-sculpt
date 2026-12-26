@@ -11,4 +11,6 @@ path = "src/lib.rs"
 
 [dependencies]
 sculpt-ops = { path = "../ops" }
+sculpt-sdf = { path = "../sdf" }
+glam = "0.30"
 serde_json = "1"

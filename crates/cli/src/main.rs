@@ -4,6 +4,7 @@
 
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use sculpt_ops::{Document, Response, Session, dispatch};
@@ -32,6 +33,27 @@ enum Cmd {
         #[arg(long, default_value_t = 0.25)]
         h: f32,
         /// Band half-width in cells for a fresh document.
+        #[arg(long, default_value_t = 4.0)]
+        band: f32,
+        /// Also serve the web UI (3D viewer + chat bridge) on 127.0.0.1:<port>.
+        #[arg(long)]
+        ui_port: Option<u16>,
+    },
+    /// Serve the web UI (3D viewer + chat) for a field snapshot.
+    Ui {
+        /// Field snapshot to open (absent = empty document).
+        #[arg(long)]
+        doc: Option<PathBuf>,
+        /// HTTP port on 127.0.0.1.
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        /// Directory for generated artifacts.
+        #[arg(long, default_value = "out")]
+        out: PathBuf,
+        /// Cell size in mm for an empty document.
+        #[arg(long, default_value_t = 0.25)]
+        h: f32,
+        /// Band half-width in cells for an empty document.
         #[arg(long, default_value_t = 4.0)]
         band: f32,
     },
@@ -93,14 +115,73 @@ fn print_response(resp: &Response) {
 fn run() -> Result<i32, String> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Mcp { out, h, band } => {
-            let mut session = Session::new(h, band, out);
+        Cmd::Mcp {
+            out,
+            h,
+            band,
+            ui_port,
+        } => {
             let stdin = io::stdin();
             let stdout = io::stdout();
-            match sculpt_mcp::serve(&mut session, stdin.lock(), BufWriter::new(stdout.lock())) {
-                Ok(()) => Ok(0),
-                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
-                Err(e) => Err(format!("ошибка stdio: {e}")),
+            match ui_port {
+                Some(port) => {
+                    let publish_dir = out.join("ui_published");
+                    let shared = Arc::new(Mutex::new(Session::new(h, band, out)));
+                    // Pooled workers start together: one binds the port, the rest
+                    // still publish snapshots for the UI.
+                    if let Err(e) = sculpt_mcp::ui::start(shared.clone(), port) {
+                        eprintln!(
+                            "ai-sculpt UI: порт {port} занят другим воркером ({e}); этот воркер публикует модель для UI"
+                        );
+                    }
+                    match sculpt_mcp::serve_shared_publishing(
+                        shared,
+                        stdin.lock(),
+                        BufWriter::new(stdout.lock()),
+                        Some(publish_dir),
+                    ) {
+                        Ok(()) => Ok(0),
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+                        Err(e) => Err(format!("ошибка stdio/UI: {e}")),
+                    }
+                }
+                None => {
+                    let mut session = Session::new(h, band, out);
+                    match sculpt_mcp::serve(
+                        &mut session,
+                        stdin.lock(),
+                        BufWriter::new(stdout.lock()),
+                    ) {
+                        Ok(()) => Ok(0),
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+                        Err(e) => Err(format!("ошибка stdio: {e}")),
+                    }
+                }
+            }
+        }
+        Cmd::Ui {
+            doc,
+            port,
+            out,
+            h,
+            band,
+        } => {
+            let out_dir = out.clone();
+            let mut session = match &doc {
+                Some(p) if p.exists() => load_session(p)?,
+                _ => Session::new(h, band, out),
+            };
+            session.out_dir = out_dir;
+            let shared = Arc::new(Mutex::new(session));
+            let handle = sculpt_mcp::ui::start(shared.clone(), port)
+                .map_err(|e| format!("не удалось запустить UI на порту {port}: {e}"))?;
+            println!("ai-sculpt UI: {}", handle.url());
+            if let Some(p) = &doc {
+                println!("открыт снапшот: {}", p.display());
+            }
+            println!("Ctrl+C — выход.");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
             }
         }
         Cmd::State { doc } => {

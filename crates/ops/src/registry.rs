@@ -377,6 +377,10 @@ pub struct AddPrimitiveArgs {
     /// Cone apex [x, y, z] in mm (the point the cone tapers to).
     #[serde(default)]
     pub apex: Option<P3>,
+    /// Corner/edge rounding radius in mm for `box` (0 = sharp, clamped to the
+    /// smallest half extent).
+    #[serde(default)]
+    pub round_mm: Option<f32>,
     /// "union" (default), "smooth_union", "subtract" or "intersect".
     #[serde(default)]
     pub combine: Option<String>,
@@ -581,6 +585,23 @@ pub struct RegionMaskArgs {
     /// Target raster size in pixels (long side); default = reference resolution.
     #[serde(default)]
     pub px: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UiMessagesArgs {
+    /// Return every message with id > after (0/absent: only pending unanswered
+    /// user messages are listed in `pending`).
+    #[serde(default)]
+    pub after: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UiReplyArgs {
+    /// Reply text shown in the UI chat (1..=4000 characters).
+    pub text: String,
+    /// Answer only user messages with id <= to (default: all pending).
+    #[serde(default)]
+    pub to: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -970,6 +991,20 @@ fn tool_defs() -> Vec<ToolDef> {
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<ExportFieldArgs>,
+        },
+        ToolDef {
+            name: "ui_messages",
+            description: "Visual UI chat bridge: list comments/instructions the user sent from the web UI together with their selection (region name or sphere around a surface point). Call it when the user works in the UI, then edit the model with normal tools (region/sphere selectors) and answer with ui_reply.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<UiMessagesArgs>,
+        },
+        ToolDef {
+            name: "ui_reply",
+            description: "Visual UI chat bridge: send an agent reply to the web UI and mark pending user messages as answered.",
+            kind: StateMutating,
+            undoable: false,
+            schema: schema_of::<UiReplyArgs>,
         },
     ]
 }
@@ -1669,13 +1704,27 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                         .half_extents_mm
                         .ok_or_else(|| ToolError::new("INVALID_ARGS", "нужен half_extents_mm"))?;
                     let c = center()?;
-                    let (prim, rot_note) = match a.rot_deg {
-                        Some(rot) if rot != [0.0; 3] => (
-                            Primitive::box_rotated(c, vec3(h), vec3(rot)),
-                            format!(", поворот ({:.0},{:.0},{:.0})°", rot[0], rot[1], rot[2]),
-                        ),
-                        _ => (Primitive::boxy(c, vec3(h)), String::new()),
+                    let round = a.round_mm.unwrap_or(0.0);
+                    if !round.is_finite() || round < 0.0 {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "round_mm должен быть конечным и >= 0",
+                        ));
+                    }
+                    let he = vec3(h);
+                    let round = round.min(he.min_element().max(0.0));
+                    let rot = match a.rot_deg {
+                        Some(r) if r != [0.0; 3] => Some(vec3(r)),
+                        _ => None,
                     };
+                    let prim = Primitive::box_rounded(c, he, round, rot.unwrap_or(Vec3::ZERO));
+                    let mut rot_note = String::new();
+                    if let Some(r) = rot {
+                        rot_note += &format!(", поворот ({:.0},{:.0},{:.0})°", r.x, r.y, r.z);
+                    }
+                    if round > 0.0 {
+                        rot_note += &format!(", скругление {round:.1} мм");
+                    }
                     (
                         prim,
                         format!(
@@ -2981,6 +3030,66 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             observed(
                 json!({"path": path.to_string_lossy().replace('\\', "/"), "bytes": bytes}),
                 format!("поле сохранено: {} ({bytes} байт)", path.display()),
+            )
+        }
+        "ui_messages" => {
+            let a: UiMessagesArgs = parse(args)?;
+            let out = &session.out_dir;
+            let pending = crate::ui_bridge::pending(out);
+            let pending_json: Vec<Value> = pending.iter().map(|m| m.to_json()).collect();
+            let last = crate::ui_bridge::last_id(out);
+            let mut data = json!({
+                "pending": pending_json,
+                "pending_count": pending.len(),
+                "last_id": last,
+                "total": crate::ui_bridge::total(out),
+                "rev": session.doc.current_id(),
+            });
+            if let Some(after) = a.after {
+                let all: Vec<Value> = crate::ui_bridge::messages_after(out, after)
+                    .iter()
+                    .map(|m| m.to_json())
+                    .collect();
+                data["after"] = json!(after);
+                data["messages"] = json!(all);
+            }
+            let summary = if pending.is_empty() {
+                format!("UI: нет новых сообщений от пользователя (всего {last})")
+            } else {
+                let first = pending[0].text.chars().take(80).collect::<String>();
+                format!(
+                    "UI: {} сообщ. от пользователя (последнее #{}): «{}»",
+                    pending.len(),
+                    pending.last().map(|m| m.id).unwrap_or(0),
+                    first
+                )
+            };
+            observed(data, summary)
+        }
+        "ui_reply" => {
+            let a: UiReplyArgs = parse(args)?;
+            let text = a.text.trim();
+            if text.is_empty() || text.chars().count() > 4000 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "текст ответа: 1..4000 символов",
+                ));
+            }
+            let rev = session.doc.current_id();
+            let out = &session.out_dir;
+            let (msg, answered) = crate::ui_bridge::post_reply(out, text, a.to, rev);
+            observed(
+                json!({
+                    "id": msg.id,
+                    "answered": answered,
+                    "last_id": crate::ui_bridge::last_id(out),
+                    "rev": rev,
+                }),
+                format!(
+                    "ответ в UI (#{}): «{}»",
+                    msg.id,
+                    text.chars().take(80).collect::<String>()
+                ),
             )
         }
         other => Err(ToolError::new(

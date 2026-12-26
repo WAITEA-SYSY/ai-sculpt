@@ -3,11 +3,22 @@
 //!
 //! Supported methods: `initialize`, `notifications/initialized`, `ping`,
 //! `tools/list`, `tools/call` (plus empty `resources/list` / `prompts/list`).
+//!
+//! With [`serve_with_ui`] the server also hosts the local web UI
+//! ([`ui`]): a three.js viewer plus a chat bridge (`ui_messages` / `ui_reply`
+//! tools) so a person can inspect the model, select a part and leave a comment
+//! for the agent.
+
+pub mod ui;
 
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use sculpt_ops::{Session, ToolKind, dispatch, list_tools};
 use serde_json::{Value, json};
+
+pub use ui::UiHandle;
 
 pub const SERVER_NAME: &str = "ai-sculpt";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -113,4 +124,112 @@ pub fn serve<R: BufRead, W: Write>(
         }
     }
     Ok(())
+}
+
+/// Writes the current model snapshot for the web UI into `dir` (atomic rename):
+/// `published.field` plus `published.json` with the revision. Every pooled MCP
+/// worker publishes here, so the single process that serves the UI port always
+/// shows the latest model regardless of which worker handled the edit.
+pub fn publish_snapshot(session: &Session, dir: &Path, rev: u32) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let pid = std::process::id();
+    let tmp_field = dir.join(format!("published.tmp.{pid}.field"));
+    sculpt_sdf::field_io::write_field(&tmp_field, session.doc.grid())?;
+    std::fs::rename(&tmp_field, dir.join("published.field"))?;
+    let tmp_meta = dir.join(format!("published.tmp.{pid}.json"));
+    std::fs::write(&tmp_meta, json!({ "rev": rev }).to_string())?;
+    std::fs::rename(&tmp_meta, dir.join("published.json"))?;
+    Ok(())
+}
+
+/// Serves JSON-RPC on `reader`/`writer` for a session shared with another
+/// thread. When `publish_dir` is set, the model snapshot for the web UI is
+/// published there after every tool call that changed the document (and once
+/// at startup). The session lock is held only while one message is handled.
+pub fn serve_shared_publishing<R: BufRead, W: Write>(
+    session: Arc<Mutex<Session>>,
+    mut reader: R,
+    mut writer: W,
+    publish_dir: Option<PathBuf>,
+) -> io::Result<()> {
+    let mut published_rev: Option<u32> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = {
+            let mut guard = session.lock().unwrap_or_else(|p| p.into_inner());
+            let resp = match serde_json::from_str::<Value>(trimmed) {
+                Ok(msg) => handle_message(&mut guard, &msg),
+                Err(e) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") },
+                })),
+            };
+            if let Some(dir) = &publish_dir {
+                let rev = resp
+                    .as_ref()
+                    .and_then(|r| r.pointer("/result/structuredContent"))
+                    .and_then(|sc| {
+                        if sc.get("ok").and_then(Value::as_bool) == Some(true) {
+                            sc.get("rev").and_then(Value::as_u64).map(|v| v as u32)
+                        } else {
+                            None
+                        }
+                    });
+                if published_rev.is_none() {
+                    let cur = guard.doc.current_id();
+                    if publish_snapshot(&guard, dir, cur).is_ok() {
+                        published_rev = Some(cur);
+                    }
+                }
+                if let Some(r) = rev
+                    && Some(r) != published_rev
+                    && publish_snapshot(&guard, dir, r).is_ok()
+                {
+                    published_rev = Some(r);
+                }
+            }
+            resp
+        };
+        if let Some(resp) = resp {
+            serde_json::to_writer(&mut writer, &resp)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Same as [`serve_shared_publishing`] without publishing a model snapshot.
+pub fn serve_shared<R: BufRead, W: Write>(
+    session: Arc<Mutex<Session>>,
+    reader: R,
+    writer: W,
+) -> io::Result<()> {
+    serve_shared_publishing(session, reader, writer, None)
+}
+
+/// Binds the web UI on `127.0.0.1:ui_port` (`0` = any free port) and serves
+/// JSON-RPC while publishing model snapshots into `<out_dir>/ui_published`.
+pub fn serve_with_ui<R: BufRead, W: Write>(
+    session: Arc<Mutex<Session>>,
+    reader: R,
+    writer: W,
+    ui_port: u16,
+) -> io::Result<UiHandle> {
+    let handle = ui::start(session.clone(), ui_port)?;
+    let publish_dir = {
+        let s = session.lock().unwrap_or_else(|p| p.into_inner());
+        s.out_dir.join("ui_published")
+    };
+    serve_shared_publishing(session, reader, writer, Some(publish_dir))?;
+    Ok(handle)
 }
