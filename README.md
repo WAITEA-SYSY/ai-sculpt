@@ -45,7 +45,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 ```bash
 cargo build --release          # бинарь target/release/sculpt
-cargo test --release           # 86 тестов
+cargo test --release           # 88 тестов
 ```
 
 Нужен Rust с edition 2024 (проверено на 1.100).
@@ -100,8 +100,9 @@ sculpt ui --doc model.field --port 8765            # только просмот
 - **3D-студия**: PBR-освещение (RoomEnvironment/IBL, тени, ACES), режимы поверхности **Глина / Цвета / Текстура** (проекция референса на модель; для библиотечных моделей референс лежит рядом в `<name>.refs.json` + `<name>.ref.png`/`.refmask.png`), материалы (глина, пластик, металл, воск, матовый), свет (студия, закат, ночь, драма), ракурсы (спереди/справа/сзади/сверху/изо), кнопка **Снимок** — PNG 1920 px сохраняется в `<out>/renders/`.
 - **Цвета регионов**: клик по детали или строке в списке регионов → редактор стиля: цвет (пипетка + палитра), шероховатость, металличность, «Сбросить». Правка создаёт ревизию (`region_style`), стиль хранится в `.field` и виден агенту в `get_state`.
 - **Библиотека моделей**: `<out>/models/*.field` (и `.field` в корне `<out>`): карточки с превью (CPU-рендер clay, кэш в `models/.previews/`), «Открыть», «Сохранить как» (Ctrl+S), «Новая», «Удалить», «Открыть путь…» для произвольного `.field`.
-- **Чат с агентом**: выделение (регион или сфера радиуса R) + комментарий уходят в общий инбокс `<out>/ui_inbox.json`; MCP-инструменты `ui_messages` / `ui_reply` доставляют их любому агенту (OpenCode и др.). Агент правит модель своими инструментами и публикует снимок в `<out>/ui_published/` — студия показывает самую свежую правку: либо локальную (открытие модели, цвет), либо опубликованную агентом (что новее по времени).
-- **HTTP API** (только `127.0.0.1`, без аутентификации): `/api/meta`, `/api/mesh.glb`, `/api/labels.bin`, `/api/pick`, `/api/messages`, `/api/style`, `/api/models` (+`/open`, `/save`, `/new`, `/delete`, `/preview`), `/api/refs`, `/api/ref/image`, `/api/ref/mask`, `/api/render`, `/vendor/*`.
+- **Выделение кистью**: режим «Кисть» в панели комментария — закрасьте на модели место правки (радиус 1–30 мм, кольцо-курсор на поверхности, Alt или «Ластик» — стереть, Shift или ЛКМ вне модели — вращать). Пятно превращается в набор сфер (`selection.kind = "brush"`: `points` ≤ 120, `radius_mm`, `bbox_mm`), который агент передаёт в любой инструмент с `selector` как `{"brush": {"points": [...], "radius_mm": r}}` (`inflate`, `smooth`, `stroke`, `grab`, `warp`, `deform`, `assign_region`, `thickness_report`).
+- **Чат с агентом**: выделение (регион, сфера радиуса R или кисть) + комментарий уходят в общий инбокс `<out>/ui_inbox.json`; MCP-инструменты `ui_messages` / `ui_reply` доставляют их любому агенту (OpenCode и др.). Агент правит модель своими инструментами и публикует снимок в `<out>/ui_published/` — студия показывает самую свежую правку: либо локальную (открытие модели, цвет), либо опубликованную агентом (что новее по времени).
+- **HTTP API** (только `127.0.0.1`, без аутентификации): `/api/meta`, `/api/mesh.glb`, `/api/labels.bin`, `/api/pick`, `/api/messages`, `/api/style`, `/api/models` (+`/open`, `/save`, `/new`, `/delete`, `/preview`), `/api/raycast` (точное попадание лучом в SDF — курсор и покраска кисти), `/api/refs`, `/api/ref/image`, `/api/ref/mask`, `/api/render`, `/vendor/*`.
 
 В OpenCode сервер подключается в `opencode.json` (`"mcp": {"servers": {"ai-sculpt": {"type": "local", "command": [".../sculpt.exe", "mcp", "--out", ".../out", "--h", "0.5", "--ui-port", "8765"], "cwd": ".../ai-sculpt"}}}`). Пул-воркеры публикуют снимок модели в `<out>/ui_published/` (атомарно, `published.field` + `published.json`), инбокс у всех общий; свежий пустой воркер не затирает уже опубликованный снимок.
 
@@ -201,7 +202,7 @@ crates/
 - Сфера r=10, h=0.25: объём и площадь в пределах 0.3%, меш watertight.
 - Срез экватора: площадь и периметр в пределах 1%; raycast ±h/10.
 - Подгонка под референсы, сфера → эллипсоид 13×7.5×10 с бугром: IoU 0.749 → **0.986** (front 0.993, side 0.979), ошибка лендмарка 5.4 → <1.0 мм, повтор после rollback побитово совпадает.
-- 86 тестов (sdf 29, measure 13, refs 6, render 4, ops 24, mcp 8, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
+- 88 тестов (sdf 30, measure 13, refs 6, render 4, ops 25, mcp 8, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
 
 ### Бенчмарк головы (h = 0.5 мм, ~90 мм, `bench_head_h05`)
 

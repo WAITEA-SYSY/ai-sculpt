@@ -27,7 +27,9 @@ newline-delimited, stdio). Координаты и размеры — **милл
    потомка от N, история сохраняется).
 3. **Локальные правки — селекторами.** `selector`: `{"region":"nose"}`,
    `{"sphere":{"center":[x,y,z],"radius_mm":r}}`, `{"aabb":{"min":[..],"max":[..]}}`,
-   `{"all":true}`. Не трогай модель целиком, если можно задеть регион.
+   `{"brush":{"points":[[x,y,z],...],"radius_mm":r}}` (кисть из студии: объединение
+   сфер вдоль нарисованного пути), `{"all":true}`. Не трогай модель целиком, если
+   можно задеть регион.
 4. **Сначала регионы и замки.** `assign_region` метит и создаёт регион;
    `add_primitive` с `region` тоже создаёт регион и метит активную геометрию
    (`union`/`smooth_union` — добавленный примитив, `subtract` — стенки новой
@@ -175,7 +177,7 @@ id референса или имя вида, либо `args.view`), `region.iou
 Пользователь работает в десктоп-студии `ai-sculpt-gui.exe` (нативное окно: 3D-вьюер, цвета/материалы/свет/текстура референса, библиотека моделей, редактор стилей регионов, чат) или в браузере (`http://127.0.0.1:8765` у `sculpt mcp --ui-port 8765`).
 
 1. **Комментарии из UI.** Периодически (и в начале хода, если пользователь пишет «посмотри в UI») вызывай `ui_messages {}` — вернёт `pending`: непрочитанные сообщения с `text` и `selection`.
-2. `selection`: `{kind:"region", region:"horn", region_id, point_mm}` → правь через `selector: {"region":"horn"}`; `{kind:"sphere", point_mm:[x,y,z], radius_mm}` → `selector: {"sphere":{"center":[…],"radius_mm":…}}`. Для мелких деталей используй `box` с `round_mm` (зубы), `prism`, `cone`, `sphere`/`ellipsoid`, `torus`, `subtract` с `blend_mm`.
+2. `selection`: `{kind:"region", region:"horn", region_id, point_mm}` → правь через `selector: {"region":"horn"}`; `{kind:"sphere", point_mm:[x,y,z], radius_mm}` → `selector: {"sphere":{"center":[…],"radius_mm":…}}`; `{kind:"brush", radius_mm, points:[[x,y,z],…], bbox_mm}` (выделение кистью в студии) → `selector: {"brush":{"points":[…],"radius_mm":…}}` — те же `points` и `radius_mm` без изменений (точек ≤ 256; это объединение сфер, работает в `inflate`/`smooth`/`grab`/`warp`/`deform`/`assign_region`/`thickness_report`). Для мелких деталей используй `box` с `round_mm` (зубы), `prism`, `cone`, `sphere`/`ellipsoid`, `torus`, `subtract` с `blend_mm`.
 3. После правок измерь (`silhouette`/`region_mask`/`landmark_error`/`criteria_check`) и ответь `ui_reply {"text":"…"}` — сообщение появится в чате UI, модель там обновится сама (ревизия).
 4. **Цвета.** `region_style {"region":"horn","color":"#e8b84a","roughness":0.35,"metalness":0.6}` или `{"region":"horn","reset":true}`. По умолчанию у регионов палитра по имени (зубы/язык/глаза/рот/рога/тело), цвета видны в студии и сохраняются в `.field`.
 5. **Библиотека.** `list_models {}` → что доступно; `save_model {"name":"sun"}` → `<out>/models/sun.field`; `load_model {"model":"sun"}` (или `"models/sun.field"`) → загружает снапшот новой ревизией (референсы и критерии при этом очищаются — добавь их заново, если нужны).

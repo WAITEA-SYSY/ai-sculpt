@@ -19,9 +19,49 @@ use crate::region::{region_in_subtree, region_locked};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Selector {
     All,
-    Aabb { min: Vec3, max: Vec3 },
-    Sphere { center: Vec3, radius: f32 },
-    Region { id: u16 },
+    Aabb {
+        min: Vec3,
+        max: Vec3,
+    },
+    Sphere {
+        center: Vec3,
+        radius: f32,
+    },
+    Region {
+        id: u16,
+    },
+    /// Union of spheres along a painted brush stroke: sphere centres in mm
+    /// and the brush radius in mm (the studio's brush selection).
+    Brush {
+        points: Vec<Vec3>,
+        radius: f32,
+    },
+}
+
+impl Selector {
+    /// Signed distance from `p` to the brush core: ≤ 0 inside any brush sphere.
+    fn brush_dist(p: Vec3, points: &[Vec3], radius: f32) -> f32 {
+        let mut best = f32::INFINITY;
+        for c in points {
+            let d = (p - *c).length() - radius;
+            if d < best {
+                best = d;
+            }
+        }
+        best
+    }
+
+    /// Bounding box of a brush stroke (points expanded by the radius).
+    fn brush_aabb(points: &[Vec3], radius: f32) -> Option<crate::Aabb> {
+        let first = *points.first()?;
+        let mut min = first;
+        let mut max = first;
+        for c in points {
+            min = min.min(*c);
+            max = max.max(*c);
+        }
+        Some(crate::Aabb::new(min, max).expand(radius))
+    }
 }
 
 /// Stroke kinds for [`Grid::stroke`].
@@ -283,6 +323,16 @@ impl SelCtx {
                     }
                 }
             }
+            Selector::Brush { points, radius } => {
+                let d = Selector::brush_dist(p, points, *radius);
+                if d <= 0.0 {
+                    1.0
+                } else if f > 0.0 {
+                    smoothstep(1.0 - d / f)
+                } else {
+                    0.0
+                }
+            }
         }
     }
 
@@ -306,6 +356,10 @@ impl SelCtx {
             Selector::Region { id } => {
                 let lab = grid.label_at(c);
                 region_in_subtree(&grid.regions, lab, *id)
+            }
+            Selector::Brush { points, radius } => {
+                let p = c.as_vec3() * grid.h;
+                points.iter().any(|c| (p - *c).length() <= *radius)
             }
         }
     }
@@ -383,6 +437,14 @@ impl Grid {
                 keys_in_range(kmin, kmax)
             }
             Selector::Region { id } => self.region_blocks(*id, margin_mm),
+            Selector::Brush { points, radius } => match Selector::brush_aabb(points, *radius) {
+                Some(aabb) => {
+                    let (kmin, kmax) =
+                        block_range_for_aabb(aabb.expand(margin_mm + self.h), self.h);
+                    keys_in_range(kmin, kmax)
+                }
+                None => Vec::new(),
+            },
         }
     }
 
@@ -918,6 +980,10 @@ impl Grid {
                 crate::Aabb::from_center_half(*center, Vec3::splat(*radius))
             }
             Selector::Region { .. } => return None,
+            Selector::Brush { points, radius } => match Selector::brush_aabb(points, *radius) {
+                Some(aabb) => aabb,
+                None => return Some(Vec::new()),
+            },
         };
         let mut lo = sel_box.min;
         let mut hi = sel_box.max;

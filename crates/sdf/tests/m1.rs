@@ -1076,3 +1076,67 @@ fn csg_smooth_subtract_rounds_the_cut_rim() {
     assert_eq!(smooth.label_at(wall), mouth);
     assert_eq!(smooth.label_at(IVec3::new(0, 0, -39)), 0);
 }
+
+#[test]
+fn brush_selector_edits_painted_patches() {
+    let mut g = sphere_grid(0.5, 10.0);
+    let brush = Selector::Brush {
+        points: vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)],
+        radius: 3.0,
+    };
+    let st = g.inflate(&brush, 1.0, 0.0).unwrap();
+    assert!(st.cells_changed > 0);
+    // Both painted patches grew: just above the old surface they are now inside.
+    assert!(
+        g.sample(Vec3::new(10.6, 0.0, 0.0)) < 0.0,
+        "first patch grew"
+    );
+    assert!(
+        g.sample(Vec3::new(0.0, 10.6, 0.0)) < 0.0,
+        "second patch grew"
+    );
+    // Surfaces between and opposite the painted spots were not touched.
+    assert!(
+        g.sample(Vec3::new(-10.6, 0.0, 0.0)) > 0.0,
+        "far side untouched"
+    );
+    assert!(
+        g.sample(Vec3::new(0.0, 0.0, 10.6)) > 0.0,
+        "unpainted side untouched"
+    );
+
+    // Falloff blends smoothly outside the brush core (still valid, changes cells).
+    let mut g2 = sphere_grid(0.5, 10.0);
+    let st2 = g2.inflate(&brush, 1.0, 2.0).unwrap();
+    assert!(st2.cells_changed > 0);
+    assert!(g2.sample(Vec3::new(10.6, 0.0, 0.0)) < 0.0);
+
+    // assign_region labels only the painted area.
+    let mut g3 = sphere_grid(0.5, 10.0);
+    let labelled = g3.assign_region(&brush, "painted", None).unwrap();
+    assert!(labelled > 0);
+    let id = g3.region_by_name("painted").unwrap().id;
+    assert_eq!(g3.label_at(IVec3::new(20, 0, 0)), id); // cell (10, 0, 0) mm
+    assert_ne!(g3.label_at(IVec3::new(-20, 0, 0)), id);
+    assert_ne!(g3.label_at(IVec3::new(0, 0, 20)), id);
+
+    // smooth / stroke / grab / deform accept the brush selector too.
+    assert!(g3.smooth(&brush, 0.0, 0.5, 1).unwrap().cells_changed > 0);
+    let path = [Vec3::new(10.0, 0.0, 0.0), Vec3::new(6.0, 8.0, 0.0)];
+    assert!(g3.stroke(StrokeKind::Inflate, &path, 3.0, 0.4).is_ok());
+    assert!(
+        g3.deform(DeformKind::Twist, &brush, Vec3::Y, 0.02, 0.0)
+            .unwrap()
+            .cells_changed
+            > 0
+    );
+
+    // An empty brush selects nothing: no cells change.
+    let empty = Selector::Brush {
+        points: vec![],
+        radius: 3.0,
+    };
+    let mut g4 = sphere_grid(0.5, 10.0);
+    let st4 = g4.inflate(&empty, 1.0, 0.0).unwrap();
+    assert_eq!(st4.cells_changed, 0);
+}

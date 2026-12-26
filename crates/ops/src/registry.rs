@@ -177,8 +177,18 @@ pub struct AabbSel {
     pub max: P3,
 }
 
+/// Brush stroke selection: the union of spheres along a painted path (the
+/// studio brush sends exactly this as `selection` in `ui_messages`).
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct BrushSel {
+    /// Painted surface points [x, y, z] in mm (1..=256 points).
+    pub points: Vec<P3>,
+    /// Brush radius in mm (0 < r <= 100).
+    pub radius_mm: f32,
+}
+
 /// Area selection. Omit for the whole model (`all`). Exactly one of `all`,
-/// `region`, `sphere`, `aabb` should be given.
+/// `region`, `sphere`, `aabb`, `brush` should be given.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct SelectorArg {
     /// Select the whole model.
@@ -193,6 +203,9 @@ pub struct SelectorArg {
     /// Axis-aligned box.
     #[serde(default)]
     pub aabb: Option<AabbSel>,
+    /// Brush stroke from the studio: `{points: [[x,y,z],...], radius_mm}`.
+    #[serde(default)]
+    pub brush: Option<BrushSel>,
 }
 
 impl SelectorArg {
@@ -222,12 +235,40 @@ impl SelectorArg {
                 max: vec3(ab.max),
             });
         }
+        if let Some(br) = &self.brush {
+            if br.points.is_empty() || br.points.len() > 256 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "brush.points: нужно 1..=256 точек [x, y, z] в мм",
+                ));
+            }
+            if !br.radius_mm.is_finite() || br.radius_mm <= 0.0 || br.radius_mm > 100.0 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "brush.radius_mm должен быть в диапазоне (0, 100] мм",
+                ));
+            }
+            if br
+                .points
+                .iter()
+                .any(|p| p.iter().any(|x| !x.is_finite()) || p.iter().any(|x| x.abs() > 1.0e5))
+            {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "brush.points: координаты должны быть конечными числами (мм)",
+                ));
+            }
+            chosen.push(Selector::Brush {
+                points: br.points.iter().map(|p| vec3(*p)).collect(),
+                radius: br.radius_mm,
+            });
+        }
         match chosen.len() {
             0 => Ok(Selector::All),
             1 => Ok(chosen.pop().unwrap()),
             _ => Err(ToolError::new(
                 "INVALID_ARGS",
-                "selector должен задавать ровно один вариант: all, region, sphere или aabb",
+                "selector должен задавать ровно один вариант: all, region, sphere, aabb или brush",
             )),
         }
     }

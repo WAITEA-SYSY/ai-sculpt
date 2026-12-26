@@ -669,6 +669,35 @@ mod ui_http {
         assert_eq!(status, 200);
         assert_eq!(&msk[..4], b"\x89PNG");
 
+        // Brush raycast endpoint: exact first surface hit + normal + region.
+        let (_, body) = http(
+            addr,
+            "GET",
+            "/api/raycast?ox=0&oy=-40&oz=0&dx=0&dy=1&dz=0&max=0",
+            None,
+        );
+        let rc: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rc["ok"], true, "{rc}");
+        assert_eq!(rc["hit"], true, "{rc}");
+        let py = rc["point_mm"][1].as_f64().unwrap();
+        assert!((py + 10.0).abs() < 0.35, "{rc}");
+        assert!(rc["normal"][1].as_f64().unwrap() < -0.9, "{rc}");
+        // The surface itself is the boundary: the solid-side cell is either
+        // the primitive's region or the surrounding body.
+        assert!(
+            matches!(rc["region"].as_str(), Some("ball") | Some("body")),
+            "{rc}"
+        );
+        // A ray pointing away misses.
+        let (_, body) = http(
+            addr,
+            "GET",
+            "/api/raycast?ox=0&oy=-40&oz=0&dx=0&dy=-1&dz=0",
+            None,
+        );
+        let rc: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rc["hit"], false, "{rc}");
+
         // Deleting the open model is refused; deleting another library model works.
         let body = json!({"id": "models/studio test.field"}).to_string();
         let (_, body) = http(addr, "POST", "/api/models/delete", Some(&body));
@@ -700,6 +729,28 @@ mod ui_http {
         let (_, body) = http_bytes(addr, "POST", "/api/render", b"not a png");
         let res: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(res["ok"], false);
+
+        // Brush selection comments travel through the inbox unchanged.
+        let sel = json!({
+            "kind": "brush", "region": "brush", "radius_mm": 6.0,
+            "points": [[10.0, 0.0, 0.0], [11.0, 0.0, 2.0]],
+            "point_mm": [10.5, 0.0, 1.0],
+            "bbox_mm": {"min": [10.0, 0.0, 0.0], "max": [11.0, 0.0, 2.0]}
+        });
+        let post = json!({"text": "вытяни здесь", "selection": sel}).to_string();
+        let (_, body) = http(addr, "POST", "/api/messages", Some(&post));
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["ok"], true, "{sent}");
+        {
+            let mut guard = shared.lock().unwrap();
+            let r = dispatch(&mut guard, "ui_messages", json!({}));
+            let pend = r.data.as_ref().unwrap()["pending"][0]["selection"].clone();
+            assert_eq!(pend["kind"], "brush", "{pend}");
+            assert_eq!(pend["radius_mm"], 6.0, "{pend}");
+            assert_eq!(pend["points"].as_array().unwrap().len(), 2, "{pend}");
+            let r = dispatch(&mut guard, "ui_reply", json!({"text": "готово"}));
+            assert!(r.ok);
+        }
 
         sculpt_ops::ui::reset(&out);
         let _ = std::fs::remove_dir_all(&out);

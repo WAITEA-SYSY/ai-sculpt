@@ -1999,6 +1999,7 @@ name = "sculpt-mcp"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "sculpt-measure",
  "sculpt-ops",
  "sculpt-refs",
  "sculpt-render",

@@ -14,7 +14,9 @@
 //!
 //! * `GET /api/meta` — revision, source (`local` | `published`), bounds,
 //!   regions with styles, chat counters, current local model;
-//! * `GET /api/mesh.glb`, `GET /api/labels.bin`, `GET /api/pick?x&y&z`.
+//! * `GET /api/mesh.glb`, `GET /api/labels.bin`, `GET /api/pick?x&y&z`,
+//!   `GET /api/raycast?ox&oy&oz&dx&dy&dz&max` (first SDF surface hit + normal,
+//!   used by the brush cursor and brush painting).
 //!
 //! Styles and library:
 //!
@@ -999,6 +1001,51 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                 "region": region_name(&view.grid, id),
                 "point_mm": v3_json([x, y, z]),
             }))
+        }
+        ("GET", "/api/raycast") => {
+            let f = |k: &str| -> Option<f32> {
+                params
+                    .get(k)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|x| x.is_finite())
+            };
+            let (Some(ox), Some(oy), Some(oz), Some(dx), Some(dy), Some(dz)) =
+                (f("ox"), f("oy"), f("oz"), f("dx"), f("dy"), f("dz"))
+            else {
+                return HttpReply::Json(
+                    json!({"ok": false, "error": "query ox, oy, oz, dx, dy, dz (mm) required"}),
+                );
+            };
+            let dir = Vec3::new(dx, dy, dz);
+            if dir.length_squared() < 1e-12 {
+                return HttpReply::Json(json!({"ok": false, "error": "zero ray direction"}));
+            }
+            let max_mm = f("max").unwrap_or(0.0).clamp(0.0, 5000.0);
+            let view = current_view(state);
+            let hits = sculpt_measure::raycast(
+                &view.grid,
+                Vec3::new(ox, oy, oz),
+                dir,
+                max_mm,
+                sculpt_measure::RayMode::First,
+            );
+            match hits.first() {
+                Some(hit) => HttpReply::Json(json!({
+                    "ok": true,
+                    "hit": true,
+                    "rev": view.rev,
+                    "point_mm": v3_json(hit.point.to_array()),
+                    "normal": [
+                        (hit.normal.x * 1000.0).round() / 1000.0,
+                        (hit.normal.y * 1000.0).round() / 1000.0,
+                        (hit.normal.z * 1000.0).round() / 1000.0,
+                    ],
+                    "region_id": hit.region,
+                    "region": region_name(&view.grid, hit.region),
+                    "t_mm": (hit.t_mm * 100.0).round() / 100.0,
+                })),
+                None => HttpReply::Json(json!({"ok": true, "hit": false, "rev": view.rev})),
+            }
         }
         ("GET", "/api/refs") => HttpReply::Json(refs_json(state)),
         ("GET", "/api/ref/image") => match ref_image_png(state, &params) {

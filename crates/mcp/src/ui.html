@@ -116,6 +116,7 @@
   #send { margin-top: 8px; width: 100%; padding: 8px 10px; border-radius: 8px; border: 0; background: var(--accent); color: var(--accent-ink); font-weight: 650; cursor: pointer; }
   #send:disabled { opacity: .45; cursor: default; }
   #err { color: var(--err); font-size: 12px; min-height: 0; margin-top: 4px; }
+  #brushErase.on { background: rgba(255,110,96,.18); border-color: rgba(255,110,96,.65); color: #ffc4bd; }
   #chat { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 9px; min-height: 0; }
   .msg { max-width: 94%; padding: 7px 10px; border-radius: 10px; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
   .msg.user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 3px; }
@@ -219,12 +220,25 @@
     <aside id="right">
       <div class="card">
         <h2>Выделение и комментарий для агента</h2>
-        <div id="selinfo">Ничего не выбрано — кликните по детали или выберите регион слева.</div>
-        <div class="row">
+        <div class="row" style="margin-top:0">
+          <div class="seg floating" id="selModeSeg" style="flex:1;background:#111418">
+            <button data-mode="click" class="on" style="flex:1" title="Клик по детали — выбрать регион или сферу">Клик</button>
+            <button data-mode="brush" style="flex:1" title="Кисть — закрасьте место правки на модели">Кисть</button>
+          </div>
+        </div>
+        <div class="row" id="brushRow" style="display:none">
+          <label for="brushRadius">Кисть, мм</label>
+          <input id="brushRadius" type="range" min="1" max="30" step="1" value="6">
+          <span id="brushRadiusVal" class="val">6</span>
+          <button id="brushErase" class="ghost" title="Ластик: стирать выделение (или удерживайте Alt)">Ластик</button>
+          <button id="brushClear" class="ghost" title="Очистить выделение кистью">Очистить</button>
+        </div>
+        <div class="row" id="sphereRow">
           <label for="radius">Радиус сферы, мм</label>
           <input id="radius" type="range" min="2" max="40" step="1" value="10">
           <span id="radiusVal" class="val">10</span>
         </div>
+        <div id="selinfo">Ничего не выбрано — кликните по детали или выберите регион слева.</div>
         <textarea id="text" placeholder="Что изменить? Например: «сделай зубы крупнее», «покрась рога в золото»…"></textarea>
         <button id="send">Отправить агенту</button>
         <div id="err"></div>
@@ -251,7 +265,7 @@ function hexToLinear(hex) {
 }
 const CLAY_HEX = '#cfc2ac';
 const CLAY_LIN = hexToLinear(CLAY_HEX);
-const HL_LIN = [1.0, 0.34, 0.05];
+const HL_LIN = [0.04, 0.52, 1.0]; // selection highlight: vivid sky blue (contrasts with warm models and clay)
 const SWATCHES = ['#f08a2e', '#f4aa3e', '#f4f0e4', '#fafafc', '#d64a52', '#40201f', '#6e97d8', '#7fc98d',
   '#e178a8', '#aa8cd6', '#5bc3c8', '#b4b4be', '#3a3f4a', '#e8b84a', '#8d5524', '#14181e'];
 
@@ -284,6 +298,9 @@ const state = {
   lastBounds: null, lightFrame: null,
   lastMsgId: 0, pending: 0, seenIds: new Set(),
   models: [], styleBusy: false, deleteArmed: null,
+  // brush selection
+  brushMode: false, brushRadius: 6, brushErase: false,
+  brushMask: null, brushCount: 0, brushDirty: false, vgrid: null, brushPoints: [],
 };
 
 // ---------- three.js scene ----------
@@ -333,6 +350,28 @@ scene.add(ground);
 const modelRoot = new THREE.Group();
 modelRoot.rotation.x = -Math.PI / 2; // model +Z (up) -> three.js +Y (up), model front (-Y) -> +Z
 scene.add(modelRoot);
+
+// Brush cursor: a ring on the surface (model space, mm/1000) shown in brush mode.
+const ring = new THREE.Mesh(
+  new THREE.RingGeometry(0.92, 1.0, 56),
+  new THREE.MeshBasicMaterial({ color: 0xffb057, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthTest: false, depthWrite: false }),
+);
+ring.renderOrder = 999;
+ring.visible = false;
+ring.frustumCulled = false;
+ring.scale.setScalar(0.006); // hidden helper; never let it inflate the model bounds
+modelRoot.add(ring);
+const RING_Z = new THREE.Vector3(0, 0, 1);
+
+function placeRing(pointMm, normal, erase) {
+  ring.position.set(pointMm[0] / 1000, pointMm[1] / 1000, pointMm[2] / 1000);
+  const n = new THREE.Vector3(normal[0], normal[1], normal[2]);
+  if (n.lengthSq() < 1e-9) n.set(0, 0, 1);
+  ring.quaternion.setFromUnitVectors(RING_Z, n.normalize());
+  ring.scale.setScalar(state.brushRadius / 1000);
+  ring.material.color.setHex(erase ? 0xff6a5a : 0xffb057);
+  ring.visible = true;
+}
 
 // PBR material with per-vertex colour, roughness and metalness attributes.
 const uRoughMul = { value: 1.0 };
@@ -386,6 +425,10 @@ function setView(name) {
 
 function animate() {
   requestAnimationFrame(animate);
+  if (state.brushDirty) {
+    state.brushDirty = false;
+    applyColors();
+  }
   controls.update();
   renderer.render(scene, camera);
 }
@@ -502,6 +545,8 @@ async function loadModel() {
     state.positions = pos.array;
     state.normals = geom.attributes.normal ? geom.attributes.normal.array : null;
     state.labels = labels.length === n ? labels : null;
+    buildBrushIndex();
+    if (state.selection && state.selection.kind === 'brush') state.selection = null;
     geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
     geom.setAttribute('aRough', new THREE.BufferAttribute(new Float32Array(n), 1));
     geom.setAttribute('aMetal', new THREE.BufferAttribute(new Float32Array(n), 1));
@@ -518,7 +563,9 @@ async function loadModel() {
     const tris = geom.index ? geom.index.count / 3 : n / 3;
     $('meshBadge').textContent = `${(n / 1000).toFixed(0)}k вершин · ${(tris / 1000).toFixed(0)}k тр.`;
     // Frame the camera only when the model really changed (not on colour edits).
-    const box = new THREE.Box3().setFromObject(modelRoot);
+    // Measure the model scene itself (the brush ring helper lives in modelRoot too).
+    modelRoot.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(gltf.scene);
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     let reframe = !state.lastBounds;
@@ -540,6 +587,7 @@ async function loadModel() {
       rebuildTexture().then(() => { rebuildBase(); applyColors(); updateToolbarHints(); });
     }
     renderRegions();
+    renderSelectionInfo();
   }, (e) => {
     overlayEl.style.display = '';
     overlayEl.textContent = 'Не удалось разобрать GLB: ' + e;
@@ -675,6 +723,7 @@ function applyColors() {
   const mm = state.geometry.attributes.aMetal.array;
   const sel = state.selection;
   const clay = state.surface === 'clay';
+  const brushMask = state.brushMask;
   const r2 = sel && sel.kind === 'sphere' ? sel.radius_mm * sel.radius_mm : 0;
   const px = sel && sel.kind === 'sphere' ? sel.point_mm[0] : 0;
   const py = sel && sel.kind === 'sphere' ? sel.point_mm[1] : 0;
@@ -687,15 +736,16 @@ function applyColors() {
     let h = false;
     if (sel) {
       if (sel.kind === 'region') h = state.labels[i] === sel.region_id;
+      else if (sel.kind === 'brush') h = brushMask !== null && brushMask[i] === 1;
       else {
         const dx = pos[i * 3] * 1000 - px, dy = pos[i * 3 + 1] * 1000 - py, dz = pos[i * 3 + 2] * 1000 - pz;
         h = dx * dx + dy * dy + dz * dz <= r2;
       }
     }
     if (h) {
-      r = r * 0.26 + HL_LIN[0] * 0.74;
-      g = g * 0.26 + HL_LIN[1] * 0.74;
-      b = b * 0.26 + HL_LIN[2] * 0.74;
+      r = r * 0.28 + HL_LIN[0] * 0.72;
+      g = g * 0.28 + HL_LIN[1] * 0.72;
+      b = b * 0.28 + HL_LIN[2] * 0.72;
     }
     col[i * 3] = r; col[i * 3 + 1] = g; col[i * 3 + 2] = b;
     rr[i] = state.rough[i];
@@ -710,6 +760,14 @@ function applyColors() {
 function describeSelection(sel) {
   if (!sel) return '';
   if (sel.kind === 'region') return `регион «${sel.region}»`;
+  if (sel.kind === 'brush') {
+    const n = Array.isArray(sel.points) ? sel.points.length : 0;
+    let dims = '';
+    if (sel.bbox_mm && sel.bbox_mm.min && sel.bbox_mm.max) {
+      dims = ' · ' + [0, 1, 2].map((k) => Math.round(sel.bbox_mm.max[k] - sel.bbox_mm.min[k]) + '×').join('') + 'мм';
+    }
+    return `кисть r=${sel.radius_mm} мм · ${n} точ.${dims}`;
+  }
   const p = sel.point_mm.map((v) => v.toFixed(1)).join(', ');
   return `сфера r=${sel.radius_mm} мм @ (${p})`;
 }
@@ -722,8 +780,11 @@ function renderSelectionInfo() {
   } else {
     const extra = sel.kind === 'region'
       ? ` <span style="color:var(--muted)">(id ${sel.region_id})</span>`
-      : ` <span style="color:var(--muted)">@ (${sel.point_mm.map((v) => v.toFixed(1)).join(', ')})</span>`;
-    el.innerHTML = `Выбрано: <span class="hl">${sel.kind === 'region' ? sel.region : 'сфера'}</span>${extra}`;
+      : (sel.kind === 'brush'
+        ? ` <span style="color:var(--muted)">точек: ${sel.points.length}, область ${[0, 1, 2].map((k) => Math.round(sel.bbox_mm.max[k] - sel.bbox_mm.min[k])).join('×')} мм</span>`
+        : ` <span style="color:var(--muted)">@ (${sel.point_mm.map((v) => v.toFixed(1)).join(', ')})</span>`);
+    const label = sel.kind === 'region' ? sel.region : (sel.kind === 'brush' ? 'кисть' : 'сфера');
+    el.innerHTML = `Выбрано: <span class="hl">${label}</span>${extra}`;
   }
   updateStyleEditor();
   updateRegionSelection();
@@ -731,6 +792,7 @@ function renderSelectionInfo() {
 }
 
 function setSelection(sel) {
+  if (!sel || sel.kind !== 'brush') clearBrushMask(false);
   state.selection = sel;
   renderSelectionInfo();
 }
@@ -741,7 +803,7 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   downX = e.clientX; downY = e.clientY; downT = performance.now();
 });
 renderer.domElement.addEventListener('pointerup', async (e) => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || state.brushMode) return;
   const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
   if (moved > 5 || performance.now() - downT > 600) return;
   if (!state.viewMesh || !state.labels) return;
@@ -882,6 +944,310 @@ $('stMetal').addEventListener('change', () => { if (selectedRegion()) applyStyle
 $('stRough').addEventListener('input', () => { $('stRoughVal').textContent = Number($('stRough').value).toFixed(2); });
 $('stMetal').addEventListener('input', () => { $('stMetalVal').textContent = Number($('stMetal').value).toFixed(2); });
 $('stReset').addEventListener('click', () => { if (selectedRegion()) applyStyle({ reset: true }); });
+
+// ---------- brush selection ----------
+function brushKey(ix, iy, iz) {
+  return (ix + 512) + (iy + 512) * 1024 + (iz + 512) * 1048576;
+}
+
+/// Spatial hash of the vertices (5 mm cells) + empty paint mask.
+function buildBrushIndex() {
+  const n = state.labels ? state.labels.length : 0;
+  state.brushMask = new Uint8Array(n);
+  state.brushCount = 0;
+  state.brushPoints = [];
+  state.brushDirty = true;
+  if (!n) { state.vgrid = null; return; }
+  const pos = state.positions, cell = 5.0;
+  const map = new Map();
+  for (let i = 0; i < n; i++) {
+    const k = brushKey(Math.floor(pos[i * 3] * 1000 / cell), Math.floor(pos[i * 3 + 1] * 1000 / cell), Math.floor(pos[i * 3 + 2] * 1000 / cell));
+    const arr = map.get(k);
+    if (arr) arr.push(i); else map.set(k, [i]);
+  }
+  state.vgrid = { cell, map };
+}
+
+function clearBrushMask(update = true) {
+  if (state.brushMask) state.brushMask.fill(0);
+  state.brushCount = 0;
+  state.brushPoints = [];
+  if (update) state.brushDirty = true;
+}
+
+/// Paints (or erases) all vertices within the brush radius around a model point (mm).
+function stampBrush(px, py, pz, erase) {
+  if (!state.vgrid || !state.brushMask) return false;
+  const { cell, map } = state.vgrid;
+  const r = state.brushRadius, r2 = r * r;
+  const pos = state.positions, mask = state.brushMask;
+  const x0 = Math.floor((px - r) / cell), x1 = Math.floor((px + r) / cell);
+  const y0 = Math.floor((py - r) / cell), y1 = Math.floor((py + r) / cell);
+  const z0 = Math.floor((pz - r) / cell), z1 = Math.floor((pz + r) / cell);
+  const want = erase ? 0 : 1;
+  let changed = false, delta = 0;
+  for (let ix = x0; ix <= x1; ix++) {
+    for (let iy = y0; iy <= y1; iy++) {
+      for (let iz = z0; iz <= z1; iz++) {
+        const arr = map.get(brushKey(ix, iy, iz));
+        if (!arr) continue;
+        for (const i of arr) {
+          if (mask[i] === want) continue;
+          const dx = pos[i * 3] * 1000 - px, dy = pos[i * 3 + 1] * 1000 - py, dz = pos[i * 3 + 2] * 1000 - pz;
+          if (dx * dx + dy * dy + dz * dz <= r2) {
+            mask[i] = want;
+            changed = true;
+            delta += erase ? -1 : 1;
+          }
+        }
+      }
+    }
+  }
+  if (changed) {
+    state.brushCount = Math.max(0, state.brushCount + delta);
+    state.brushDirty = true;
+  }
+  return changed;
+}
+
+/// Voxelises the painted mask into sphere centres (≤ 120 points) — the
+/// selection the agent receives: a union of spheres of `radius_mm`.
+function deriveBrushSelection() {
+  if (!state.brushMask || state.brushCount === 0) {
+    state.brushPoints = [];
+    if (state.selection && state.selection.kind === 'brush') {
+      state.selection = null;
+      renderSelectionInfo();
+    }
+    return;
+  }
+  const pos = state.positions, mask = state.brushMask, n = mask.length;
+  let cell = Math.max(state.brushRadius * 0.85, 1.5);
+  let pts = [];
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const seen = new Set();
+    pts = [];
+    for (let i = 0; i < n; i++) {
+      if (!mask[i]) continue;
+      const ix = Math.floor(pos[i * 3] * 1000 / cell), iy = Math.floor(pos[i * 3 + 1] * 1000 / cell), iz = Math.floor(pos[i * 3 + 2] * 1000 / cell);
+      const k = ix + ':' + iy + ':' + iz;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      pts.push([(ix + 0.5) * cell, (iy + 0.5) * cell, (iz + 0.5) * cell]);
+    }
+    if (pts.length <= 120) break;
+    cell *= 1.22;
+  }
+  if (pts.length > 160) {
+    const sub = [], step = pts.length / 160;
+    for (let j = 0; j < 160; j++) sub.push(pts[Math.floor(j * step)]);
+    pts = sub;
+  }
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity], sum = [0, 0, 0];
+  for (const p of pts) {
+    for (let k = 0; k < 3; k++) {
+      min[k] = Math.min(min[k], p[k]);
+      max[k] = Math.max(max[k], p[k]);
+      sum[k] += p[k];
+    }
+  }
+  const r2v = (x) => Math.round(x * 100) / 100;
+  const points = pts.map((p) => p.map(r2v));
+  state.brushPoints = points;
+  state.selection = {
+    kind: 'brush', region: 'brush', radius_mm: state.brushRadius,
+    points,
+    point_mm: sum.map((v) => r2v(v / pts.length)),
+    bbox_mm: { min: min.map(r2v), max: max.map(r2v) },
+  };
+  renderSelectionInfo();
+}
+
+/// Ray through a screen point converted to model space (mm).
+function modelRayAt(clientX, clientY) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((clientX - rect.left) / rect.width) * 2 - 1,
+    -((clientY - rect.top) / rect.height) * 2 + 1,
+  );
+  raycaster.setFromCamera(ndc, camera);
+  const inv = modelRoot.quaternion.clone().invert();
+  const o = raycaster.ray.origin.clone().sub(modelRoot.position).applyQuaternion(inv);
+  const d = raycaster.ray.direction.clone().applyQuaternion(inv);
+  return { o: [o.x * 1000, o.y * 1000, o.z * 1000], d: [d.x, d.y, d.z] };
+}
+
+/// Exact first surface hit from the server (SDF raycast) — fast enough for painting.
+async function srvRaycast(clientX, clientY) {
+  const { o, d } = modelRayAt(clientX, clientY);
+  const q = `ox=${o[0].toFixed(2)}&oy=${o[1].toFixed(2)}&oz=${o[2].toFixed(2)}&dx=${d[0].toFixed(5)}&dy=${d[1].toFixed(5)}&dz=${d[2].toFixed(5)}&max=0`;
+  try {
+    const r = await (await fetch(`/api/raycast?${q}`, { cache: 'no-store' })).json();
+    return r && r.ok && r.hit ? r : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/// Synchronous mesh hit test (used once on pointerdown to decide paint vs orbit).
+function meshHitAt(clientX, clientY) {
+  if (!state.viewMesh) return null;
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((clientX - rect.left) / rect.width) * 2 - 1,
+    -((clientY - rect.top) / rect.height) * 2 + 1,
+  );
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObject(state.viewMesh, false);
+  if (!hits.length) return null;
+  const local = state.viewMesh.worldToLocal(hits[0].point.clone()).multiplyScalar(1000);
+  return { p: [local.x, local.y, local.z] };
+}
+
+const brushDrag = { active: false, erase: false, lastPos: null, donePos: null, lastHit: null, busy: false };
+let hoverBusy = false, hoverLast = 0, hoverNext = null;
+
+function bumpBrushSegment(fromP, toP, erase) {
+  const dx = toP[0] - fromP[0], dy = toP[1] - fromP[1], dz = toP[2] - fromP[2];
+  const dist = Math.hypot(dx, dy, dz);
+  const step = Math.max(state.brushRadius * 0.35, 0.6);
+  const m = Math.floor(dist / step);
+  for (let j = 1; j <= m; j++) {
+    const t = j / (m + 1);
+    stampBrush(fromP[0] + dx * t, fromP[1] + dy * t, fromP[2] + dz * t, erase);
+  }
+}
+
+async function pumpBrush() {
+  if (brushDrag.busy || !brushDrag.active) return;
+  brushDrag.busy = true;
+  try {
+    while (brushDrag.active && brushDrag.lastPos && brushDrag.lastPos !== brushDrag.donePos) {
+      const pos = brushDrag.lastPos;
+      brushDrag.donePos = pos;
+      const hit = await srvRaycast(pos.x, pos.y);
+      if (hit) {
+        const p = hit.point_mm;
+        if (brushDrag.lastHit && brushDrag.lastHit.erase === brushDrag.erase) bumpBrushSegment(brushDrag.lastHit.p, p, brushDrag.erase);
+        stampBrush(p[0], p[1], p[2], brushDrag.erase);
+        brushDrag.lastHit = { p, erase: brushDrag.erase };
+        state.brushDirty = true;
+      }
+    }
+  } finally {
+    brushDrag.busy = false;
+  }
+  if (brushDrag.active && brushDrag.lastPos && brushDrag.lastPos !== brushDrag.donePos) pumpBrush();
+}
+
+function onBrushDown(e, firstHit) {
+  brushDrag.active = true;
+  brushDrag.erase = e.altKey || state.brushErase;
+  brushDrag.lastPos = { x: e.clientX, y: e.clientY };
+  brushDrag.donePos = null;
+  brushDrag.lastHit = null;
+  controls.enabled = false;
+  ring.visible = false;
+  if (firstHit) {
+    stampBrush(firstHit.p[0], firstHit.p[1], firstHit.p[2], brushDrag.erase);
+    brushDrag.lastHit = { p: firstHit.p, erase: brushDrag.erase };
+    state.brushDirty = true;
+  }
+  pumpBrush();
+}
+
+function onBrushUp() {
+  if (!brushDrag.active) return;
+  brushDrag.active = false;
+  controls.enabled = true;
+  const finish = () => {
+    if (brushDrag.busy) { setTimeout(finish, 30); return; }
+    deriveBrushSelection();
+  };
+  finish();
+}
+
+function onBrushHover(e) {
+  if (!state.brushMode || brushDrag.active || !state.viewMesh) { ring.visible = false; return; }
+  state.hoverErase = e.altKey;
+  hoverNext = { x: e.clientX, y: e.clientY };
+  const now = performance.now();
+  if (hoverBusy || now - hoverLast < 45) return;
+  runHover();
+}
+
+async function runHover() {
+  if (hoverBusy) return;
+  const pos = hoverNext;
+  if (!pos || !state.brushMode || brushDrag.active) return;
+  hoverBusy = true;
+  hoverLast = performance.now();
+  try {
+    const hit = await srvRaycast(pos.x, pos.y);
+    if (!brushDrag.active && state.brushMode && hoverNext === pos) {
+      if (hit) placeRing(hit.point_mm, hit.normal, state.brushErase || state.hoverErase);
+      else ring.visible = false;
+    }
+  } finally {
+    hoverBusy = false;
+  }
+  if (hoverNext !== pos && state.brushMode && !brushDrag.active && performance.now() - hoverLast >= 45) runHover();
+}
+
+function setSelMode(mode) {
+  state.brushMode = mode === 'brush';
+  for (const b of $('selModeSeg').querySelectorAll('button')) b.classList.toggle('on', b.dataset.mode === mode);
+  $('brushRow').style.display = state.brushMode ? '' : 'none';
+  $('sphereRow').style.display = state.brushMode ? 'none' : '';
+  $('hint').textContent = state.brushMode
+    ? 'Кисть: ЛКМ по модели — рисовать · Alt — стереть · Shift или ЛКМ вне модели — вращать · ПКМ — сдвиг · колесо — масштаб'
+    : 'ЛКМ — вращение · колесо — масштаб · ПКМ — сдвиг · клик по детали — выделить';
+  if (!state.brushMode) ring.visible = false;
+}
+
+for (const b of $('selModeSeg').querySelectorAll('button')) {
+  b.addEventListener('click', () => setSelMode(b.dataset.mode));
+}
+$('brushRadius').addEventListener('input', () => {
+  state.brushRadius = Number($('brushRadius').value);
+  $('brushRadiusVal').textContent = String(state.brushRadius);
+  if (state.selection && state.selection.kind === 'brush') deriveBrushSelection();
+  if (ring.visible) ring.scale.setScalar(state.brushRadius / 1000);
+});
+$('brushErase').addEventListener('click', () => {
+  state.brushErase = !state.brushErase;
+  $('brushErase').classList.toggle('on', state.brushErase);
+});
+$('brushClear').addEventListener('click', () => {
+  clearBrushMask(true);
+  if (state.selection && state.selection.kind === 'brush') {
+    state.selection = null;
+    renderSelectionInfo();
+  }
+});
+
+// Capture phase on the view container: runs before OrbitControls' canvas
+// listeners, so a stroke on the model never starts an orbit.
+viewEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !state.brushMode || !state.viewMesh) return;
+  if (e.shiftKey) return; // Shift + drag orbits even over the model
+  if (e.target !== renderer.domElement) return;
+  const hit = meshHitAt(e.clientX, e.clientY);
+  if (!hit) return; // outside the model: let OrbitControls rotate
+  e.stopPropagation();
+  e.preventDefault();
+  onBrushDown(e, hit);
+}, true);
+window.addEventListener('pointermove', (e) => {
+  if (brushDrag.active) {
+    brushDrag.lastPos = { x: e.clientX, y: e.clientY };
+    pumpBrush();
+  } else if (state.brushMode) {
+    onBrushHover(e);
+  }
+}, true);
+window.addEventListener('pointerup', () => onBrushUp());
+window.addEventListener('pointercancel', () => onBrushUp());
 
 // ---------- HTTP helpers ----------
 async function api(path, body) {
@@ -1184,6 +1550,7 @@ function showError(msg) { $('err').textContent = msg || ''; }
 $('send').addEventListener('click', async () => {
   const text = $('text').value.trim();
   if (!text) { showError('Введите текст комментария'); return; }
+  if (state.selection && state.selection.kind === 'brush') deriveBrushSelection();
   const payload = { text };
   if (state.selection) payload.selection = state.selection;
   $('send').disabled = true;
@@ -1213,6 +1580,7 @@ $('text').addEventListener('keydown', (e) => {
   applyMaterial();
   applyLighting(state.lighting);
   setSurface(state.surface);
+  setSelMode('click');
   await refreshMeta();
   await refreshModels();
   await pollMessages();

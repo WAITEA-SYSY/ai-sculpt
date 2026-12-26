@@ -1131,3 +1131,115 @@ fn model_library_tools_save_list_load() {
     }
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn brush_selector_edits_only_painted_area() {
+    let out = tmp_out("brush");
+    let mut s = Session::new(0.5, 4.0, &out);
+    let r = call(
+        &mut s,
+        "add_primitive",
+        json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 10.0}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let inside = |s: &mut Session, p: [f32; 3]| -> bool {
+        call(s, "probe", json!({"point": p}))["data"]["inside"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!inside(&mut s, [10.8, 0.0, 0.0]));
+    assert!(!inside(&mut s, [0.0, 10.8, 0.0]));
+    assert!(!inside(&mut s, [0.0, 0.0, 10.8]));
+
+    // Inflate through the brush selector: two painted spots grow.
+    let r = call(
+        &mut s,
+        "inflate",
+        json!({
+            "selector": {"brush": {"points": [[10, 0, 0], [0, 10, 0]], "radius_mm": 3.0}},
+            "amount_mm": 1.0
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["data"]["cells_changed"].as_u64().unwrap() > 0, "{r}");
+    assert!(inside(&mut s, [10.8, 0.0, 0.0]), "painted spot on +X grew");
+    assert!(inside(&mut s, [0.0, 10.8, 0.0]), "painted spot on +Y grew");
+    assert!(
+        !inside(&mut s, [0.0, 0.0, 10.8]),
+        "unpainted +Z side untouched"
+    );
+    assert!(
+        !inside(&mut s, [-10.8, 0.0, 0.0]),
+        "opposite side untouched"
+    );
+
+    // The selector schema advertises the brush variant.
+    let tools = sculpt_ops::list_tools();
+    let inflate = tools.iter().find(|t| t.name == "inflate").unwrap();
+    let schema_text = serde_json::to_string(&inflate.input_schema).unwrap();
+    assert!(
+        schema_text.contains("brush"),
+        "selector schema must mention brush"
+    );
+    assert!(
+        schema_text.contains("points"),
+        "brush schema must have points"
+    );
+
+    // assign_region with a brush stroke creates a named region on the painted area.
+    let r = call(
+        &mut s,
+        "assign_region",
+        json!({
+            "selector": {"brush": {"points": [[10.0, 0.0, 0.0]], "radius_mm": 3.0}},
+            "name": "painted"
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let p = call(&mut s, "probe", json!({"point": [10.0, 0.0, 0.0]}));
+    assert_eq!(p["data"]["region"], "painted", "{p}");
+    let p = call(&mut s, "probe", json!({"point": [0.0, 0.0, -10.0]}));
+    assert_eq!(p["data"]["region"], "body", "{p}");
+
+    // smooth accepts the brush selector as well.
+    let r = call(
+        &mut s,
+        "smooth",
+        json!({"selector": {"brush": {"points": [[10, 0, 0]], "radius_mm": 2.5}}, "iterations": 1}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+
+    // Validation: empty points, zero radius, mixed selectors, non-finite values.
+    let r = call(
+        &mut s,
+        "inflate",
+        json!({"selector": {"brush": {"points": [], "radius_mm": 3.0}}, "amount_mm": 0.5}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        "inflate",
+        json!({"selector": {"brush": {"points": [[0, 0, 0]], "radius_mm": 0.0}}, "amount_mm": 0.5}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        "inflate",
+        json!({
+            "selector": {
+                "brush": {"points": [[0, 0, 0]], "radius_mm": 3.0},
+                "sphere": {"center": [0, 0, 0], "radius_mm": 2.0}
+            },
+            "amount_mm": 0.5
+        }),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let many: Vec<[f32; 3]> = (0..300).map(|i| [i as f32 * 0.01, 0.0, 0.0]).collect();
+    let r = call(
+        &mut s,
+        "inflate",
+        json!({"selector": {"brush": {"points": many, "radius_mm": 3.0}}, "amount_mm": 0.5}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let _ = std::fs::remove_dir_all(&out);
+}
