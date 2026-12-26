@@ -25,16 +25,16 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 - **Ядро SDF**: разреженное поле — блоки 16³, `i16`, узкая полоса ±B ячеек (по умолчанию 4); COW-ревизии (`im` + `Arc`) — новая ревизия шарит незатронутые блоки.
 - **Меш**: Dual Contouring с QEF и корректной обработкой неоднозначных (checkerboard) граней; watertight; объём, площадь и инерция на CPU.
-- **CSG и примитивы**: sphere, ellipsoid, box (с `rot_deg`), capsule, torus; union / smooth_union (blend) / subtract / intersect.
+- **CSG и примитивы**: sphere, ellipsoid, box (с `rot_deg`), capsule, torus, prism (выпуклый многоугольник в плоскости XZ, выдавленный по Y; `vertices_mm` — 3..16 вершин, `half_depth_mm`); union / smooth_union (blend) / subtract / intersect.
 - **Правки**: inflate, smooth, stroke (inflate/crease/pinch/flatten), grab, warp (сдвиг/поворот/масштаб), deform (twist/taper/bend), symmetrize; fast-sweeping redistance в ROI после каждой правки.
-- **Регионы и замки**: метки регионов; жёсткие замки (`LOCKED`) для inflate/stroke/symmetrize, мягкий пропуск с `locked_skipped` для остальных.
+- **Регионы и замки**: метки регионов; `add_primitive` с `region` создаёт регион, если его нет, и метит активную геометрию (добавленный примитив для union/smooth_union, стенки вырезанной полости для subtract, оставленную часть для intersect); жёсткие замки (`LOCKED`) для inflate/stroke/symmetrize, мягкий пропуск с `locked_skipped` для остальных.
 - **Ревизии**: DAG, `rollback`, `checkout` и ветки, `diff_revs` (IoU, Δобъёма, точные расстояния до поверхности), `history`. Производные на ревизию (меш, масс-свойства, компоненты, симметрия, толщина, diff) кэшируются по `RevId`.
 - **Измерения**: probe, raycast (first/last/all), project (точная ближайшая точка меша), slice (marching squares, площадь/периметр/дырки, PNG с осями и линейкой, SVG), mass_props, components, thickness_at/report, symmetry_error, diff.
-- **Критерии**: `criteria_set` / `criteria_check`; метрики volume, surface_area, components.count, symmetry.*, thickness.*, revision.*, lock.violation_mm, silhouette.iou, landmark.error_p95_mm; операторы `>=`, `<=`, `==`, `within`; `margin >= 0` = PASS.
-- **Референсы**: `ref_add` (PNG/JPEG, world_rect, извлечение силуэта), `ref_landmarks`, `landmark_error` (3D-цель по двум видам), `silhouette` (IoU / chamfer / PNG), `fit_to_reference` (морфы + контур, `iou_before/after`).
+- **Критерии**: `criteria_set` / `criteria_check`; метрики volume, surface_area, components.count, symmetry.*, thickness.*, revision.*, lock.violation_mm, silhouette.iou, landmark.error_p95_mm, landmark.error_max_mm, region.iou, region.chamfer_mm; операторы `>=`, `<=`, `==`, `within`; `margin >= 0` = PASS.
+- **Референсы**: `ref_add` (PNG/JPEG, world_rect, извлечение силуэта), `ref_landmarks` (обычные и региональные: `region`, `anchor: centroid|extreme`, `dir`), `landmark_error` (3D-цель по двум видам; для региональных — от якоря региона до луча/цели), `silhouette` (IoU / chamfer / PNG), `ref_add_mask` (маска фичи), `region_mask` (IoU/chamfer проекции региона против маски фичи, PNG + overlay), `fit_to_reference` (морфы + контур, `iou_before/after`).
 - **Рендер**: clay, curvature (средняя кривизна), deviation (наложение силуэта на референс); ортографические виды.
 - **Экспорт**: STL, OBJ, GLB (glTF 2.0, метры), `.field`-снапшот поля.
-- **Интерфейсы**: MCP-сервер (stdio, JSON-RPC 2.0, 33 инструмента), CLI, [SKILL.md](SKILL.md) для агента.
+- **Интерфейсы**: MCP-сервер (stdio, JSON-RPC 2.0, 35 инструментов), CLI, [SKILL.md](SKILL.md) для агента.
 
 | curvature (`render mode:"curvature"`) | slice (`slice want:"png"`) |
 |---|---|
@@ -44,7 +44,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 ```bash
 cargo build --release          # бинарь target/release/sculpt
-cargo test --release           # 61 тест
+cargo test --release           # 68 тестов
 ```
 
 Нужен Rust с edition 2024 (проверено на 1.100).
@@ -96,6 +96,22 @@ sculpt export model.field model.stl      # .stl / .obj / .glb / .field
 <sub>`render {"views":["iso"],"mode":"clay"}` после подгонки. Подробности и таблица шагов —
 [docs/live/RUN.md](docs/live/RUN.md); воспроизведение — `cargo build --release && python scripts/live_refs/run.py`.</sub>
 
+## Идентичность по референсу: метрики
+
+Четыре уровня проверки — от внешнего контура к внутренним деталям:
+
+- **Силуэт** (`silhouette`, IoU/chamfer) — ворота по внешнему контуру, слеп к внутренним деталям (рот ≈ 9.5% площади силуэта, глаз ≈ 0.2%).
+- **Региональные лендмарки** (`ref_landmarks` с `region`) — ошибка = расстояние от якоря региона модели (центроид или extreme-слой вдоль `dir`) до луча лендмарка (один вид) или триангулированной цели (два непараллельных вида); метрики `landmark.error_p95_mm`, `landmark.error_max_mm`.
+- **Маски фич** (`ref_add_mask` + `region_mask` / `region.iou`, `region.chamfer_mm`) — площадь и форма рта, глаз и т.п.
+- **Сравнение рендера с картинкой** — только после появления материалов/текстур; сейчас не используется как PASS/FAIL.
+
+Реальное изображение (локальный прогон, в репозиторий картинка не входит): персонаж-«солнце» (JPEG 736×736) —
+шар + 10 треугольных призм-шипов по маске → IoU **0.972** (chamfer 0.407 мм; с эллипсоидами было 0.893 / 1.568 мм);
+рот — две повёрнутые эллипсоидные выемки с `region:"mouth"` → `region.iou` 0.905; глаза `eye_l`/`eye_r` → 0.768/0.767;
+14 региональных лендмарков (10 кончиков шипов/рога, 2 глаза, 2 угла рта): max 1.13 мм на шипах/роге/глазах, но угол
+рта справа — 7.44 мм (остаточное расхождение, край рта в рисунке не эллиптический); `criteria_check` 7/7; 35 вызовов MCP,
+8.5 с; GLB watertight, 493 340 треугольников.
+
 ## Как это работает
 
 ```mermaid
@@ -122,14 +138,14 @@ flowchart LR
 
 Подробный сценарий для агента — в [SKILL.md](SKILL.md).
 
-## Инструменты MCP (33)
+## Инструменты MCP (35)
 
 | Группа | Инструменты |
 |---|---|
 | Документ | `get_state`, `history`, `diff_revs`, `rollback` |
-| Измерения | `probe`, `raycast`, `project`, `slice`, `mass_props`, `thickness_at`, `thickness_report`, `components`, `symmetry_error`, `silhouette`, `render` |
+| Измерения | `probe`, `raycast`, `project`, `slice`, `mass_props`, `thickness_at`, `thickness_report`, `components`, `symmetry_error`, `silhouette`, `region_mask`, `render` |
 | Критерии | `criteria_set`, `criteria_check` |
-| Референсы | `ref_add`, `ref_landmarks`, `landmark_error`, `fit_to_reference` |
+| Референсы | `ref_add`, `ref_add_mask`, `ref_landmarks`, `landmark_error`, `fit_to_reference` |
 | Правки | `add_primitive`, `inflate`, `smooth`, `stroke`, `grab`, `warp`, `deform`, `symmetrize`, `assign_region`, `lock_region` |
 | Экспорт | `export_mesh`, `export_field` |
 
@@ -143,7 +159,7 @@ crates/
   measure/  sculpt-measure  probe, raycast, project, slice (marching squares + PNG/SVG), mass_props, components, thickness, symmetry, diff
   refs/     sculpt-refs     референсы и маски, лендмарки, IoU/chamfer силуэтов, fit_morphs + fit_silhouette, deviation overlay
   render/   sculpt-render   CPU-рендер: clay, curvature
-  ops/      sculpt-ops      Document и COW-ревизии, критерии, реестр из 33 инструментов (serde + JSON Schema), dispatch
+  ops/      sculpt-ops      Document и COW-ревизии, критерии, реестр из 35 инструментов (serde + JSON Schema), dispatch
   mcp/      sculpt-mcp      MCP stdio-сервер (JSON-RPC 2.0)
   cli/      sculpt-cli      CLI: mcp, state, measure, edit, export
 ```
@@ -157,7 +173,7 @@ crates/
 - Сфера r=10, h=0.25: объём и площадь в пределах 0.3%, меш watertight.
 - Срез экватора: площадь и периметр в пределах 1%; raycast ±h/10.
 - Подгонка под референсы, сфера → эллипсоид 13×7.5×10 с бугром: IoU 0.749 → **0.986** (front 0.993, side 0.979), ошибка лендмарка 5.4 → <1.0 мм, повтор после rollback побитово совпадает.
-- 61 тест (sdf 23, measure 13, refs 2, render 3, ops 15, mcp 3, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
+- 68 тестов (sdf 25, measure 13, refs 4, render 3, ops 18, mcp 3, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
 
 ### Бенчмарк головы (h = 0.5 мм, ~90 мм, `bench_head_h05`)
 
@@ -200,6 +216,8 @@ watertight, 334 748 мм³. Подробности — [docs/live/RUN.md](docs/l
 
 - Нет встроенного LLM-агента и UI: только MCP + CLI + файлы.
 - `fit_silhouette` — эвристика по пятнам контура (не ARAP/лапласиан); `selector` и `weight` в `fit_to_reference` пока игнорируются; при 0 итераций ревизия всё равно записывается (пустая). первый на новой ревизии `landmark_error` платит ~0.6 с за извлечение меша (дальше кэш ревизии).
+- У региона-маски и лендмарков нет автоматического поиска соответствий (регионы и маски задаются вручную/скриптом); маска фичи `ref_add_mask` требует изображение того же размера, что референс.
+- `fit_to_reference` по-прежнему использует только силуэт; сравнение рендера с изображением (рёбра/перцептивно) не реализовано.
 - CLI-снапшот `.field` не хранит референсы и историю ревизий (референсы живут в MCP-сессии).
 - Нет: alpha-штампов/fine-блоков, `ref_auto_landmarks`, `apply_stamp`, 3MF, matcap/WGPU.
 - Этапы M0–M4 завершены; M5-бэклог — по потребности.
