@@ -28,10 +28,13 @@ newline-delimited, stdio). Координаты и размеры — **милл
 3. **Локальные правки — селекторами.** `selector`: `{"region":"nose"}`,
    `{"sphere":{"center":[x,y,z],"radius_mm":r}}`, `{"aabb":{"min":[..],"max":[..]}}`,
    `{"all":true}`. Не трогай модель целиком, если можно задеть регион.
-4. **Сначала регионы и замки.** `assign_region` метит и создаёт регион,
-   `lock_region` защищает: для `inflate`, `stroke`, `symmetrize` правка по
-   запертому региону → ошибка `LOCKED`; `smooth`, `grab`, `warp`, `deform`
-   пропускают запертые ячейки и считают `locked_skipped`.
+4. **Сначала регионы и замки.** `assign_region` метит и создаёт регион;
+   `add_primitive` с `region` тоже создаёт регион и метит активную геометрию
+   (`union`/`smooth_union` — добавленный примитив, `subtract` — стенки новой
+   полости, `intersect` — оставленное примитивом). `lock_region` защищает:
+   для `inflate`, `stroke`, `symmetrize` правка по запертому региону → ошибка
+   `LOCKED`; `smooth`, `grab`, `warp`, `deform` пропускают запертые ячейки и
+   считают `locked_skipped`.
 5. **Списки ≤ 20, координаты — только мм.** Числа в ответах округлены; картинки
    и SVG лежат файлами (`png_path`, `svg_path`), в ответе — путь.
 6. **Не знаешь состояние — спроси `get_state`.** История ветки — `history`,
@@ -42,11 +45,15 @@ newline-delimited, stdio). Координаты и размеры — **милл
 1. `get_state` — что уже есть (`rev`, `cell_mm`, `bounds_mm`, блоки, регионы).
 2. `criteria_set` — 2–5 измеримых критериев под задачу (например: `volume.mm3`,
    `symmetry.iou` по осям, `components.count == 1`, `thickness.p05_mm`).
-3. Блок-аут: `add_primitive` (`sphere`, `ellipsoid`, `box`, `capsule`;
-   `combine`: `union` / `smooth_union` + `blend_mm` / `subtract` / `intersect`).
-   Добавляй крупные формы первыми, детали — после.
-4. Разметка: `assign_region` для зон (`head`, `nose`, `arm_l`, …), при
-   необходимости `lock_region` для защиты готового.
+3. Блок-аут: `add_primitive` (`sphere`, `ellipsoid`, `box`, `capsule`, `torus`,
+   `prism`; `combine`: `union` / `smooth_union` + `blend_mm` / `subtract` /
+   `intersect`; `region?` — создать регион и пометить им активную геометрию).
+   Для деталей с точным 2D-силуэтом (шипы, губы, зубы, пластины) бери `prism`:
+   выпуклый XZ-полигон × полутолщина по Y. Добавляй крупные формы первыми,
+   детали — после.
+4. Разметка: `assign_region` для зон (`head`, `nose`, `arm_l`, …) или сразу
+   `region` в `add_primitive`; при необходимости `lock_region` для защиты
+   готового.
 5. Формовка: `inflate` (± мм, `falloff_mm`), `smooth`, `stroke`
    (`inflate`/`crease`/`pinch`/`flatten` по пути), `grab`, `warp`, `deform`
    (`twist`/`taper`/`bend`), `symmetrize` (ось 0/1/2, `keep` 1/−1/0).
@@ -76,14 +83,16 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `components` | read | — | count, items[{id, volume_mm3, centroid, bounds, region}] |
 | `symmetry_error` | read | `axis` (0/1/2) | iou, mean_mm, p95_mm, volume_asym_mm3 |
 | `ref_add` | state | `view, image_path, world_rect_mm:{origin,u_mm,v_mm}` | ref_id, width, height, foreground_frac, bbox_px, pixel_mm, silhouette_png |
-| `ref_landmarks` | state | `ref_id, landmarks:[{name, pixel:[px,py]}]` | ref_id, count, items[{name,pixel,world}] |
-| `landmark_error` | read | `ref_id?, names?` | p95_mm, max_mm, count, items[{name,error_mm,target}] |
+| `ref_add_mask` | state | `ref_id?`/`view?`, `region`, `image_path` (PNG/JPEG/BMP, силуэт на однотонном фоне или alpha; размер строго равен референсу; имя = имя региона документа; ≤16 масок на референс, повторная заменяет) | ref_id, view, region, width, height, foreground_frac, bbox_px, masks, mask_png |
+| `ref_landmarks` | state | `ref_id, landmarks:[{name, pixel:[px,py], region?, anchor? ("centroid"\|"extreme"), dir? [x,y,z] мм}]` (`region` — существующий регион документа, иначе `NOT_FOUND`; `anchor`/`dir` — только с `region`; для `extreme` нужен ненулевой `dir`) | ref_id, count, items[{name,pixel,world,region?,anchor?,dir?}] |
+| `landmark_error` | read | `ref_id?, names?` | p95_mm, max_mm, count, items[{name,error_mm,target,region?,anchor?}]; для региональных — расстояние от якоря региона до луча (один вид) или до триангулированной цели (два непараллельных вида) |
 | `silhouette` | read | `ref_id?` / `view?`, `px?` | size_px, iou, chamfer_mm, bounds_px, foreground_frac, mask_png |
+| `region_mask` | read | `ref_id?`/`view?`, `region`, `px?` | ref_id, view, region, size_px, iou, chamfer_mm, model_frac, ref_frac, bounds_px, mask_png, overlay_png (проекция региона модели — inside-ячейки с меткой региона + solid-блоки — против маски фичи из `ref_add_mask`) |
 | `fit_to_reference` | edit | `ref_id?`/`view?`, `mode?` (both/morphs/silhouette), `max_iter?` | fit:{iou_before, iou_after, per_view, displacement, morph, evals, silhouette_iterations}, delta |
 | `render` | read | `views?` (front/back/left/right/top/bottom/iso..iso4/"x,y,z"), `mode?` (clay/curvature/deviation), `size_px?`, `extent_mm?`, `ref_id?`/`view?` | images[{view, path, width, height, coverage}]; у deviation ещё iou, missing_frac, excess_frac, overlap_frac |
 | `criteria_set` | state | `items:[{name, metric, args?, op, value}]` | count, names |
 | `criteria_check` | read | — | pass, passed, total, items[{name,metric,value,target,pass,margin,error?}] |
-| `add_primitive` | edit | `kind` (sphere/ellipsoid/box/capsule/torus), `center?, radius_mm?, radii_mm?, half_extents_mm?, rot_deg?, major_radius_mm?, minor_radius_mm?, axis?, a?, b?, combine?, blend_mm?, region?` | delta |
+| `add_primitive` | edit | `kind` (sphere/ellipsoid/box/capsule/torus/prism), `center?, radius_mm?, radii_mm?, half_extents_mm?, rot_deg?, major_radius_mm?, minor_radius_mm?, axis?, a?, b?, vertices_mm? ([[x,z],...], 3..16 вершин, выпуклый XZ-полигон для prism), half_depth_mm? (>0, полутолщина по Y для prism), combine?, blend_mm?, region?` (создаёт регион, имя 1..40 символов, и метит активную геометрию) | delta |
 | `inflate` | edit | `selector, amount_mm, falloff_mm?` | cells_changed, roi_blocks, delta |
 | `smooth` | edit | `selector, strength?, iterations?, falloff_mm?` | cells_changed, locked_skipped, delta |
 | `stroke` | edit | `kind, path:[Vec3], radius_mm, amount_mm` | cells_changed, delta |
@@ -102,10 +111,12 @@ newline-delimited, stdio). Координаты и размеры — **милл
 `thickness.min_mm` / `thickness.p05_mm` / `thickness.median_mm` (`args.samples?`),
 `revision.iou`, `revision.surface_p95_mm` (`args.a/b?` — по умолчанию родитель →
 текущая), `lock.violation_mm` (`args.region`), `silhouette.iou` (`args.ref` —
-id референса или имя вида, либо `args.view`), `landmark.error_p95_mm`
-(`args.names?`). Операторы: `>=`, `<=`, `==`, `within` (тогда `args.target` —
-цель, `value` — допуск). `margin >= 0` = PASS. Неизвестная метрика или
-ошибка в аргументах → `pass:false` + `error`.
+id референса или имя вида, либо `args.view`), `region.iou` и
+`region.chamfer_mm` (`args.region`, `args.ref` или `args.view`),
+`landmark.error_p95_mm` / `landmark.error_mm` (`args.names?`) и
+`landmark.error_max_mm` (`args.names?`). Операторы: `>=`, `<=`, `==`, `within`
+(тогда `args.target` — цель, `value` — допуск). `margin >= 0` = PASS.
+Неизвестная метрика или ошибка в аргументах → `pass:false` + `error`.
 
 ## Референсы и подгонка (M4)
 
@@ -125,6 +136,28 @@ id референса или имя вида, либо `args.view`), `landmark.e
    `mode:"morphs"` — только глобальные морфы, `mode:"silhouette"` — только контур.
 5. Недоволен — `rollback` и другой `fit_to_reference`/ручные правки; PASS — только
    `criteria_check`.
+
+### Проверка идентичности по референсу
+
+Когда важна не только общая форма, но и совпадение конкретных черт (рот, глаза,
+шипы, уши), проверяй идентичность по цепочке:
+
+1. `ref_add` — зарегистрировать вид (front/side/…).
+2. `ref_add_mask {"ref_id":1,"region":"mouth","image_path":"mask_mouth.png"}` —
+   маска фичи: тот же размер, что у референса; `region` = имя региона документа.
+3. Регионы: `assign_region` или `region` прямо в `add_primitive` (`union` —
+   добавленный примитив, `subtract` — стенки полости, `intersect` — оставленное).
+4. `ref_landmarks` с `region` (и при необходимости `anchor:"extreme"` + `dir`) —
+   якорные лендмарки для вершин/кончиков (`кончик носа`, `угол рта`, `кончик шипа`).
+5. Проверка: `landmark_error` (p95 и max по всем/выбранным), `region_mask`
+   (IoU и chamfer региона против маски фичи), `silhouette` (общий силуэт).
+6. `criteria_set`: `silhouette.iou`, `region.iou` (по `region`),
+   `landmark.error_max_mm` — затем `criteria_check`. FAIL → локальная правка
+   (часто `add_primitive` с `prism`/`ellipsoid` и `region`) или `rollback`.
+
+Ориентиры реального прогона: силуэт с призмами IoU 0.972 (эллипсоиды 0.893),
+`region.iou` рта 0.905, глаз 0.768/0.767, max ошибка лендмарков на шипах/роге/
+глазах 1.13 мм; остаточное расхождение — угол рта справа 7.44 мм.
 
 ## Визуальная проверка (`render`)
 
@@ -158,6 +191,25 @@ id референса или имя вида, либо `args.view`), `landmark.e
   применяются X → Y → Z); `torus` — `major_radius_mm` (радиус кольца),
   `minor_radius_mm` (радиус трубки, 0 < minor < major), `axis?` (ось отверстия,
   по умолчанию [0,0,1]). `sphere` и `capsule` без поворотов.
+- `add_primitive` `kind:"prism"`: `vertices_mm` — выпуклый многоугольник
+  `[[x,z],...]` в плоскости XZ относительно `center` (3..16 вершин, любое
+  направление обхода), `half_depth_mm` — полутолщина по Y (> 0). SDF точный:
+  2D-расстояние до выпуклого многоугольника + отсечение по `|y| ≤ half_depth_mm`.
+  Невыпуклый/вырожденный/слишком мало вершин → `INVALID_ARGS`.
+- `add_primitive` с `region` (имя 1..40 символов) создаёт регион, если его нет, и
+  метит активную геометрию: `union`/`smooth_union` — ячейки внутри добавленного
+  примитива, `subtract` — срезанные примитивом ячейки (стенки новой полости),
+  `intersect` — оставленные примитивом. Без `region` метки не меняются (кроме
+  унаследованных от исходных ячеек).
+- Маски фич: до 16 масок на референс, повторная с тем же `region` заменяет
+  старую; `region_mask` требует существующий регион документа и маску на
+  референсе (иначе `NOT_FOUND`), `px` (16..512) уменьшает растр.
+- Региональные лендмарки: `region` должен существовать в документе (иначе
+  `NOT_FOUND`); `anchor` (`centroid` по умолчанию | `extreme`) и `dir` — только
+  вместе с `region`; для `extreme` `dir` обязателен и ненулевой. Ошибка
+  считается от якоря региона модели (центроид объёма или extreme-слой ячеек
+  вдоль `dir`) до луча лендмарка (один вид) или до триангулированной цели (два
+  непараллельных вида).
 - `criteria_check` запоминает метрики внутри одного вызова: критерии с одинаковыми
   `metric` и `args` считаются один раз.
 - Ответ об ошибке: `{ok:false, rev, error:{code,message}}`; коды: `INVALID_ARGS`,
