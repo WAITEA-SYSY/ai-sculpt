@@ -15,3 +15,9 @@ sculpt-ops = { path = "../ops" }
 sculpt-mcp = { path = "../mcp" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
+
+# Native desktop window (WebView2) for `ai-sculpt-gui` on Windows; other
+# platforms fall back to the browser window mode.
+[target.'cfg(target_os = "windows")'.dependencies]
+wry = "0.58"
+tao = "0.38"

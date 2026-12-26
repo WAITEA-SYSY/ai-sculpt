@@ -216,13 +216,27 @@ mod ui_http {
         path: &str,
         body: Option<&str>,
     ) -> (u16, Vec<u8>) {
+        http_bytes(addr, method, path, body.unwrap_or("").as_bytes())
+    }
+
+    fn http_bytes(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
         let mut s = TcpStream::connect(addr).unwrap();
-        let body = body.unwrap_or("");
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        let ctype = if body.starts_with(b"\x89PNG") {
+            "image/png"
+        } else {
+            "application/json"
+        };
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).unwrap();
         let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -504,5 +518,268 @@ mod ui_http {
 
         let _ = std::fs::remove_dir_all(&out);
         let _ = std::fs::remove_dir_all(&out2);
+    }
+
+    #[test]
+    fn ui_studio_styles_models_refs_and_render() {
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_studio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        sculpt_ops::ui::reset(&out);
+        let mut sess = Session::new(0.5, 4.0, &out);
+        let r = dispatch(
+            &mut sess,
+            "add_primitive",
+            json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 10.0, "region": "ball"}),
+        );
+        assert!(r.ok);
+        let r = dispatch(
+            &mut sess,
+            "add_primitive",
+            json!({"kind": "box", "center": [14, 0, 0], "half_extents_mm": [3, 3, 3], "region": "dot"}),
+        );
+        assert!(r.ok);
+        // A reference with RGB pixels for the texture mode.
+        let rect = sculpt_refs::WorldRect {
+            origin: glam::Vec3::new(-20.0, 0.0, 20.0),
+            u_mm: glam::Vec3::new(40.0, 0.0, 0.0),
+            v_mm: glam::Vec3::new(0.0, 0.0, -40.0),
+        };
+        let mask = sculpt_refs::Mask::filled(16, 16, true);
+        let id = sess.doc.refs.add("front", rect, "synthetic", mask);
+        sess.doc.refs.set_rgb(id, vec![200u8; 16 * 16 * 3]);
+        let shared = Arc::new(Mutex::new(sess));
+        let handle = sculpt_mcp::ui::start(shared.clone(), 0).unwrap();
+        handle.claim_local();
+        let addr = handle.addr;
+
+        // Page + vendored three.js (works offline, no CDN).
+        let (status, body) = http(addr, "GET", "/", None);
+        assert_eq!(status, 200);
+        let html = String::from_utf8_lossy(&body);
+        assert!(
+            html.contains("/vendor/three.module.js"),
+            "page must use vendored three.js"
+        );
+        assert!(!html.contains("cdn.jsdelivr.net"), "no CDN dependency");
+        let (status, js) = http(addr, "GET", "/vendor/three.module.js", None);
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&js).contains("REVISION"));
+        for f in [
+            "/vendor/addons/controls/OrbitControls.js",
+            "/vendor/addons/loaders/GLTFLoader.js",
+            "/vendor/addons/utils/BufferGeometryUtils.js",
+            "/vendor/addons/environments/RoomEnvironment.js",
+        ] {
+            let (status, js) = http(addr, "GET", f, None);
+            assert_eq!(status, 200, "{f}");
+            assert!(js.len() > 500, "{f}");
+        }
+
+        // Region style: explicit colour, roughness, metalness.
+        let body =
+            json!({"region": "ball", "color": "#3366cc", "roughness": 0.2, "metalness": 0.8})
+                .to_string();
+        let (_, body) = http(addr, "POST", "/api/style", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["style"]["color"], "#3366cc");
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["rev"], 3, "{meta}");
+        assert_eq!(meta["source"], "local");
+        let ball = meta["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "ball")
+            .unwrap();
+        assert_eq!(ball["style"]["color"], "#3366cc");
+        assert_eq!(ball["style"]["explicit"], true);
+        assert_eq!(ball["style"]["metalness"], 0.8);
+        let (status, glb) = http(addr, "GET", "/api/mesh.glb", None);
+        assert_eq!(status, 200);
+        assert_eq!(&glb[..4], b"glTF");
+        // Reset → default style by name.
+        let body = json!({"region": "ball", "reset": true}).to_string();
+        let (_, body) = http(addr, "POST", "/api/style", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["style"]["explicit"], false, "{res}");
+        // Unknown region → ok:false.
+        let body = json!({"region": "nope", "color": "#000000"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/style", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], false);
+
+        // Model library: empty, save, list, preview, new, open.
+        let (_, body) = http(addr, "GET", "/api/models", None);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list["models"].as_array().unwrap().len(), 0, "{list}");
+        let body = json!({"name": "studio test"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/models/save", Some(&body));
+        let saved: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["id"], "models/studio test.field");
+        assert!(out.join("models").join("studio test.field").is_file());
+        // The reference sidecar is saved next to the model.
+        assert!(out.join("models").join("studio test.refs.json").is_file());
+        assert!(out.join("models").join("studio test.ref.png").is_file());
+        let (_, body) = http(addr, "GET", "/api/models", None);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let models = list["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1, "{list}");
+        assert_eq!(models[0]["name"], "studio test");
+        assert_eq!(models[0]["current"], true);
+        let preview_url = models[0]["preview"].as_str().unwrap().to_string();
+        let (status, png) = http(addr, "GET", &preview_url, None);
+        assert_eq!(status, 200);
+        assert!(
+            png.len() > 500 && &png[..4] == b"\x89PNG",
+            "preview png len {}",
+            png.len()
+        );
+
+        // New model: empty document, no local model.
+        let (_, body) = http(addr, "POST", "/api/models/new", Some("{}"));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["rev"], 0);
+        assert!(meta["local_model"].is_null(), "{meta}");
+        assert_eq!(meta["regions"].as_array().unwrap().len(), 1);
+
+        // Open the saved model by id: both regions and the reference come back.
+        let body = json!({"id": "models/studio test.field"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/models/open", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["name"], "studio test");
+        assert_eq!(res["regions"], 3, "{res}");
+        assert_eq!(res["refs"], 1, "{res}");
+        let (_, body) = http(addr, "GET", "/api/refs", None);
+        let refs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(refs["refs"].as_array().unwrap().len(), 1, "{refs}");
+        assert_eq!(refs["refs"][0]["has_image"], true);
+        assert_eq!(refs["refs"][0]["view"], "front");
+        let (status, img) = http(addr, "GET", "/api/ref/image?view=front", None);
+        assert_eq!(status, 200);
+        assert_eq!(&img[..4], b"\x89PNG");
+        let (status, msk) = http(addr, "GET", "/api/ref/mask?view=front", None);
+        assert_eq!(status, 200);
+        assert_eq!(&msk[..4], b"\x89PNG");
+
+        // Deleting the open model is refused; deleting another library model works.
+        let body = json!({"id": "models/studio test.field"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/models/delete", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], false, "{res}");
+        std::fs::copy(
+            out.join("models").join("studio test.field"),
+            out.join("models").join("copy.field"),
+        )
+        .unwrap();
+        let body = json!({"id": "models/copy.field"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/models/delete", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert!(!out.join("models").join("copy.field").exists());
+
+        // Screenshot: a PNG body is saved under <out>/renders.
+        let mut png_body = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_body.extend_from_slice(&[0u8; 16]);
+        let (_, body) = http_bytes(addr, "POST", "/api/render", &png_body);
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let path = std::path::PathBuf::from(res["path"].as_str().unwrap());
+        assert!(
+            path.is_file() && path.starts_with(out.join("renders")),
+            "{}",
+            res["path"]
+        );
+        let (_, body) = http_bytes(addr, "POST", "/api/render", b"not a png");
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], false);
+
+        sculpt_ops::ui::reset(&out);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn ui_published_wins_until_local_action_adopts_it() {
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_adopt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        sculpt_ops::ui::reset(&out);
+        let shared = Arc::new(Mutex::new(Session::new(0.5, 4.0, &out)));
+        let handle = sculpt_mcp::ui::start(shared.clone(), 0).unwrap();
+        let addr = handle.addr;
+
+        // A pooled MCP worker publishes a model with a "ray" region (rev 5).
+        let mut sess_b = Session::new(0.5, 4.0, &out);
+        let r = dispatch(
+            &mut sess_b,
+            "add_primitive",
+            json!({"kind": "cone", "base": [0, 0, 0], "apex": [0, 0, 20], "radius_mm": 5.0, "region": "ray"}),
+        );
+        assert!(r.ok);
+        let publish_dir = out.join("ui_published");
+        sculpt_mcp::publish_snapshot(&sess_b, &publish_dir, 5).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+
+        // The published snapshot is shown (the local session was never touched).
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["rev"], 5, "{meta}");
+        assert_eq!(meta["source"], "published", "{meta}");
+
+        // A local style edit adopts the published model into the local session.
+        let body = json!({"region": "ray", "color": "#ff0000"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/style", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["source"], "local", "{meta}");
+        assert_eq!(meta["rev"], 1, "{meta}");
+        assert!(meta["local_model"].is_null(), "{meta}");
+        let ray = meta["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "ray")
+            .unwrap();
+        assert_eq!(ray["style"]["color"], "#ff0000");
+        {
+            let s = shared.lock().unwrap();
+            let g = s.doc.grid();
+            let id = g.region_by_name("ray").unwrap().id;
+            assert_eq!(g.style(id).hex(), "#ff0000");
+            // The adopted geometry is the agent's cone.
+            assert!(g.bounds_mm().is_some());
+        }
+
+        // A newer agent publish wins again.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let r = dispatch(
+            &mut sess_b,
+            "add_primitive",
+            json!({"kind": "sphere", "center": [0, 0, 25], "radius_mm": 3.0, "region": "tip"}),
+        );
+        assert!(r.ok);
+        sculpt_mcp::publish_snapshot(&sess_b, &publish_dir, 6).unwrap();
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["rev"], 6, "{meta}");
+        assert_eq!(meta["source"], "published", "{meta}");
+
+        // The desktop app claiming the local session switches the view back.
+        handle.claim_local();
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["source"], "local", "{meta}");
+        assert_eq!(meta["rev"], 1, "{meta}");
+
+        sculpt_ops::ui::reset(&out);
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

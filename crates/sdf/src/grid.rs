@@ -9,7 +9,7 @@ use crate::block::{
     local_coords, local_index,
 };
 use crate::primitive::{Aabb, Primitive};
-use crate::region::{Region, default_regions};
+use crate::region::{Region, RegionStyle, default_regions};
 
 /// Result of adding a primitive to the grid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +55,9 @@ pub struct Grid {
     pub solid_region: Arc<im::HashMap<BlockKey, u16>>,
     /// Region table; index == region id. Region 0 is `body`.
     pub regions: Arc<Vec<Region>>,
+    /// Explicit per-region styles (region id → look). Missing entries fall
+    /// back to [`RegionStyle::default_for`] on the region name.
+    pub styles: Arc<im::HashMap<u16, RegionStyle>>,
 }
 
 impl Grid {
@@ -68,6 +71,7 @@ impl Grid {
             solid: Arc::new(BitGrid::empty()),
             solid_region: Arc::new(im::HashMap::new()),
             regions: Arc::new(default_regions()),
+            styles: Arc::new(im::HashMap::new()),
         }
     }
 
@@ -154,6 +158,36 @@ impl Grid {
             locked: false,
         });
         id
+    }
+
+    /// Explicit style of region `id`, if one was set.
+    pub fn style_raw(&self, id: u16) -> Option<RegionStyle> {
+        self.styles.get(&id).copied()
+    }
+
+    /// Effective style of region `id`: the explicit one or the default for its name.
+    pub fn style(&self, id: u16) -> RegionStyle {
+        self.style_raw(id).unwrap_or_else(|| {
+            let name = self
+                .regions
+                .get(id as usize)
+                .map(|r| r.name.as_str())
+                .unwrap_or("");
+            RegionStyle::default_for(name)
+        })
+    }
+
+    /// Sets (`Some`) or resets (`None`) the explicit style of region `id`.
+    pub fn set_style(&mut self, id: u16, style: Option<RegionStyle>) {
+        let styles = Arc::make_mut(&mut self.styles);
+        match style {
+            Some(s) => {
+                styles.insert(id, s);
+            }
+            None => {
+                styles.remove(&id);
+            }
+        }
     }
 
     /// Trilinearly interpolated signed distance at a world point (mm).

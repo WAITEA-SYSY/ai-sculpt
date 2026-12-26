@@ -71,7 +71,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 
 | Инструмент | Тип | Аргументы (главные) | Ответ (`data`) |
 |---|---|---|---|
-| `get_state` | read | — | rev, cell_mm, bounds_mm, blocks, memory_mb, regions[{name,parent,locked,volume_mm3}] (все), region_count, criteria_count |
+| `get_state` | read | — | rev, cell_mm, bounds_mm, blocks, memory_mb, regions[{name,parent,locked,volume_mm3,style:{color,roughness,metalness,explicit}}] (все), region_count, criteria_count |
 | `history` | read | `limit?` (≤20) | items[{rev,parent,tool,summary,delta}] |
 | `diff_revs` | read | `a, b` | iou, volume_delta_mm3, mean/p95/max_surface_mm, changed_bounds_mm |
 | `probe` | read | `point` | inside, phi_mm, far, region, locked |
@@ -109,6 +109,10 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `export_field` | read | `path` | path, bytes |
 | `ui_messages` | read | `after?` | pending:[{id,text,ts_ms,rev,selection?}], pending_count, last_id, total; с `after` ещё `messages` (все сообщения с id > after) — комментарии пользователя из веб-UI с выделением |
 | `ui_reply` | state | `text` (1..4000), `to?` (id пользовательского сообщения) | id, answered, last_id, rev — ответ агенту в чат веб-UI |
+| `region_style` | edit | `region, color?` (`#rrggbb` или `[r,g,b]`), `roughness?` (0..1), `metalness?` (0..1), `reset?` | region, style{color,roughness,metalness,explicit}, delta — цвет и материал региона (хранится в `.field`, виден в студии) |
+| `list_models` | read | — | count, library_dir, models[{id,name,dir,size_kb,modified_ms,removable}] — библиотека `<out>/models/*.field` и `<out>/*.field` |
+| `load_model` | edit | `model` (id `models/sun.field`, имя `sun` или путь к `.field`) | model, regions, cell_mm, blocks, delta — загружает снапшот новой ревизией (референсы и критерии очищаются) |
+| `save_model` | read | `name` (1..64 символов: буквы, цифры, пробел, `- _ .`) | id, name, path, bytes — сохраняет документ в `<out>/models/<name>.field` |
 
 Метрики для критериев: `volume.mm3`, `surface_area.mm2`, `components.count`,
 `symmetry.iou` (`args.axis`), `symmetry.mean_mm` (`args.axis`),
@@ -166,15 +170,17 @@ id референса или имя вида, либо `args.view`), `region.iou
 `region.iou` рта 0.901, глаз 0.768/0.767, max ошибка лендмарков на лучах/роге/
 глазах 1.34 мм; остаточное расхождение — угол рта справа 7.14 мм.
 
-## Веб-интерфейс и комментарии пользователя (`ui_messages` / `ui_reply`)
+## Студия, цвета и библиотека моделей
 
-Пользователь может работать в веб-UI (`sculpt mcp --ui-port 8765` → http://127.0.0.1:8765 или `ai-sculpt-gui.exe --doc model.field`): он видит модель в 3D, кликает по детали (или выбирает регион/сферу) и пишет комментарий.
+Пользователь работает в десктоп-студии `ai-sculpt-gui.exe` (нативное окно: 3D-вьюер, цвета/материалы/свет/текстура референса, библиотека моделей, редактор стилей регионов, чат) или в браузере (`http://127.0.0.1:8765` у `sculpt mcp --ui-port 8765`).
 
-1. Периодически (и в начале хода, если пользователь пишет «посмотри в UI») вызывай `ui_messages {}` — вернёт `pending`: непрочитанные сообщения с `text` и `selection`.
+1. **Комментарии из UI.** Периодически (и в начале хода, если пользователь пишет «посмотри в UI») вызывай `ui_messages {}` — вернёт `pending`: непрочитанные сообщения с `text` и `selection`.
 2. `selection`: `{kind:"region", region:"horn", region_id, point_mm}` → правь через `selector: {"region":"horn"}`; `{kind:"sphere", point_mm:[x,y,z], radius_mm}` → `selector: {"sphere":{"center":[…],"radius_mm":…}}`. Для мелких деталей используй `box` с `round_mm` (зубы), `prism`, `cone`, `sphere`/`ellipsoid`, `torus`, `subtract` с `blend_mm`.
 3. После правок измерь (`silhouette`/`region_mask`/`landmark_error`/`criteria_check`) и ответь `ui_reply {"text":"…"}` — сообщение появится в чате UI, модель там обновится сама (ревизия).
-4. `ui_messages {"after": N}` возвращает всю переписку с id > N.
-5. В пуле воркеров (OpenCode запускает несколько `sculpt mcp --ui-port N`) документ живёт в том воркере, который обрабатывает вызовы; свежий воркер стартует с пустым документом, но не затирает снимок в `<out>/ui_published/`. Для долгой работы сохраняй модель (`export_field`) и открывай её через `ai-sculpt-gui --doc model.field`.
+4. **Цвета.** `region_style {"region":"horn","color":"#e8b84a","roughness":0.35,"metalness":0.6}` или `{"region":"horn","reset":true}`. По умолчанию у регионов палитра по имени (зубы/язык/глаза/рот/рога/тело), цвета видны в студии и сохраняются в `.field`.
+5. **Библиотека.** `list_models {}` → что доступно; `save_model {"name":"sun"}` → `<out>/models/sun.field`; `load_model {"model":"sun"}` (или `"models/sun.field"`) → загружает снапшот новой ревизией (референсы и критерии при этом очищаются — добавь их заново, если нужны).
+6. `ui_messages {"after": N}` возвращает всю переписку с id > N.
+7. В пуле воркеров (OpenCode запускает несколько `sculpt mcp --ui-port N`) документ живёт в том воркере, который обрабатывает вызовы; свежий воркер стартует с пустым документом, но не затирает снимок в `<out>/ui_published/`. Для долгой работы сохраняй модель (`save_model`/`export_field`); студия при правке стиля сама подхватывает последний опубликованный снимок агента.
 
 ## Визуальная проверка (`render`)
 

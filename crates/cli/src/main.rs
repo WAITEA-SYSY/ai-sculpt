@@ -175,6 +175,14 @@ fn run() -> Result<i32, String> {
             let shared = Arc::new(Mutex::new(session));
             let handle = sculpt_mcp::ui::start(shared.clone(), port)
                 .map_err(|e| format!("не удалось запустить UI на порту {port}: {e}"))?;
+            handle.claim_local();
+            if let Some(p) = &doc
+                && p.exists()
+            {
+                handle
+                    .open_local_file(p)
+                    .map_err(|e| format!("не удалось открыть {}: {e}", p.display()))?;
+            }
             println!("ai-sculpt UI: {}", handle.url());
             if let Some(p) = &doc {
                 println!("открыт снапшот: {}", p.display());

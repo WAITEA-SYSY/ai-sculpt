@@ -3,55 +3,136 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ai-sculpt — 3D просмотр и правки</title>
+<title>ai-sculpt — студия 3D</title>
 <style>
-  :root { --bg:#14161a; --panel:#1b1e24; --line:#2a2f38; --text:#e8e6e1; --muted:#8b93a1; --accent:#ff9a3c; --user:#2a3a52; --bot:#232830; }
+  :root {
+    --bg:#121418; --panel:#181b21; --panel2:#1e222a; --line:#29303b; --line2:#353d4a;
+    --text:#e9e7e2; --muted:#8b93a1; --accent:#ff9a3c; --accent-ink:#1c1206;
+    --user:#27384f; --bot:#21262e; --ok:#4caf6e; --err:#ff7d6e; --blue:#6fa8ff;
+  }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
-  body { background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  body { background: var(--bg); color: var(--text); font: 13px/1.42 system-ui, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  button, input, select, textarea { font: inherit; color: var(--text); }
+  ::-webkit-scrollbar { width: 9px; height: 9px; }
+  ::-webkit-scrollbar-thumb { background: #2c333e; border-radius: 6px; border: 2px solid transparent; background-clip: padding-box; }
+  ::-webkit-scrollbar-track { background: transparent; }
+
   #app { display: flex; flex-direction: column; height: 100%; }
-  header { display: flex; align-items: center; gap: 14px; padding: 0 14px; height: 44px; border-bottom: 1px solid var(--line); background: #17191e; flex: none; }
-  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header { display: flex; align-items: center; gap: 8px; padding: 0 12px; height: 46px; border-bottom: 1px solid var(--line); background: #14171c; flex: none; user-select: none; }
+  header .brand { font-size: 15px; font-weight: 700; letter-spacing: .3px; margin-right: 6px; }
+  header .brand span { color: var(--accent); }
+  .badge { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 10px; padding: 2px 9px; white-space: nowrap; }
+  .badge.strong { color: var(--text); }
+  .badge.local { color: #9be3b4; border-color: rgba(76,175,110,.4); }
+  .badge.agent { color: #ffcf9e; border-color: rgba(255,154,60,.45); }
   header .spacer { flex: 1; }
-  header .badge { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 10px; padding: 2px 9px; }
+  .ghost { background: transparent; border: 1px solid var(--line2); border-radius: 8px; padding: 4px 10px; font-size: 12px; color: var(--text); cursor: pointer; white-space: nowrap; }
+  .ghost:hover { border-color: #566072; background: #1d222b; }
+  .ghost:disabled { opacity: .45; cursor: default; }
+  .primary { background: var(--accent); color: var(--accent-ink); font-weight: 650; border: 0; border-radius: 8px; padding: 6px 13px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+  .primary:hover { filter: brightness(1.06); }
+  .primary:disabled { opacity: .5; cursor: default; }
+
   #main { display: flex; flex: 1; min-height: 0; }
-  #view { position: relative; flex: 1; min-width: 0; }
-  #view canvas { display: block; width: 100%; height: 100%; }
-  #overlay { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); color: var(--muted); font-size: 14px; pointer-events: none; text-align: center; max-width: 70%; }
-  #hint { position: absolute; left: 12px; bottom: 10px; font-size: 12px; color: var(--muted); background: rgba(20,22,26,.72); padding: 5px 9px; border-radius: 8px; pointer-events: none; }
-  #panel { width: 400px; flex: none; border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
-  .card { padding: 12px 14px; border-bottom: 1px solid var(--line); flex: none; }
-  .card h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); font-weight: 600; }
-  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  #left { width: 286px; flex: none; border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  #right { width: 346px; flex: none; border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  #view { position: relative; flex: 1; min-width: 0; background: #17191e; overflow: hidden; }
+  #view canvas { display: block; width: 100%; height: 100%; outline: none; }
+
+  .card { padding: 11px 12px 12px; border-bottom: 1px solid var(--line); flex: none; }
+  .card.grow { flex: 1; min-height: 0; display: flex; flex-direction: column; border-bottom: 0; padding-bottom: 0; }
+  .cardhead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  .card h2 { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); font-weight: 650; }
+  .cardhead h2 { margin: 0; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); }
+  .val { width: 30px; text-align: right; font-size: 12px; color: var(--muted); }
+  .row { display: flex; align-items: center; gap: 7px; margin: 6px 0; }
   .row label { color: var(--muted); font-size: 12px; white-space: nowrap; }
-  select, textarea, button { font: inherit; color: var(--text); }
-  select { background: #121418; border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; flex: 1; min-width: 0; }
-  input[type=range] { flex: 1; accent-color: var(--accent); }
-  #selinfo { font-size: 13px; padding: 6px 9px; border-radius: 8px; background: #121418; border: 1px solid var(--line); min-height: 30px; word-break: break-word; }
-  #selinfo .hl { color: var(--accent); font-weight: 600; }
-  #clearSel { background: transparent; border: 1px solid var(--line); border-radius: 7px; padding: 4px 9px; font-size: 12px; color: var(--muted); cursor: pointer; }
-  #clearSel:hover { color: var(--text); border-color: #4a5261; }
-  textarea { width: 100%; resize: vertical; min-height: 64px; max-height: 200px; background: #121418; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
-  textarea:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
-  #send { margin-top: 8px; width: 100%; padding: 8px 10px; border-radius: 8px; border: 0; background: var(--accent); color: #1a1207; font-weight: 650; cursor: pointer; }
+  .right { margin-left: auto; }
+  .grow1 { flex: 1; min-width: 0; }
+  input[type=text] { background: #101317; border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; flex: 1; min-width: 0; font-size: 12px; }
+  input[type=text]:focus, textarea:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
+  select { background: #101317; border: 1px solid var(--line); border-radius: 7px; padding: 4px 7px; font-size: 12px; }
+
+  /* model library */
+  .modellist { display: flex; flex-direction: column; gap: 6px; max-height: 252px; overflow-y: auto; padding-right: 2px; }
+  .mcard { display: flex; gap: 8px; padding: 5px; border: 1px solid var(--line); border-radius: 9px; background: #14171c; cursor: pointer; align-items: center; }
+  .mcard:hover { border-color: #4a5568; background: #171b22; }
+  .mcard.current { border-color: rgba(255,154,60,.7); box-shadow: 0 0 0 1px rgba(255,154,60,.25) inset; }
+  .mcard .thumb { width: 52px; height: 52px; flex: none; border-radius: 7px; background: #1d222a radial-gradient(circle at 35% 30%, #2a3140, #15181d); overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  .mcard .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .mcard .minfo { flex: 1; min-width: 0; }
+  .mcard .mname { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mcard .mtag { font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 0 4px; margin-left: 4px; vertical-align: 1px; font-weight: 400; }
+  .mcard .mmeta { color: var(--muted); font-size: 11px; margin-top: 1px; }
+  .mcard .macts { margin-top: 3px; display: flex; gap: 4px; }
+  .mcard .macts .ghost { padding: 1px 6px; font-size: 11px; border-radius: 6px; }
+  .mcard .macts .danger:hover { border-color: var(--err); color: var(--err); }
+  .saverow { display: flex; gap: 6px; margin-top: 8px; }
+  .row2 { display: flex; gap: 6px; margin-top: 6px; }
+  .row2 .ghost { flex: 1; }
+
+  /* regions */
+  .regionlist { flex: 1; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding-right: 2px; }
+  .rrow { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 7px; cursor: pointer; border: 1px solid transparent; }
+  .rrow:hover { background: #1d222b; }
+  .rrow.sel { background: rgba(255,154,60,.12); border-color: rgba(255,154,60,.45); }
+  .rrow .dot { width: 14px; height: 14px; border-radius: 4px; flex: none; border: 1px solid rgba(255,255,255,.18); }
+  .rrow .rname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
+  .rrow .rtag { font-size: 10.5px; color: var(--muted); flex: none; }
+  .rrow .lock { font-size: 11px; }
+  .styleeditor { flex: none; border-top: 1px solid var(--line); margin: 8px -12px 0; padding: 9px 12px 10px; background: #151920; cursor: default; }
+  .sehead { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .sehead b { color: var(--text); }
+  input[type=color] { width: 34px; height: 26px; padding: 0; border: 1px solid var(--line2); border-radius: 6px; background: transparent; cursor: pointer; }
+  .swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; margin: 8px 0 6px; }
+  .swatch { height: 20px; border-radius: 5px; border: 1px solid rgba(255,255,255,.18); cursor: pointer; padding: 0; }
+  .swatch:hover { transform: translateY(-1px); box-shadow: 0 0 0 2px rgba(255,255,255,.25); }
+
+  /* viewport overlays */
+  #overlay { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); color: var(--muted); font-size: 14px; pointer-events: none; text-align: center; max-width: 70%; }
+  #hint { position: absolute; left: 12px; bottom: 10px; font-size: 11.5px; color: var(--muted); background: rgba(16,18,22,.72); padding: 4px 9px; border-radius: 8px; pointer-events: none; backdrop-filter: blur(4px); }
+  #toolbar { position: absolute; left: 12px; top: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; max-width: calc(100% - 24px); }
+  .floating { background: rgba(18,21,26,.82); border: 1px solid var(--line); border-radius: 10px; padding: 3px; display: flex; gap: 2px; backdrop-filter: blur(6px); }
+  .seg button { background: transparent; border: 0; border-radius: 7px; padding: 4px 10px; font-size: 12px; cursor: pointer; color: var(--muted); }
+  .seg button:hover { color: var(--text); }
+  .seg button.on { background: var(--accent); color: var(--accent-ink); font-weight: 650; }
+  .floating select { background: transparent; border: 0; }
+  .floating select option { background: #1b1f26; }
+  #viewBtns { position: absolute; right: 12px; top: 12px; }
+  #viewBtns button { background: transparent; border: 0; border-radius: 7px; padding: 4px 8px; font-size: 12px; cursor: pointer; color: var(--muted); }
+  #viewBtns button:hover { color: var(--text); background: #232a35; }
+  #toast { position: absolute; left: 50%; bottom: 44px; transform: translateX(-50%) translateY(8px); background: rgba(22,26,33,.95); border: 1px solid var(--line2); border-radius: 10px; padding: 8px 14px; font-size: 12.5px; opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; max-width: 86%; text-align: center; word-break: break-word; }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #toast.err { border-color: rgba(255,125,110,.55); color: #ffc4bd; }
+
+  /* comment + chat */
+  #selinfo { font-size: 12.5px; padding: 6px 9px; border-radius: 8px; background: #111418; border: 1px solid var(--line); min-height: 30px; word-break: break-word; }
+  #selinfo .hl { color: var(--accent); font-weight: 650; }
+  textarea { width: 100%; resize: vertical; min-height: 62px; max-height: 180px; background: #111418; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-top: 8px; font-size: 13px; }
+  #send { margin-top: 8px; width: 100%; padding: 8px 10px; border-radius: 8px; border: 0; background: var(--accent); color: var(--accent-ink); font-weight: 650; cursor: pointer; }
   #send:disabled { opacity: .45; cursor: default; }
-  #chat { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; min-height: 0; }
-  .msg { max-width: 92%; padding: 7px 10px; border-radius: 10px; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
+  #err { color: var(--err); font-size: 12px; min-height: 0; margin-top: 4px; }
+  #chat { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+  .msg { max-width: 94%; padding: 7px 10px; border-radius: 10px; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
   .msg.user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 3px; }
   .msg.assistant { align-self: flex-start; background: var(--bot); border-bottom-left-radius: 3px; border: 1px solid var(--line); }
   .msg .meta { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
   .msg .chip { display: inline-block; font-size: 11px; color: #ffcf9e; background: rgba(255,154,60,.14); border: 1px solid rgba(255,154,60,.35); border-radius: 8px; padding: 0 6px; margin-bottom: 3px; }
   .empty { color: var(--muted); font-size: 13px; text-align: center; margin-top: 20px; }
-  #status { flex: none; padding: 7px 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); display: flex; gap: 10px; }
-  #status .dot { width: 8px; height: 8px; border-radius: 50%; background: #4caf6e; display: inline-block; margin-right: 4px; }
+  #status { flex: none; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
+  #status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; margin-right: 4px; }
   #status .dot.wait { background: var(--accent); }
-  #err { color: #ff7d6e; font-size: 12px; }
+  @media (max-width: 1180px) { #left { width: 240px; } #right { width: 300px; } }
 </style>
 <script type="importmap">
 {
   "imports": {
-    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    "three": "/vendor/three.module.js",
+    "three/addons/": "/vendor/addons/"
   }
 }
 </script>
@@ -59,32 +140,92 @@
 <body>
 <div id="app">
   <header>
-    <h1>ai-sculpt</h1>
+    <div class="brand">ai-<span>sculpt</span></div>
+    <span class="badge strong" id="modelBadge">модель —</span>
+    <span class="badge local" id="srcBadge">—</span>
     <span class="badge" id="revBadge">ревизия —</span>
-    <span class="badge" id="meshBadge">модель —</span>
+    <span class="badge" id="meshBadge">—</span>
     <span class="spacer"></span>
+    <button id="shotBtn" class="ghost" title="Сохранить снимок текущего вида (PNG, 1920 px)">Снимок</button>
+    <button id="saveBtn" class="primary" title="Сохранить модель в библиотеку (Ctrl+S)">Сохранить</button>
     <span class="badge" id="connBadge">подключение…</span>
   </header>
   <div id="main">
+    <aside id="left">
+      <section class="card">
+        <div class="cardhead"><h2>Модели</h2><button class="ghost" id="modelsRefresh" title="Обновить список">Обновить</button></div>
+        <div class="modellist" id="modelList"><div class="muted">загрузка…</div></div>
+        <div class="saverow">
+          <input id="saveName" type="text" placeholder="имя модели" maxlength="64" spellcheck="false" autocomplete="off">
+          <button id="saveAsBtn" class="ghost" title="Сохранить копию в models/">Сохранить как</button>
+        </div>
+        <div class="row2">
+          <button id="newBtn" class="ghost" title="Пустая модель">＋ Новая</button>
+          <button id="openPathToggle" class="ghost" title="Открыть .field по пути">Открыть путь…</button>
+        </div>
+        <div class="saverow" id="openPathRow" style="display:none">
+          <input id="openPath" type="text" placeholder="путь к файлу .field" spellcheck="false" autocomplete="off">
+          <button id="openPathBtn" class="ghost">Открыть</button>
+        </div>
+      </section>
+      <section class="card grow">
+        <div class="cardhead"><h2>Регионы и цвета</h2><span class="muted" id="regionCount"></span></div>
+        <div class="regionlist" id="regionList"></div>
+        <div class="styleeditor" id="styleEditor" style="display:none">
+          <div class="sehead">Стиль региона <b id="stName"></b></div>
+          <div class="row">
+            <input id="stColor" type="color" title="Цвет региона">
+            <span id="stHex" class="mono"></span>
+            <button id="stReset" class="ghost right" title="Вернуть цвет и материал по умолчанию">Сбросить</button>
+          </div>
+          <div id="swatches" class="swatches"></div>
+          <div class="row"><label>Шероховатость</label><input id="stRough" type="range" min="0" max="1" step="0.01"><span id="stRoughVal" class="val"></span></div>
+          <div class="row"><label>Металличность</label><input id="stMetal" type="range" min="0" max="1" step="0.01"><span id="stMetalVal" class="val"></span></div>
+        </div>
+      </section>
+    </aside>
     <div id="view">
       <div id="overlay">Загрузка модели…</div>
-      <div id="hint">ЛКМ + перетаскивание — вращение · колесо — масштаб · ПКМ — сдвиг · клик по детали — выделить</div>
+      <div id="toolbar">
+        <div class="floating seg" id="surfaceSeg">
+          <button data-surface="clay" title="Однотонная глина">Глина</button>
+          <button data-surface="colors" title="Цвета регионов">Цвета</button>
+          <button data-surface="texture" title="Текстура референса (проекция)">Текстура</button>
+        </div>
+        <div class="floating"><select id="matSel" title="Материал">
+          <option value="clay">Материал: глина</option>
+          <option value="plastic">Материал: пластик</option>
+          <option value="metal">Материал: металл</option>
+          <option value="wax">Материал: воск</option>
+          <option value="matte">Материал: матовый</option>
+        </select></div>
+        <div class="floating"><select id="lightSel" title="Освещение">
+          <option value="studio">Свет: студия</option>
+          <option value="sunset">Свет: закат</option>
+          <option value="night">Свет: ночь</option>
+          <option value="dramatic">Свет: драма</option>
+        </select></div>
+      </div>
+      <div class="floating" id="viewBtns">
+        <button data-view="front">Спереди</button>
+        <button data-view="right">Справа</button>
+        <button data-view="back">Сзади</button>
+        <button data-view="top">Сверху</button>
+        <button data-view="iso">Изо</button>
+      </div>
+      <div id="hint">ЛКМ — вращение · колесо — масштаб · ПКМ — сдвиг · клик по детали — выделить</div>
+      <div id="toast"></div>
     </div>
-    <aside id="panel">
+    <aside id="right">
       <div class="card">
-        <h2>Выделение для правки</h2>
-        <div id="selinfo">Ничего не выбрано — кликните по модели или выберите регион.</div>
+        <h2>Выделение и комментарий для агента</h2>
+        <div id="selinfo">Ничего не выбрано — кликните по детали или выберите регион слева.</div>
         <div class="row">
-          <label for="regionSel">Регион</label>
-          <select id="regionSel"><option value="0">— весь объект (body) —</option></select>
-        </div>
-        <div class="row">
-          <label for="radius">Радиус, мм</label>
+          <label for="radius">Радиус сферы, мм</label>
           <input id="radius" type="range" min="2" max="40" step="1" value="10">
-          <span id="radiusVal" style="width:28px;text-align:right">10</span>
-          <button id="clearSel" title="Снять выделение">Снять</button>
+          <span id="radiusVal" class="val">10</span>
         </div>
-        <textarea id="text" placeholder="Что изменить в выделенной части? Например: «сделай здесь зубы», «углуби рот», «вытяни конус»…"></textarea>
+        <textarea id="text" placeholder="Что изменить? Например: «сделай зубы крупнее», «покрась рога в золото»…"></textarea>
         <button id="send">Отправить агенту</button>
         <div id="err"></div>
       </div>
@@ -97,57 +238,122 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 const $ = (id) => document.getElementById(id);
-const viewEl = $('view'), overlay = $('overlay');
-const BASE = [0.72, 0.70, 0.66];
-const HL = [1.0, 0.50, 0.12];
+const viewEl = $('view'), overlayEl = $('overlay');
+
+// ---------- colour helpers ----------
+const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+function hexToLinear(hex) {
+  const n = parseInt(String(hex).replace('#', ''), 16) || 0;
+  return [srgbToLinear(((n >> 16) & 255) / 255), srgbToLinear(((n >> 8) & 255) / 255), srgbToLinear((n & 255) / 255)];
+}
+const CLAY_HEX = '#cfc2ac';
+const CLAY_LIN = hexToLinear(CLAY_HEX);
+const HL_LIN = [1.0, 0.34, 0.05];
+const SWATCHES = ['#f08a2e', '#f4aa3e', '#f4f0e4', '#fafafc', '#d64a52', '#40201f', '#6e97d8', '#7fc98d',
+  '#e178a8', '#aa8cd6', '#5bc3c8', '#b4b4be', '#3a3f4a', '#e8b84a', '#8d5524', '#14181e'];
+
+const VIEW_DIRS = {
+  front: [0, 0.03, 1], right: [1, 0.05, 0.02], back: [0, 0.03, -1],
+  top: [0, 1, 0.001], iso: [0.62, 0.42, 0.95],
+};
+
+const LIGHTING = {
+  studio: { bg: 0x17191e, exp: 1.05, hemi: [0xffffff, 0x2a2d36, 0.55], key: [0xfff4e6, 2.4, 0.55, 0.85, 0.75], fill: [0x9fb4ff, 0.45, -0.8, 0.15, 0.45], rim: [0xffffff, 0.8, -0.3, 0.45, -0.9], env: 0.85, shadow: 0.32 },
+  sunset: { bg: 0x1c1411, exp: 1.0, hemi: [0xffd9b0, 0x3a2430, 0.42], key: [0xffb070, 3.0, 0.85, 0.45, 0.35], fill: [0x6a5cff, 0.4, -0.7, 0.3, 0.5], rim: [0xff7a40, 1.2, -0.4, 0.5, -0.8], env: 0.45, shadow: 0.4 },
+  night: { bg: 0x0b0f18, exp: 1.12, hemi: [0x8fa8ff, 0x0a0c14, 0.35], key: [0x9fc0ff, 1.9, 0.5, 0.7, 0.6], fill: [0x3a2a6a, 0.5, -0.7, 0.2, 0.4], rim: [0xff5a8a, 1.5, -0.3, 0.4, -0.9], env: 0.32, shadow: 0.46 },
+  dramatic: { bg: 0x0c0c0e, exp: 0.98, hemi: [0xffffff, 0x111114, 0.14], key: [0xffffff, 3.4, 0.95, 0.35, 0.25], fill: [0x334466, 0.12, -0.6, 0.2, 0.5], rim: [0x88aaff, 1.6, -0.5, 0.55, -0.7], env: 0.25, shadow: 0.52 },
+};
+
+const MATERIALS = {
+  clay: { roughMul: 1.0, metal: -1, clearcoat: 0.0, ccRough: 0.3, sheen: 0.0, env: 1.0 },
+  matte: { roughMul: 1.0, metal: 0.0, clearcoat: 0.0, ccRough: 0.3, sheen: 0.0, env: 0.85 },
+  plastic: { roughMul: 0.55, metal: -1, clearcoat: 0.75, ccRough: 0.12, sheen: 0.0, env: 1.25 },
+  metal: { roughMul: 0.5, metal: 1.0, clearcoat: 0.0, ccRough: 0.3, sheen: 0.0, env: 1.45 },
+  wax: { roughMul: 0.9, metal: 0.0, clearcoat: 0.25, ccRough: 0.4, sheen: 0.75, env: 1.0 },
+};
 
 const state = {
-  rev: -1,
-  meta: null,
-  mesh: null,
-  geometry: null,
-  positions: null,
-  labels: null,
+  meta: null, metaKey: '', rev: -1, regionsSig: '',
+  mesh: null, viewMesh: null, geometry: null, positions: null, normals: null, labels: null,
   selection: null,
-  lastMsgId: 0,
-  pending: 0,
-  seenIds: new Set(),
+  surface: 'colors', material: 'clay', lighting: 'studio',
+  baseColor: null, rough: null, metal: null, texColor: null,
+  lastBounds: null, lightFrame: null,
+  lastMsgId: 0, pending: 0, seenIds: new Set(),
+  models: [], styleBusy: false, deleteArmed: null,
 };
 
 // ---------- three.js scene ----------
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.setSize(viewEl.clientWidth || 800, viewEl.clientHeight || 600);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
-viewEl.appendChild(renderer.domElement);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+viewEl.insertBefore(renderer.domElement, viewEl.firstChild);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x14161a);
-const camera = new THREE.PerspectiveCamera(38, 1, 0.01, 100);
-camera.position.set(0.22, 0.16, 0.28);
+scene.background = new THREE.Color(0x17191e);
+const camera = new THREE.PerspectiveCamera(36, 1, 0.01, 100);
+camera.position.set(0.24, 0.16, 0.3);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.09;
 controls.minDistance = 0.02;
-controls.maxDistance = 5;
+controls.maxDistance = 6;
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x2a2d36, 1.15));
-const key = new THREE.DirectionalLight(0xfff4e6, 1.9);
-key.position.set(0.6, 0.9, 0.8);
-scene.add(key);
-const fill = new THREE.DirectionalLight(0x9fb4ff, 0.55);
-fill.position.set(-0.8, 0.1, -0.5);
-scene.add(fill);
-const rim = new THREE.DirectionalLight(0xffffff, 0.45);
-rim.position.set(-0.2, 0.4, -0.9);
-scene.add(rim);
+const hemiLight = new THREE.HemisphereLight(0xffffff, 0x2a2d36, 0.55);
+scene.add(hemiLight);
+const keyLight = new THREE.DirectionalLight(0xfff4e6, 2.4);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.bias = -0.0004;
+keyLight.shadow.normalBias = 0.0025;
+keyLight.shadow.radius = 3;
+scene.add(keyLight);
+scene.add(keyLight.target);
+const fillLight = new THREE.DirectionalLight(0x9fb4ff, 0.45);
+scene.add(fillLight);
+const rimLight = new THREE.DirectionalLight(0xffffff, 0.8);
+scene.add(rimLight);
+
+const ground = new THREE.Mesh(new THREE.CircleGeometry(1, 64), new THREE.ShadowMaterial({ opacity: 0.3 }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
 
 const modelRoot = new THREE.Group();
-modelRoot.rotation.x = -Math.PI / 2; // model +Z (up) -> three.js +Y (up)
+modelRoot.rotation.x = -Math.PI / 2; // model +Z (up) -> three.js +Y (up), model front (-Y) -> +Z
 scene.add(modelRoot);
+
+// PBR material with per-vertex colour, roughness and metalness attributes.
+const uRoughMul = { value: 1.0 };
+const uMetalOverride = { value: -1.0 };
+const uClayMix = { value: 0.0 };
+const material = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff, roughness: 0.8, metalness: 0.0, vertexColors: true, side: THREE.FrontSide,
+});
+material.onBeforeCompile = (shader) => {
+  shader.uniforms.uRoughMul = uRoughMul;
+  shader.uniforms.uMetalOverride = uMetalOverride;
+  shader.uniforms.uClayMix = uClayMix;
+  shader.vertexShader = shader.vertexShader
+    .replace('#include <common>', '#include <common>\nattribute float aRough;\nattribute float aMetal;\nvarying float vRough;\nvarying float vMetal;')
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvRough = aRough;\nvMetal = aMetal;');
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <common>', '#include <common>\nuniform float uRoughMul;\nuniform float uMetalOverride;\nuniform float uClayMix;\nvarying float vRough;\nvarying float vMetal;')
+    .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = clamp(mix(vRough, 0.64, uClayMix) * uRoughMul, 0.04, 1.0);')
+    .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nmetalnessFactor = uMetalOverride >= 0.0 ? uMetalOverride : (uClayMix > 0.5 ? 0.0 : clamp(vMetal, 0.0, 1.0));');
+};
+material.customProgramCacheKey = () => 'sculpt-pbr-v1';
 
 function resize() {
   const w = viewEl.clientWidth, h = viewEl.clientHeight;
@@ -158,28 +364,94 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 
-function frameCamera() {
-  const box = new THREE.Box3().setFromObject(modelRoot);
-  if (box.isEmpty()) return;
-  const center = box.getCenter(new THREE.Vector3());
-  const size = box.getSize(new THREE.Vector3());
-  const radius = Math.max(size.x, size.y, size.z) * 0.5;
-  controls.target.copy(center);
-  const dist = radius / Math.sin((camera.fov * Math.PI / 180) / 2) * 1.15;
-  const dir = new THREE.Vector3(0.55, 0.45, 1).normalize();
-  camera.position.copy(center).addScaledVector(dir, dist);
-  camera.near = Math.max(radius * 0.01, 0.001);
-  camera.far = radius * 40;
+function frameDir(dir, zoom = 1.0) {
+  if (!state.lastBounds) return;
+  const c = state.lastBounds.center, s = state.lastBounds.size;
+  const radius = Math.max(s.x, s.y, s.z) * 0.5;
+  const dist = (radius / Math.sin((camera.fov * Math.PI / 180) / 2)) * 1.16 * zoom;
+  const d = new THREE.Vector3(...dir).normalize();
+  controls.target.copy(c);
+  camera.position.copy(c).addScaledVector(d, dist);
+  camera.near = Math.max(radius * 0.01, 0.002);
+  camera.far = radius * 60;
   camera.updateProjectionMatrix();
-  controls.minDistance = radius * 0.2;
+  controls.minDistance = radius * 0.25;
   controls.maxDistance = radius * 12;
   controls.update();
+}
+function setView(name) {
+  const dir = VIEW_DIRS[name] || VIEW_DIRS.iso;
+  frameDir(dir, 1.0);
 }
 
 function animate() {
   requestAnimationFrame(animate);
   controls.update();
   renderer.render(scene, camera);
+}
+
+// ---------- lights / material / surface ----------
+function applyLighting(name) {
+  const p = LIGHTING[name] || LIGHTING.studio;
+  state.lighting = name;
+  scene.background.setHex(p.bg);
+  renderer.toneMappingExposure = p.exp;
+  hemiLight.color.setHex(p.hemi[0]);
+  hemiLight.groundColor.setHex(p.hemi[1]);
+  hemiLight.intensity = p.hemi[2];
+  const f = state.lightFrame || { center: new THREE.Vector3(), radius: 0.1 };
+  const place = (light, spec) => {
+    light.color.setHex(spec[0]);
+    light.intensity = spec[1];
+    light.position.copy(f.center).add(new THREE.Vector3(spec[2], spec[3], spec[4]).normalize().multiplyScalar(Math.max(f.radius, 0.02) * 4.5));
+  };
+  place(keyLight, p.key);
+  place(fillLight, p.fill);
+  place(rimLight, p.rim);
+  keyLight.target.position.copy(f.center);
+  keyLight.target.updateMatrixWorld();
+  const sc = keyLight.shadow.camera;
+  const r = Math.max(f.radius, 0.02) * 1.35;
+  sc.left = -r; sc.right = r; sc.top = r; sc.bottom = -r;
+  sc.near = f.radius * 0.4; sc.far = f.radius * 14 + 0.1;
+  sc.updateProjectionMatrix();
+  ground.material.opacity = p.shadow;
+  material.envMapIntensity = (MATERIALS[state.material]?.env ?? 1) * p.env;
+}
+
+function applyMaterial() {
+  const m = MATERIALS[state.material] || MATERIALS.clay;
+  uRoughMul.value = m.roughMul;
+  uMetalOverride.value = m.metal;
+  material.clearcoat = m.clearcoat;
+  material.clearcoatRoughness = m.ccRough;
+  material.sheen = m.sheen;
+  material.sheenColor.setHex(m.sheen > 0 ? 0xfff1dc : 0x000000);
+  material.sheenRoughness = 0.5;
+  material.envMapIntensity = m.env * (LIGHTING[state.lighting]?.env ?? 0.85);
+  material.needsUpdate = true;
+}
+
+function setSurface(mode) {
+  state.surface = mode;
+  uClayMix.value = mode === 'clay' ? 1.0 : 0.0;
+  for (const b of $('surfaceSeg').querySelectorAll('button')) b.classList.toggle('on', b.dataset.surface === mode);
+  if (mode === 'texture' && !state.texColor) {
+    rebuildTexture().then(() => { rebuildBase(); applyColors(); updateToolbarHints(); });
+  } else {
+    rebuildBase();
+    applyColors();
+  }
+  updateToolbarHints();
+}
+
+function updateToolbarHints() {
+  const btn = $('surfaceSeg').querySelector('button[data-surface="texture"]');
+  if (!btn) return;
+  if (state.surface === 'texture' && state.meta) {
+    const hasRef = state.texColor && state.refs && state.refs.length > 0;
+    btn.title = hasRef ? 'Текстура референса (проекция)' : 'У этой модели нет референса — показаны цвета регионов';
+  }
 }
 
 // ---------- model loading ----------
@@ -191,93 +463,250 @@ function disposeMesh() {
     state.mesh.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
     state.mesh = null;
     state.geometry = null;
+    state.viewMesh = null;
   }
 }
 
 async function loadModel() {
-  const rev = state.rev;
-  const resp = await fetch(`/api/mesh.glb?v=${rev}`, { cache: 'no-store' });
+  const key = state.metaKey;
+  let resp;
+  try {
+    resp = await fetch(`/api/mesh.glb?v=${encodeURIComponent(key)}`, { cache: 'no-store' });
+  } catch (e) { return; }
   if (resp.status === 204) {
     disposeMesh();
     state.labels = null;
-    overlay.style.display = '';
-    overlay.textContent = 'Модель пуста — начните с агентом (add_primitive).';
+    state.lastBounds = null;
+    overlayEl.style.display = '';
+    overlayEl.textContent = 'Модель пуста — откройте модель из библиотеки слева или попросите агента добавить геометрию.';
     $('meshBadge').textContent = 'пусто';
+    rebuildBase();
     return;
   }
-  if (!resp.ok) throw new Error(`mesh: HTTP ${resp.status}`);
+  if (!resp.ok) return;
   const buf = await resp.arrayBuffer();
-  const labResp = await fetch(`/api/labels.bin?v=${rev}`, { cache: 'no-store' });
-  const labBuf = await labResp.arrayBuffer();
-  const labels = new Uint16Array(labBuf);
-
+  let labels = new Uint16Array(0);
+  try {
+    const labResp = await fetch(`/api/labels.bin?v=${encodeURIComponent(key)}`, { cache: 'no-store' });
+    if (labResp.ok) labels = new Uint16Array(await labResp.arrayBuffer());
+  } catch (e) { /* labels optional */ }
   loader.parse(buf, '', (gltf) => {
-    if (rev !== state.rev) return; // a newer revision arrived while parsing
+    if (key !== state.metaKey) return; // a newer revision arrived while parsing
     disposeMesh();
-    const root = gltf.scene;
     let found = null;
-    root.traverse((o) => { if (o.isMesh && !found) found = o; });
-    if (!found) { overlay.style.display = ''; overlay.textContent = 'В файле модели нет меша'; return; }
+    gltf.scene.traverse((o) => { if (o.isMesh && !found) found = o; });
+    if (!found) { overlayEl.style.display = ''; overlayEl.textContent = 'В файле модели нет меша'; return; }
     const geom = found.geometry;
     const pos = geom.attributes.position;
+    const n = pos.count;
     state.positions = pos.array;
-    state.labels = labels.length === pos.count ? labels : null;
-    if (state.labels) geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(pos.count * 3), 3));
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xffffff, roughness: 0.78, metalness: 0.04,
-      vertexColors: !!state.labels, side: THREE.FrontSide,
-    });
-    found.material = mat;
+    state.normals = geom.attributes.normal ? geom.attributes.normal.array : null;
+    state.labels = labels.length === n ? labels : null;
+    geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+    geom.setAttribute('aRough', new THREE.BufferAttribute(new Float32Array(n), 1));
+    geom.setAttribute('aMetal', new THREE.BufferAttribute(new Float32Array(n), 1));
+    found.material = material;
+    found.castShadow = true;
+    found.receiveShadow = true;
     found.frustumCulled = false;
-    modelRoot.add(root);
-    state.mesh = root;
+    modelRoot.add(gltf.scene);
+    state.mesh = gltf.scene;
     state.geometry = geom;
-    state.mesh.traverse((o) => { if (o.isMesh) state.viewMesh = o; });
-    overlay.style.display = 'none';
-    const tris = geom.index ? geom.index.count / 3 : pos.count / 3;
-    $('meshBadge').textContent = `${(pos.count / 1000).toFixed(0)}k вершин · ${(tris / 1000).toFixed(0)}k тр.`;
+    state.viewMesh = found;
+    state.texColor = null;
+    overlayEl.style.display = 'none';
+    const tris = geom.index ? geom.index.count / 3 : n / 3;
+    $('meshBadge').textContent = `${(n / 1000).toFixed(0)}k вершин · ${(tris / 1000).toFixed(0)}k тр.`;
+    // Frame the camera only when the model really changed (not on colour edits).
+    const box = new THREE.Box3().setFromObject(modelRoot);
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    let reframe = !state.lastBounds;
+    if (state.lastBounds) {
+      const c0 = state.lastBounds.center, s0 = state.lastBounds.size;
+      const r = Math.max(size.x, size.y, size.z, 1e-4);
+      if (center.distanceTo(c0) > 0.09 * r || Math.abs(size.length() - s0.length()) > 0.1 * Math.max(s0.length(), 1e-4)) reframe = true;
+    }
+    state.lastBounds = { center, size };
+    fitLights(center, size);
+    if (reframe) frameDir(VIEW_DIRS.iso, 1.0);
     if (state.selection && state.selection.kind === 'region' && state.meta &&
         !state.meta.regions.some((r) => r.name === state.selection.region)) {
       setSelection(null);
     }
+    rebuildBase();
     applyColors();
-    frameCamera();
+    if (state.surface === 'texture') {
+      rebuildTexture().then(() => { rebuildBase(); applyColors(); updateToolbarHints(); });
+    }
+    renderRegions();
   }, (e) => {
-    overlay.style.display = '';
-    overlay.textContent = 'Не удалось разобрать GLB: ' + e;
+    overlayEl.style.display = '';
+    overlayEl.textContent = 'Не удалось разобрать GLB: ' + e;
   });
 }
 
-// ---------- selection ----------
+function fitLights(center, size) {
+  const radius = Math.max(size.x, size.y, size.z, 1e-3) * 0.5;
+  state.lightFrame = { center: center.clone(), radius };
+  ground.position.set(center.x, center.y - size.y * 0.5 - radius * 0.004, center.z);
+  const gr = Math.max(size.x, size.z) * 2.8 + radius * 0.6;
+  ground.scale.set(gr, gr, 1);
+  applyLighting(state.lighting);
+}
+
+// ---------- region colours ----------
+function regionStyleMap() {
+  const styles = new Map();
+  if (state.meta) for (const r of state.meta.regions) styles.set(r.id, r.style);
+  const body = styles.get(0) || { color: '#f08a2e', roughness: 0.6, metalness: 0 };
+  return { styles, body };
+}
+
+async function rebuildTexture() {
+  if (!state.meta || !state.labels || !state.positions) return;
+  let refs = [];
+  try { refs = (await (await fetch('/api/refs', { cache: 'no-store' })).json()).refs || []; } catch (e) { refs = []; }
+  state.refs = refs;
+  const { styles, body } = regionStyleMap();
+  const n = state.labels.length;
+  const out = new Float32Array(n * 3);
+  const linCache = new Map();
+  const linOf = (id) => {
+    if (!linCache.has(id)) linCache.set(id, hexToLinear((styles.get(id) || body).color));
+    return linCache.get(id);
+  };
+  for (let i = 0; i < n; i++) {
+    const c = linOf(state.labels[i]);
+    out[i * 3] = c[0]; out[i * 3 + 1] = c[1]; out[i * 3 + 2] = c[2];
+  }
+  state.texColor = out;
+  const ref = refs.find((r) => r.has_image && r.view === 'front') || refs.find((r) => r.has_image);
+  if (!ref) return;
+  const loadImg = async (url) => {
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      return img.naturalWidth ? img : null;
+    } catch (e) { return null; }
+  };
+  const [img, msk] = await Promise.all([
+    loadImg(`/api/ref/image?view=${encodeURIComponent(ref.view)}`),
+    loadImg(`/api/ref/mask?view=${encodeURIComponent(ref.view)}`),
+  ]);
+  if (!img) return;
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0);
+  let px;
+  try { px = ctx.getImageData(0, 0, w, h).data; } catch (e) { return; }
+  let maskData = null;
+  if (msk && msk.naturalWidth === w && msk.naturalHeight === h) {
+    const mc = document.createElement('canvas'); mc.width = w; mc.height = h;
+    const mg = mc.getContext('2d', { willReadFrequently: true });
+    mg.drawImage(msk, 0, 0);
+    try { maskData = mg.getImageData(0, 0, w, h).data; } catch (e) { maskData = null; }
+  }
+  const wr = ref.world_rect_mm, o = wr.origin, u = wr.u_mm, v = wr.v_mm;
+  const uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2] || 1;
+  const vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] || 1;
+  // plane normal = u x v; the reference camera sits on the -normal side, so a
+  // surface faces it when vertex normal . normal < 0.
+  const nx = u[1] * v[2] - u[2] * v[1], ny = u[2] * v[0] - u[0] * v[2], nz = u[0] * v[1] - u[1] * v[0];
+  const nl = Math.hypot(nx, ny, nz) || 1;
+  const pos = state.positions, nrm = state.normals;
+  const s2l = (c) => srgbToLinear(c / 255);
+  for (let i = 0; i < n; i++) {
+    if (nrm) {
+      const d = (nrm[i * 3] * nx + nrm[i * 3 + 1] * ny + nrm[i * 3 + 2] * nz) / nl;
+      if (d > -0.06) continue; // faces away from the reference camera
+    }
+    const x = pos[i * 3] * 1000 - o[0], y = pos[i * 3 + 1] * 1000 - o[1], z = pos[i * 3 + 2] * 1000 - o[2];
+    const pu = (x * u[0] + y * u[1] + z * u[2]) / uu;
+    const pv = (x * v[0] + y * v[1] + z * v[2]) / vv;
+    if (pu < 0 || pu >= 1 || pv < 0 || pv >= 1) continue;
+    const ix = Math.min(w - 1, Math.max(0, Math.floor(pu * w)));
+    const iy = Math.min(h - 1, Math.max(0, Math.floor(pv * h)));
+    const pi = (iy * w + ix) * 4;
+    if (maskData && maskData[pi] < 100) continue; // outside the reference silhouette
+    const r = px[pi], g = px[pi + 1], b = px[pi + 2];
+    if (r > 236 && g > 236 && b > 236) continue; // plain background pixel
+    out[i * 3] = s2l(r); out[i * 3 + 1] = s2l(g); out[i * 3 + 2] = s2l(b);
+  }
+}
+
+function rebuildBase() {
+  const n = state.labels ? state.labels.length : 0;
+  if (!n || !state.meta) return;
+  state.baseColor = new Float32Array(n * 3);
+  state.rough = new Float32Array(n);
+  state.metal = new Float32Array(n);
+  const { styles, body } = regionStyleMap();
+  const linCache = new Map();
+  const linOf = (id) => {
+    if (!linCache.has(id)) linCache.set(id, hexToLinear((styles.get(id) || body).color));
+    return linCache.get(id);
+  };
+  const useTex = state.surface === 'texture' && state.texColor && state.texColor.length === n * 3;
+  const labels = state.labels;
+  for (let i = 0; i < n; i++) {
+    const id = labels[i];
+    if (useTex) {
+      state.baseColor[i * 3] = state.texColor[i * 3];
+      state.baseColor[i * 3 + 1] = state.texColor[i * 3 + 1];
+      state.baseColor[i * 3 + 2] = state.texColor[i * 3 + 2];
+    } else {
+      const c = linOf(id);
+      state.baseColor[i * 3] = c[0]; state.baseColor[i * 3 + 1] = c[1]; state.baseColor[i * 3 + 2] = c[2];
+    }
+    const st = styles.get(id) || body;
+    state.rough[i] = st.roughness;
+    state.metal[i] = st.metalness;
+  }
+}
+
 function applyColors() {
-  if (!state.geometry || !state.labels) return;
-  const pos = state.positions, labels = state.labels, n = labels.length;
-  const attr = state.geometry.attributes.color;
-  if (!attr) return;
-  const col = attr.array;
+  if (!state.geometry || !state.labels || !state.baseColor) return;
+  const n = state.labels.length;
+  const col = state.geometry.attributes.color.array;
+  const rr = state.geometry.attributes.aRough.array;
+  const mm = state.geometry.attributes.aMetal.array;
   const sel = state.selection;
+  const clay = state.surface === 'clay';
   const r2 = sel && sel.kind === 'sphere' ? sel.radius_mm * sel.radius_mm : 0;
   const px = sel && sel.kind === 'sphere' ? sel.point_mm[0] : 0;
   const py = sel && sel.kind === 'sphere' ? sel.point_mm[1] : 0;
   const pz = sel && sel.kind === 'sphere' ? sel.point_mm[2] : 0;
+  const pos = state.positions;
   for (let i = 0; i < n; i++) {
+    let r, g, b;
+    if (clay) { r = CLAY_LIN[0]; g = CLAY_LIN[1]; b = CLAY_LIN[2]; }
+    else { r = state.baseColor[i * 3]; g = state.baseColor[i * 3 + 1]; b = state.baseColor[i * 3 + 2]; }
     let h = false;
     if (sel) {
-      if (sel.kind === 'region') h = labels[i] === sel.region_id;
+      if (sel.kind === 'region') h = state.labels[i] === sel.region_id;
       else {
         const dx = pos[i * 3] * 1000 - px, dy = pos[i * 3 + 1] * 1000 - py, dz = pos[i * 3 + 2] * 1000 - pz;
         h = dx * dx + dy * dy + dz * dz <= r2;
       }
     }
-    const c = h ? HL : BASE;
-    col[i * 3] = c[0]; col[i * 3 + 1] = c[1]; col[i * 3 + 2] = c[2];
     if (h) {
-      col[i * 3] = Math.max(c[0], BASE[0]);
+      r = r * 0.26 + HL_LIN[0] * 0.74;
+      g = g * 0.26 + HL_LIN[1] * 0.74;
+      b = b * 0.26 + HL_LIN[2] * 0.74;
     }
+    col[i * 3] = r; col[i * 3 + 1] = g; col[i * 3 + 2] = b;
+    rr[i] = state.rough[i];
+    mm[i] = state.metal[i];
   }
-  attr.needsUpdate = true;
+  state.geometry.attributes.color.needsUpdate = true;
+  state.geometry.attributes.aRough.needsUpdate = true;
+  state.geometry.attributes.aMetal.needsUpdate = true;
 }
 
+// ---------- selection ----------
 function describeSelection(sel) {
   if (!sel) return '';
   if (sel.kind === 'region') return `регион «${sel.region}»`;
@@ -289,15 +718,15 @@ function renderSelectionInfo() {
   const el = $('selinfo');
   const sel = state.selection;
   if (!sel) {
-    el.innerHTML = 'Ничего не выбрано — кликните по модели или выберите регион.';
-    $('regionSel').value = '0';
+    el.innerHTML = 'Ничего не выбрано — кликните по детали или выберите регион слева.';
   } else {
     const extra = sel.kind === 'region'
       ? ` <span style="color:var(--muted)">(id ${sel.region_id})</span>`
       : ` <span style="color:var(--muted)">@ (${sel.point_mm.map((v) => v.toFixed(1)).join(', ')})</span>`;
     el.innerHTML = `Выбрано: <span class="hl">${sel.kind === 'region' ? sel.region : 'сфера'}</span>${extra}`;
-    $('regionSel').value = sel.kind === 'region' ? String(sel.region_id) : '0';
   }
+  updateStyleEditor();
+  updateRegionSelection();
   applyColors();
 }
 
@@ -306,7 +735,6 @@ function setSelection(sel) {
   renderSelectionInfo();
 }
 
-// click picking (ignore drags)
 let downX = 0, downY = 0, downT = 0;
 const raycaster = new THREE.Raycaster();
 renderer.domElement.addEventListener('pointerdown', (e) => {
@@ -336,17 +764,10 @@ renderer.domElement.addEventListener('pointerup', async (e) => {
       setSelection({ kind: 'sphere', region: 'body', point_mm: p.map((v) => Math.round(v * 100) / 100), radius_mm: radius });
     }
   } catch (err) {
-    showError('Не удалось определить деталь: ' + err);
+    toast('Не удалось определить деталь: ' + err, true);
   }
 });
 
-$('regionSel').addEventListener('change', () => {
-  const id = Number($('regionSel').value);
-  if (!id || !state.meta) { setSelection(null); return; }
-  const r = state.meta.regions.find((x) => x.id === id);
-  if (r) setSelection({ kind: 'region', region: r.name, region_id: id });
-});
-$('clearSel').addEventListener('click', () => setSelection(null));
 $('radius').addEventListener('input', () => {
   const v = Number($('radius').value);
   $('radiusVal').textContent = String(v);
@@ -357,41 +778,356 @@ $('radius').addEventListener('input', () => {
   }
 });
 
-// ---------- meta + regions ----------
-function updateRegions(meta) {
-  const sel = $('regionSel');
-  const cur = sel.value;
-  sel.innerHTML = '<option value="0">— весь объект (body) —</option>';
+// ---------- region list + style editor ----------
+function renderRegions() {
+  const meta = state.meta;
+  if (!meta) return;
+  const sig = meta.regions.map((r) => `${r.id}:${r.name}:${r.style.color}:${r.style.roughness}:${r.style.metalness}:${r.style.explicit ? 1 : 0}:${r.locked ? 1 : 0}`).join('|');
+  if (sig === state.regionsSig) { updateRegionSelection(); return; }
+  state.regionsSig = sig;
+  const list = $('regionList');
+  list.innerHTML = '';
   for (const r of meta.regions) {
-    if (r.id === 0) continue;
-    const o = document.createElement('option');
-    o.value = String(r.id);
-    o.textContent = r.name + (r.locked ? ' 🔒' : '');
-    sel.appendChild(o);
+    const row = document.createElement('div');
+    row.className = 'rrow';
+    row.dataset.id = String(r.id);
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.style.background = r.style.color;
+    const nm = document.createElement('span');
+    nm.className = 'rname';
+    nm.textContent = r.name;
+    const tag = document.createElement('span');
+    tag.className = 'rtag';
+    tag.textContent = r.id === 0 ? 'основа' : (r.style.explicit ? 'свой стиль' : 'авто');
+    row.append(dot, nm, tag);
+    if (r.locked) {
+      const lk = document.createElement('span');
+      lk.className = 'lock';
+      lk.textContent = '🔒';
+      row.appendChild(lk);
+    }
+    row.addEventListener('click', () => {
+      if (state.selection && state.selection.kind === 'region' && state.selection.region_id === r.id) {
+        setSelection(null);
+      } else {
+        setSelection({ kind: 'region', region: r.name, region_id: r.id });
+      }
+    });
+    list.appendChild(row);
   }
-  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
-  $('revBadge').textContent = `ревизия ${meta.rev}`;
+  $('regionCount').textContent = `${meta.regions.length} шт.`;
+  updateRegionSelection();
+  updateStyleEditor();
 }
 
+function updateRegionSelection() {
+  const sel = state.selection;
+  for (const row of $('regionList').querySelectorAll('.rrow')) {
+    row.classList.toggle('sel', !!sel && sel.kind === 'region' && Number(row.dataset.id) === sel.region_id);
+  }
+}
+
+function selectedRegion() {
+  const sel = state.selection;
+  if (!sel || sel.kind !== 'region' || !state.meta) return null;
+  return state.meta.regions.find((r) => r.id === sel.region_id) || null;
+}
+
+function updateStyleEditor() {
+  const ed = $('styleEditor');
+  const r = selectedRegion();
+  if (!r) { ed.style.display = 'none'; return; }
+  ed.style.display = '';
+  $('stName').textContent = r.name;
+  $('stColor').value = r.style.color;
+  $('stHex').textContent = r.style.color;
+  $('stRough').value = String(r.style.roughness);
+  $('stMetal').value = String(r.style.metalness);
+  $('stRoughVal').textContent = Number(r.style.roughness).toFixed(2);
+  $('stMetalVal').textContent = Number(r.style.metalness).toFixed(2);
+  for (const el of ed.querySelectorAll('input,button')) el.disabled = state.styleBusy;
+}
+
+async function applyStyle(patch) {
+  const r = selectedRegion();
+  if (!r || state.styleBusy) return;
+  state.styleBusy = true;
+  updateStyleEditor();
+  try {
+    const res = await api('/api/style', { region: r.name, ...patch });
+    if (!res.ok) throw new Error(res.error || 'server error');
+    await refreshMeta();
+    toast(`Стиль «${r.name}»: ${res.style.color}`);
+  } catch (e) {
+    toast('Не удалось изменить стиль: ' + (e.message || e), true);
+  } finally {
+    state.styleBusy = false;
+    updateStyleEditor();
+  }
+}
+
+const sw = $('swatches');
+for (const hex of SWATCHES) {
+  const b = document.createElement('button');
+  b.className = 'swatch';
+  b.style.background = hex;
+  b.title = hex;
+  b.addEventListener('click', () => { if (selectedRegion()) applyStyle({ color: hex }); });
+  sw.appendChild(b);
+}
+$('stColor').addEventListener('change', () => { if (selectedRegion()) applyStyle({ color: $('stColor').value }); });
+$('stRough').addEventListener('change', () => { if (selectedRegion()) applyStyle({ roughness: Number($('stRough').value) }); });
+$('stMetal').addEventListener('change', () => { if (selectedRegion()) applyStyle({ metalness: Number($('stMetal').value) }); });
+$('stRough').addEventListener('input', () => { $('stRoughVal').textContent = Number($('stRough').value).toFixed(2); });
+$('stMetal').addEventListener('input', () => { $('stMetalVal').textContent = Number($('stMetal').value).toFixed(2); });
+$('stReset').addEventListener('click', () => { if (selectedRegion()) applyStyle({ reset: true }); });
+
+// ---------- HTTP helpers ----------
+async function api(path, body) {
+  const resp = await fetch(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+  });
+  return resp.json();
+}
+
+let toastTimer = 0;
+function toast(text, isErr = false) {
+  const el = $('toast');
+  el.textContent = text;
+  el.className = 'show' + (isErr ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = ''; }, isErr ? 5200 : 3600);
+}
+
+// ---------- header / meta ----------
+function updateHeader() {
+  const m = state.meta;
+  if (!m) return;
+  $('revBadge').textContent = `ревизия ${m.rev}`;
+  const src = $('srcBadge');
+  if (m.published) {
+    $('modelBadge').textContent = 'модель агента';
+    src.textContent = 'от агента';
+    src.className = 'badge agent';
+  } else {
+    $('modelBadge').textContent = m.local_model ? m.local_model.name : 'новая модель';
+    src.textContent = 'локально';
+    src.className = 'badge local';
+  }
+  if (m.local_model && !$('saveName').value.trim()) $('saveName').value = m.local_model.name;
+}
+
+let metaBusy = false;
 async function refreshMeta() {
+  if (metaBusy) return;
+  metaBusy = true;
   try {
     const meta = await (await fetch('/api/meta', { cache: 'no-store' })).json();
+    const prevKey = state.metaKey;
     state.meta = meta;
-    updateRegions(meta);
+    const key = `${meta.source}|${meta.stamp}|${meta.rev}`;
+    state.metaKey = key;
+    state.rev = meta.rev;
     if (typeof meta.chat?.pending === 'number') state.pending = meta.chat.pending;
+    updateHeader();
+    renderRegions();
     updateStatus();
-    if (meta.rev !== state.rev) {
-      state.rev = meta.rev;
+    $('connBadge').textContent = 'онлайн';
+    if (key !== prevKey) {
       $('connBadge').textContent = 'обновление…';
       await loadModel();
       $('connBadge').textContent = 'онлайн';
-    } else {
-      $('connBadge').textContent = 'онлайн';
     }
   } catch (e) {
-    $('connBadge').textContent = 'нет связи с сервером';
+    $('connBadge').textContent = 'нет связи';
+  } finally {
+    metaBusy = false;
   }
 }
+
+// ---------- model library ----------
+function fmtDate(ms) {
+  const d = new Date(ms);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function refreshModels() {
+  try {
+    const r = await (await fetch('/api/models', { cache: 'no-store' })).json();
+    state.models = r.models || [];
+    renderModels(r.library_dir);
+  } catch (e) { /* keep previous list */ }
+}
+
+function renderModels(libraryDir) {
+  const el = $('modelList');
+  el.innerHTML = '';
+  if (!state.models.length) {
+    const d = document.createElement('div');
+    d.className = 'muted';
+    d.textContent = 'Библиотека пуста — сохраните модель или скопируйте .field в ' + (libraryDir || 'out/models');
+    el.appendChild(d);
+    return;
+  }
+  for (const m of state.models) {
+    const card = document.createElement('div');
+    card.className = 'mcard' + (m.current ? ' current' : '');
+    card.dataset.id = m.id;
+    const thumb = document.createElement('div');
+    thumb.className = 'thumb';
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.alt = '';
+    img.src = m.preview;
+    img.addEventListener('error', () => { img.style.display = 'none'; });
+    thumb.appendChild(img);
+    const info = document.createElement('div');
+    info.className = 'minfo';
+    const nm = document.createElement('div');
+    nm.className = 'mname';
+    nm.textContent = m.name;
+    const tag = document.createElement('span');
+    tag.className = 'mtag';
+    tag.textContent = m.dir;
+    nm.appendChild(tag);
+    const mt = document.createElement('div');
+    mt.className = 'mmeta';
+    mt.textContent = `${m.size_kb >= 1024 ? (m.size_kb / 1024).toFixed(1) + ' МБ' : m.size_kb.toFixed(0) + ' КБ'} · ${fmtDate(m.modified_ms)}${m.current ? ' · открыта' : ''}`;
+    info.append(nm, mt);
+    const acts = document.createElement('div');
+    acts.className = 'macts';
+    const openB = document.createElement('button');
+    openB.className = 'ghost';
+    openB.textContent = 'Открыть';
+    openB.addEventListener('click', (ev) => { ev.stopPropagation(); openModel(m.id); });
+    acts.appendChild(openB);
+    if (m.removable) {
+      const delB = document.createElement('button');
+      delB.className = 'ghost danger';
+      delB.textContent = 'Удалить';
+      delB.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (state.deleteArmed === m.id) { state.deleteArmed = null; deleteModel(m.id); }
+        else { state.deleteArmed = m.id; delB.textContent = 'Точно?'; setTimeout(() => { if (state.deleteArmed === m.id) { state.deleteArmed = null; } refreshModels(); }, 2600); }
+      });
+      acts.appendChild(delB);
+    }
+    info.appendChild(acts);
+    card.append(thumb, info);
+    card.addEventListener('click', () => openModel(m.id));
+    el.appendChild(card);
+  }
+}
+
+async function openModel(id) {
+  const res = await api('/api/models/open', { id });
+  if (!res.ok) { toast('Не удалось открыть: ' + (res.error || '?'), true); return; }
+  $('saveName').value = res.name || '';
+  await refreshMeta();
+  await refreshModels();
+  toast(`Открыта модель «${res.name}»${res.refs ? ' · референсов: ' + res.refs : ''}`);
+}
+
+async function deleteModel(id) {
+  const res = await api('/api/models/delete', { id });
+  if (!res.ok) {
+    toast('Не удалось удалить: ' + (res.error || '?'), true);
+    await refreshModels();
+    return;
+  }
+  await refreshModels();
+  toast(`Модель «${res.name}» удалена`);
+}
+
+async function saveCurrent(name) {
+  const clean = (name || '').trim();
+  if (!clean) {
+    toast('Введите имя модели в поле слева и нажмите «Сохранить как»', true);
+    $('saveName').focus();
+    return;
+  }
+  const res = await api('/api/models/save', { name: clean });
+  if (!res.ok) { toast('Не удалось сохранить: ' + (res.error || '?'), true); return; }
+  $('saveName').value = res.name;
+  await refreshMeta();
+  await refreshModels();
+  toast(`Сохранено: ${res.path}`);
+}
+
+$('saveAsBtn').addEventListener('click', () => saveCurrent($('saveName').value));
+$('saveBtn').addEventListener('click', () => {
+  const m = state.meta;
+  if (m && !m.published && m.local_model) saveCurrent(m.local_model.name);
+  else if ($('saveName').value.trim()) saveCurrent($('saveName').value);
+  else { $('saveName').focus(); toast('Введите имя модели и нажмите Enter'); }
+});
+$('saveName').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveCurrent($('saveName').value); });
+$('modelsRefresh').addEventListener('click', refreshModels);
+$('newBtn').addEventListener('click', async () => {
+  const res = await api('/api/models/new', { cell_mm: 0.5 });
+  if (!res.ok) { toast('Не удалось создать модель: ' + (res.error || '?'), true); return; }
+  $('saveName').value = '';
+  $('saveName').placeholder = 'имя новой модели';
+  await refreshMeta();
+  await refreshModels();
+  toast('Новая пустая модель (шаг 0.5 мм)');
+});
+$('openPathToggle').addEventListener('click', () => {
+  const row = $('openPathRow');
+  row.style.display = row.style.display === 'none' ? '' : 'none';
+  if (row.style.display === '') $('openPath').focus();
+});
+$('openPathBtn').addEventListener('click', () => {
+  const p = $('openPath').value.trim();
+  if (p) openModel(p.replace(/\\/g, '/'));
+});
+$('openPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('openPathBtn').click(); });
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); $('saveBtn').click(); }
+});
+
+// ---------- toolbar actions ----------
+for (const b of $('surfaceSeg').querySelectorAll('button')) {
+  b.addEventListener('click', () => setSurface(b.dataset.surface));
+}
+$('matSel').addEventListener('change', () => { state.material = $('matSel').value; applyMaterial(); });
+$('lightSel').addEventListener('change', () => { applyLighting($('lightSel').value); });
+for (const b of $('viewBtns').querySelectorAll('button')) {
+  b.addEventListener('click', () => setView(b.dataset.view));
+}
+
+async function takeShot() {
+  if (!state.mesh) { toast('Модель не загружена', true); return; }
+  const btn = $('shotBtn');
+  btn.disabled = true;
+  try {
+    const w = renderer.domElement.clientWidth || 1200, h = renderer.domElement.clientHeight || 800;
+    const aspect = w / h;
+    const oldPR = renderer.getPixelRatio();
+    const W = 1920, H = Math.round(W / aspect);
+    renderer.setPixelRatio(1);
+    renderer.setSize(W, H, false);
+    camera.aspect = aspect;
+    camera.updateProjectionMatrix();
+    renderer.render(scene, camera);
+    const blob = await new Promise((resolve) => renderer.domElement.toBlob(resolve, 'image/png'));
+    renderer.setPixelRatio(oldPR);
+    resize();
+    renderer.render(scene, camera);
+    if (!blob) throw new Error('canvas.toBlob вернул пусто');
+    const buf = await blob.arrayBuffer();
+    const res = await fetch('/api/render', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: buf }).then((r) => r.json());
+    if (!res.ok) throw new Error(res.error || 'ошибка сервера');
+    toast(`Снимок сохранён: ${res.path} (${(res.bytes / 1024).toFixed(0)} КБ)`);
+  } catch (e) {
+    toast('Не удалось сделать снимок: ' + (e.message || e), true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$('shotBtn').addEventListener('click', takeShot);
 
 // ---------- chat ----------
 function fmtTime(ms) {
@@ -452,16 +1188,14 @@ $('send').addEventListener('click', async () => {
   if (state.selection) payload.selection = state.selection;
   $('send').disabled = true;
   try {
-    const r = await (await fetch('/api/messages', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-    })).json();
+    const r = await api('/api/messages', payload);
     if (!r.ok) throw new Error(r.error || 'server error');
     addMessage(r.message);
     $('text').value = '';
     showError('');
     await pollMessages();
   } catch (e) {
-    showError('Не удалось отправить: ' + e.message);
+    showError('Не удалось отправить: ' + (e.message || e));
   } finally {
     $('send').disabled = false;
   }
@@ -476,10 +1210,15 @@ $('text').addEventListener('keydown', (e) => {
   resize();
   animate();
   window.__uiState = state; // diagnostics
+  applyMaterial();
+  applyLighting(state.lighting);
+  setSurface(state.surface);
   await refreshMeta();
+  await refreshModels();
   await pollMessages();
-  setInterval(refreshMeta, 2000);
+  setInterval(refreshMeta, 1500);
   setInterval(pollMessages, 1200);
+  setInterval(refreshModels, 12000);
 })();
 </script>
 </body>

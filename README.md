@@ -34,7 +34,8 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 - **Референсы**: `ref_add` (PNG/JPEG, world_rect, извлечение силуэта + RGB для textured-рендера), `ref_shading` (светотень как подсказка глубины/формы: контраст, градиент, направление роста яркости и сетка яркости 0–9 по силуэту, региону или пиксельному bbox), `ref_landmarks` (обычные и региональные: `region`, `anchor: centroid|extreme`, `dir`), `landmark_error` (3D-цель по двум видам; для региональных — от якоря региона до луча/цели), `silhouette` (IoU / chamfer / PNG), `ref_add_mask` (маска фичи), `region_mask` (IoU/chamfer проекции региона против маски фичи, PNG + overlay), `fit_to_reference` (морфы + контур, `iou_before/after`).
 - **Рендер**: clay, curvature (средняя кривизна), textured (цвета референса проецируются на поверхность: камера-маппинг из вида референса, вне силуэта референса — clay), deviation (наложение силуэта на референс); ортографические виды. `ref_add` хранит RGB-пиксели референса для textured-режима.
 - **Экспорт**: STL, OBJ, GLB (glTF 2.0, метры), `.field`-снапшот поля.
-- **Интерфейсы**: MCP-сервер (stdio, JSON-RPC 2.0, 38 инструментов), локальный веб-интерфейс (3D-просмотр, выделение детали, комментарий агенту), CLI, лончер `ai-sculpt-gui`, [SKILL.md](SKILL.md) для агента.
+- **Интерфейсы**: MCP-сервер (stdio, JSON-RPC 2.0, 42 инструмента), десктоп-студия `ai-sculpt-gui` (нативное окно WebView2: 3D с цветами, материалами, светом и текстурой референса, библиотека моделей, редактор цветов регионов, чат с агентом), тот же UI в браузере (`sculpt mcp --ui-port`, `sculpt ui`), CLI, [SKILL.md](SKILL.md) для агента.
+- **Цвета, материалы, библиотека**: стиль региона (sRGB-цвет, шероховатость, металличность) хранится в `.field`; по умолчанию — палитра по имени региона (зубы — слоновая кость, язык — красный, рога/лучи — золото, тело — оранжевый); библиотека моделей `<out>/models/*.field` (список с превью, открыть/сохранить/удалить, `list_models`/`load_model`/`save_model`).
 
 | curvature (`render mode:"curvature"`) | slice (`slice want:"png"`) |
 |---|---|
@@ -44,7 +45,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 ```bash
 cargo build --release          # бинарь target/release/sculpt
-cargo test --release           # 81 тест
+cargo test --release           # 86 тестов
 ```
 
 Нужен Rust с edition 2024 (проверено на 1.100).
@@ -83,21 +84,26 @@ sculpt export model.field model.stl      # .stl / .obj / .glb / .field
 
 Снапшот `.field` — бинарный файл поля; отсутствующий файл означает пустой документ.
 
-## Веб-интерфейс: 3D-просмотр, выделение и чат с агентом
+## Десктоп-студия и веб-интерфейс
 
-Локальная веб-страница (один HTML, three.js с CDN, без сборки) показывает модель в 3D, даёт выделить деталь и оставить к ней комментарий для ИИ-агента:
-
-- **Просмотр**: орбита/зум/панорама; регионы подсвечиваются по клику (метка региона на вершину меша из `/api/labels.bin`), регион можно выбрать и из списка; клик по телу (`body`) выделяет сферу радиуса R вокруг точки. Модель сама перезагружается при смене ревизии.
-- **Комментарий**: текст + выделение (`{kind:"region", region, region_id}` или `{kind:"sphere", point_mm, radius_mm}`) уходят сообщением в общий инбокс `<out>/ui_inbox.json`; чат показывает сообщения пользователя и ответы агента.
-- **Мост к агенту (MCP)**: инструменты `ui_messages` (непрочитанные комментарии с выделением) и `ui_reply` (ответ в чат). Любой MCP-клиент (OpenCode и др.) видит их в `tools/list`; агент правит модель обычными инструментами (`selector: {"region": …}` или `{"sphere": …}`), UI показывает новую ревизию.
+`ai-sculpt-gui` — отдельное окно приложения (WebView2, без браузера): 3D-вьюер, цвета и материалы, библиотека моделей, редактор стилей регионов и чат с ИИ-агентом. Страница и API — тот же локальный сервер (`sculpt-mcp`), three.js r160 вшит в бинарник (`crates/mcp/src/vendor/`), интернет не нужен.
 
 ```bash
-sculpt mcp --out out --h 0.5 --ui-port 8765   # UI в процессе MCP-сервера: http://127.0.0.1:8765
-sculpt ui --doc model.field --port 8765        # только просмотр снапшота .field
-ai-sculpt-gui.exe --doc model.field            # лончер: открывает браузер, сохраняет .field после правок агента
+ai-sculpt-gui.exe                                  # окно студии; библиотека из out/models, чат/рендеры в out/
+ai-sculpt-gui.exe --doc out/models/sun.field       # открыть модель; правки автосохраняются в этот .field
+ai-sculpt-gui.exe --window edge|browser            # запасные режимы: окно Edge (--app) или браузер по умолчанию
+ai-sculpt-gui.exe --out out --port 8790 --no-save  # свой каталог/порт, без автосохранения
+sculpt mcp --out out --h 0.5 --ui-port 8765        # UI в процессе MCP-сервера (для пула OpenCode): http://127.0.0.1:8765
+sculpt ui --doc model.field --port 8765            # только просмотр снапшота .field в браузере
 ```
 
-В OpenCode сервер подключается в `opencode.json` (`"mcp": {"servers": {"ai-sculpt": {"type": "local", "command": [".../sculpt.exe", "mcp", "--out", ".../out", "--h", "0.5", "--ui-port", "8765"], "cwd": ".../ai-sculpt"}}}`): страница открывается на `http://127.0.0.1:8765`, агент читает комментарии через `ui_messages`. Пула-воркеры MCP пишут снимок модели в `<out>/ui_published/` (атомарно, `published.field` + `published.json`), поэтому процесс, владеющий портом UI, всегда показывает последнюю ревизию, а инбокс у всех общий. Свежий пул-воркер с пустым документом (rev 0) не затирает уже опубликованный снимок, так что простаивающие воркеры не обнуляют модель в UI. HTTP API: `/api/meta`, `/api/mesh.glb`, `/api/labels.bin`, `/api/pick`, `/api/messages` (GET/POST). Сервер слушает только `127.0.0.1` и не имеет аутентификации — для локальной работы.
+- **3D-студия**: PBR-освещение (RoomEnvironment/IBL, тени, ACES), режимы поверхности **Глина / Цвета / Текстура** (проекция референса на модель; для библиотечных моделей референс лежит рядом в `<name>.refs.json` + `<name>.ref.png`/`.refmask.png`), материалы (глина, пластик, металл, воск, матовый), свет (студия, закат, ночь, драма), ракурсы (спереди/справа/сзади/сверху/изо), кнопка **Снимок** — PNG 1920 px сохраняется в `<out>/renders/`.
+- **Цвета регионов**: клик по детали или строке в списке регионов → редактор стиля: цвет (пипетка + палитра), шероховатость, металличность, «Сбросить». Правка создаёт ревизию (`region_style`), стиль хранится в `.field` и виден агенту в `get_state`.
+- **Библиотека моделей**: `<out>/models/*.field` (и `.field` в корне `<out>`): карточки с превью (CPU-рендер clay, кэш в `models/.previews/`), «Открыть», «Сохранить как» (Ctrl+S), «Новая», «Удалить», «Открыть путь…» для произвольного `.field`.
+- **Чат с агентом**: выделение (регион или сфера радиуса R) + комментарий уходят в общий инбокс `<out>/ui_inbox.json`; MCP-инструменты `ui_messages` / `ui_reply` доставляют их любому агенту (OpenCode и др.). Агент правит модель своими инструментами и публикует снимок в `<out>/ui_published/` — студия показывает самую свежую правку: либо локальную (открытие модели, цвет), либо опубликованную агентом (что новее по времени).
+- **HTTP API** (только `127.0.0.1`, без аутентификации): `/api/meta`, `/api/mesh.glb`, `/api/labels.bin`, `/api/pick`, `/api/messages`, `/api/style`, `/api/models` (+`/open`, `/save`, `/new`, `/delete`, `/preview`), `/api/refs`, `/api/ref/image`, `/api/ref/mask`, `/api/render`, `/vendor/*`.
+
+В OpenCode сервер подключается в `opencode.json` (`"mcp": {"servers": {"ai-sculpt": {"type": "local", "command": [".../sculpt.exe", "mcp", "--out", ".../out", "--h", "0.5", "--ui-port", "8765"], "cwd": ".../ai-sculpt"}}}`). Пул-воркеры публикуют снимок модели в `<out>/ui_published/` (атомарно, `published.field` + `published.json`), инбокс у всех общий; свежий пустой воркер не затирает уже опубликованный снимок.
 
 ## Живой прогон по референсам
 
@@ -158,7 +164,7 @@ flowchart LR
 
 Подробный сценарий для агента — в [SKILL.md](SKILL.md).
 
-## Инструменты MCP (38)
+## Инструменты MCP (42)
 
 | Группа | Инструменты |
 |---|---|
@@ -167,6 +173,7 @@ flowchart LR
 | Критерии | `criteria_set`, `criteria_check` |
 | Референсы | `ref_add`, `ref_add_mask`, `ref_shading`, `ref_landmarks`, `landmark_error`, `fit_to_reference` |
 | UI-мост | `ui_messages`, `ui_reply` |
+| Стили и библиотека | `region_style`, `list_models`, `load_model`, `save_model` |
 | Правки | `add_primitive`, `inflate`, `smooth`, `stroke`, `grab`, `warp`, `deform`, `symmetrize`, `assign_region`, `lock_region` |
 | Экспорт | `export_mesh`, `export_field` |
 
@@ -180,9 +187,9 @@ crates/
   measure/  sculpt-measure  probe, raycast, project, slice (marching squares + PNG/SVG), mass_props, components, thickness, symmetry, diff
   refs/     sculpt-refs     референсы и маски, лендмарки, IoU/chamfer силуэтов, fit_morphs + fit_silhouette, deviation overlay
   render/   sculpt-render   CPU-рендер: clay, curvature
-  ops/      sculpt-ops      Document и COW-ревизии, критерии, реестр из 38 инструментов (serde + JSON Schema), UI-инбокс, dispatch
-  mcp/      sculpt-mcp      MCP stdio-сервер (JSON-RPC 2.0)
-  cli/      sculpt-cli      CLI: mcp, state, measure, edit, export
+  ops/      sculpt-ops      Document и COW-ревизии, критерии, реестр из 42 инструментов (serde + JSON Schema), библиотека моделей, UI-инбокс, dispatch
+  mcp/      sculpt-mcp      MCP stdio-сервер (JSON-RPC 2.0) + UI-сервер (студия, встроенный three.js r160)
+  cli/      sculpt-cli      CLI: mcp, state, measure, edit, export; ai-sculpt-gui — нативное окно студии (wry/tao, WebView2)
 ```
 
 Зависимости: `sdf ← measure ← refs ← ops ← mcp ← cli`, `sdf ← render ← ops`.
@@ -194,7 +201,7 @@ crates/
 - Сфера r=10, h=0.25: объём и площадь в пределах 0.3%, меш watertight.
 - Срез экватора: площадь и периметр в пределах 1%; raycast ±h/10.
 - Подгонка под референсы, сфера → эллипсоид 13×7.5×10 с бугром: IoU 0.749 → **0.986** (front 0.993, side 0.979), ошибка лендмарка 5.4 → <1.0 мм, повтор после rollback побитово совпадает.
-- 81 тест (sdf 28, measure 13, refs 6, render 4, ops 22, mcp 6, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
+- 86 тестов (sdf 29, measure 13, refs 6, render 4, ops 24, mcp 8, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
 
 ### Бенчмарк головы (h = 0.5 мм, ~90 мм, `bench_head_h05`)
 
@@ -235,13 +242,13 @@ watertight, 334 748 мм³. Подробности — [docs/live/RUN.md](docs/l
 
 ## Ограничения и планы
 
-- Нет встроенного LLM-агента и UI: только MCP + CLI + файлы.
+- Нет встроенного LLM-агента: студия и MCP дают интерфейс и инструменты, «интеллект» — внешний MCP-агент (OpenCode и др.).
 - `fit_silhouette` — эвристика по пятнам контура (не ARAP/лапласиан); `selector` и `weight` в `fit_to_reference` пока игнорируются; при 0 итераций ревизия всё равно записывается (пустая). первый на новой ревизии `landmark_error` платит ~0.6 с за извлечение меша (дальше кэш ревизии).
 - У региона-маски и лендмарков нет автоматического поиска соответствий (регионы и маски задаются вручную/скриптом); маска фичи `ref_add_mask` требует изображение того же размера, что референс.
 - `fit_to_reference` по-прежнему использует только силуэт; textured-рендер — проекция (камера-маппинг), а не UV-текстура; числовая метрика сходства рендера с изображением (SSIM/рёбра) не реализована; GLB экспортируется без текстур и цветов; `ref_shading` — анализ яркости, а не восстановление 3D-рельефа (shape-from-shading нет).
-- CLI-снапшот `.field` не хранит референсы и историю ревизий (референсы живут в MCP-сессии).
+- Снапшот `.field` не хранит историю ревизий, критерии и референсы (стили регионов — хранит); референсы для студии сохраняются рядом с моделью в `<name>.refs.json` + PNG.
 - Нет: alpha-штампов/fine-блоков, `ref_auto_landmarks`, `apply_stamp`, 3MF, matcap/WGPU.
-- Веб-интерфейс: three.js грузится с CDN (нужен интернет у браузера); без аутентификации и только на 127.0.0.1; режим `--ui-port` у MCP публикует снимок модели на диск после каждой правки (для головы h=0.5 — ~10–15 МБ на запись).
+- Студия/UI: только Windows-нативное окно (WebView2; на других ОС — `--window browser`); сервер без аутентификации и только на 127.0.0.1; `--ui-port` у MCP публикует снимок модели на диск после каждой правки (~10–15 МБ на запись); библиотека и рендеры — файлы в `<out>/models` и `<out>/renders`; three.js r160 (MIT) вшит в бинарник (`crates/mcp/src/vendor/LICENSE-three.txt`).
 - Этапы M0–M4 завершены; M5-бэклог — по потребности.
 
 ## Разработка

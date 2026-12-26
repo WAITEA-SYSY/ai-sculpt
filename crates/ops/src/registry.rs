@@ -537,6 +537,69 @@ pub struct ExportFieldArgs {
     pub path: String,
 }
 
+/// Colour argument: `"#rrggbb"` or `[r, g, b]` in 0..=255.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ColorArg {
+    Hex(String),
+    Rgb([u8; 3]),
+}
+
+impl ColorArg {
+    fn parse(&self) -> Result<[u8; 3], ToolError> {
+        match self {
+            ColorArg::Hex(s) => sculpt_sdf::RegionStyle::parse_hex(s).ok_or_else(|| {
+                ToolError::new(
+                    "INVALID_ARGS",
+                    format!("цвет должен быть в формате #rrggbb, получено «{s}»"),
+                )
+            }),
+            ColorArg::Rgb(c) => Ok(*c),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RegionStyleArgs {
+    /// Region name.
+    pub region: String,
+    /// Colour `#rrggbb` or `[r, g, b]` (0..=255); omitted = keep the current colour.
+    #[serde(default)]
+    pub color: Option<ColorArg>,
+    /// Roughness 0..=1 (0 = glossy, 1 = matte).
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    /// Metalness 0..=1.
+    #[serde(default)]
+    pub metalness: Option<f32>,
+    /// Reset the region to its default look (by name); other fields are ignored.
+    #[serde(default)]
+    pub reset: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LoadModelArgs {
+    /// Model id (`models/sun.field`), display name (`sun`) or a path to a `.field` file.
+    pub model: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SaveModelArgs {
+    /// Model name in the library: saved to `<out>/models/<name>.field`.
+    pub name: String,
+}
+
+/// JSON form of a region style (`explicit` = stored in the document).
+fn style_json(style: sculpt_sdf::RegionStyle, explicit: bool) -> Value {
+    let r3 = |x: f32| (x as f64 * 1000.0).round() / 1000.0;
+    json!({
+        "color": style.hex(),
+        "roughness": r3(style.roughness),
+        "metalness": r3(style.metalness),
+        "explicit": explicit,
+    })
+}
+
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct WorldRectArg {
     /// World point of the image's top-left corner [x, y, z] in mm.
@@ -1006,6 +1069,34 @@ fn tool_defs() -> Vec<ToolDef> {
             undoable: false,
             schema: schema_of::<UiReplyArgs>,
         },
+        ToolDef {
+            name: "region_style",
+            description: "Set the look of a region (sRGB colour, roughness, metalness) or reset it to the default; colors are stored in the document, shown by the app and saved in .field files.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<RegionStyleArgs>,
+        },
+        ToolDef {
+            name: "list_models",
+            description: "List the model library: .field snapshots under <out>/models and <out> (id, name, size, modification time).",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<EmptyArgs>,
+        },
+        ToolDef {
+            name: "load_model",
+            description: "Load a library model (.field snapshot) into the document as a new revision; references and criteria are cleared.",
+            kind: Mutating,
+            undoable: true,
+            schema: schema_of::<LoadModelArgs>,
+        },
+        ToolDef {
+            name: "save_model",
+            description: "Save the current document into the model library as <out>/models/<name>.field.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<SaveModelArgs>,
+        },
     ]
 }
 
@@ -1197,6 +1288,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                         "parent": r.parent.map(|p| g.regions[p as usize].name.clone()),
                         "locked": r.locked,
                         "volume_mm3": round(*vols.get(&r.id).unwrap_or(&0.0) as f32, 1),
+                        "style": style_json(g.style(r.id), g.style_raw(r.id).is_some()),
                     })
                 })
                 .collect();
@@ -3089,6 +3181,172 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     "ответ в UI (#{}): «{}»",
                     msg.id,
                     text.chars().take(80).collect::<String>()
+                ),
+            )
+        }
+        "region_style" => {
+            let a: RegionStyleArgs = parse(args)?;
+            let grid0 = session.doc.grid();
+            let Some(region) = grid0.region_by_name(&a.region) else {
+                return Err(ToolError::new(
+                    "NOT_FOUND",
+                    format!("регион «{}» не найден", a.region),
+                ));
+            };
+            let id = region.id;
+            let mut g = grid0.clone();
+            let (style, explicit, summary) = if a.reset == Some(true) {
+                g.set_style(id, None);
+                (
+                    g.style(id),
+                    false,
+                    format!("стиль региона «{}» сброшен к умолчанию", a.region),
+                )
+            } else {
+                let mut s = g.style(id);
+                if let Some(c) = &a.color {
+                    s.color = c.parse()?;
+                }
+                if let Some(r) = a.roughness {
+                    if !r.is_finite() {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "roughness должен быть числом",
+                        ));
+                    }
+                    s.roughness = r;
+                }
+                if let Some(m) = a.metalness {
+                    if !m.is_finite() {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "metalness должен быть числом",
+                        ));
+                    }
+                    s.metalness = m;
+                }
+                let s = sculpt_sdf::RegionStyle::new(s.color, s.roughness, s.metalness);
+                g.set_style(id, Some(s));
+                (
+                    s,
+                    true,
+                    format!(
+                        "стиль региона «{}»: цвет {}, шероховатость {:.2}, металличность {:.2}",
+                        a.region,
+                        s.hex(),
+                        s.roughness,
+                        s.metalness
+                    ),
+                )
+            };
+            let data = json!({"region": a.region, "style": style_json(style, explicit)});
+            edited("region_style", g, data, summary)
+        }
+        "list_models" => {
+            let _: EmptyArgs = parse(args)?;
+            let out_dir = &session.out_dir;
+            let models = crate::library::list_models(out_dir);
+            let items: Vec<Value> = models
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "name": m.name,
+                        "dir": m.dir,
+                        "size_kb": round(m.size_bytes as f32 / 1024.0, 1),
+                        "modified_ms": m.modified_ms,
+                        "removable": m.removable,
+                    })
+                })
+                .collect();
+            let names: Vec<&str> = models.iter().take(12).map(|m| m.name.as_str()).collect();
+            observed(
+                json!({
+                    "count": items.len(),
+                    "library_dir": crate::library::models_dir(out_dir).to_string_lossy().replace('\\', "/"),
+                    "models": items,
+                }),
+                format!(
+                    "моделей в библиотеке: {} ({}{})",
+                    items.len(),
+                    names.join(", "),
+                    if items.len() > names.len() {
+                        ", …"
+                    } else {
+                        ""
+                    }
+                ),
+            )
+        }
+        "load_model" => {
+            let a: LoadModelArgs = parse(args)?;
+            let path =
+                crate::library::resolve_model(&session.out_dir, &a.model).ok_or_else(|| {
+                    ToolError::new(
+                        "NOT_FOUND",
+                        format!(
+                            "модель «{}» не найдена: list_models покажет доступные",
+                            a.model
+                        ),
+                    )
+                })?;
+            let grid = field_io::read_field(&path).map_err(|e| {
+                ToolError::new(
+                    "IO",
+                    format!("не удалось прочитать {}: {e}", path.display()),
+                )
+            })?;
+            let stats = grid.stats();
+            let data = json!({
+                "model": path.to_string_lossy().replace('\\', "/"),
+                "regions": grid.regions.len(),
+                "cell_mm": grid.h,
+                "blocks": {"band": stats.band_blocks, "solid": stats.solid_blocks},
+            });
+            let summary = format!(
+                "загружена модель «{}» ({} регионов, {} блоков)",
+                path.file_stem().unwrap_or_default().to_string_lossy(),
+                grid.regions.len(),
+                stats.band_blocks + stats.solid_blocks
+            );
+            // A loaded snapshot replaces the geometry: stale references and
+            // criteria of the previous model must not linger.
+            session.doc.criteria.clear();
+            session.doc.refs = refs::RefStore::new();
+            edited("load_model", grid, data, summary)
+        }
+        "save_model" => {
+            let a: SaveModelArgs = parse(args)?;
+            let path = crate::library::model_file(&session.out_dir, &a.name).ok_or_else(|| {
+                ToolError::new(
+                    "INVALID_ARGS",
+                    "имя модели: 1..64 символов (буквы, цифры, пробел, - _ .), не с точки",
+                )
+            })?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ToolError::new("IO", format!("каталог {}: {e}", parent.display()))
+                })?;
+            }
+            let tmp = path.with_extension("field.tmp");
+            let bytes = field_io::write_field(&tmp, session.doc.grid())
+                .map_err(|e| ToolError::new("IO", format!("{}: {e}", path.display())))?;
+            std::fs::rename(&tmp, &path)
+                .map_err(|e| ToolError::new("IO", format!("{}: {e}", path.display())))?;
+            let id = format!(
+                "models/{}.field",
+                crate::library::sanitize_name(&a.name).unwrap_or_default()
+            );
+            observed(
+                json!({
+                    "id": id,
+                    "name": crate::library::sanitize_name(&a.name).unwrap_or_default(),
+                    "path": path.to_string_lossy().replace('\\', "/"),
+                    "bytes": bytes,
+                }),
+                format!(
+                    "модель сохранена в библиотеку: {} ({bytes} байт)",
+                    path.display()
                 ),
             )
         }

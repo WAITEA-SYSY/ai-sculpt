@@ -14,6 +14,7 @@ pub mod cache;
 pub mod criteria;
 pub mod diff;
 pub mod doc;
+pub mod library;
 pub mod registry;
 pub mod ui_bridge;
 

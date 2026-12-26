@@ -944,3 +944,190 @@ fn ui_bridge_tools_roundtrip() {
     sculpt_ops::ui::reset(&out);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn region_style_tool_sets_resets_and_reports() {
+    let out = tmp_out("style");
+    let mut s = Session::new(0.5, 4.0, &out);
+    let r = call(
+        &mut s,
+        "add_primitive",
+        json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 10.0, "region": "ball"}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    // Default style is visible in get_state (explicit = false) ...
+    let r = call(&mut s, "get_state", json!({}));
+    let ball = r["data"]["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "ball")
+        .unwrap()
+        .clone();
+    assert_eq!(ball["style"]["explicit"], false, "{ball}");
+    let default_color = ball["style"]["color"].as_str().unwrap().to_string();
+    assert!(default_color.starts_with('#') && default_color.len() == 7);
+    let rev_before = r["rev"].as_u64().unwrap();
+
+    // ... and region_style stores an explicit colour, roughness and metalness.
+    let r = call(
+        &mut s,
+        "region_style",
+        json!({"region": "ball", "color": "#3366cc", "roughness": 0.2, "metalness": 0.8}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["style"]["color"], "#3366cc");
+    assert_eq!(r["data"]["style"]["roughness"], 0.2);
+    assert_eq!(r["data"]["style"]["metalness"], 0.8);
+    assert_eq!(r["data"]["style"]["explicit"], true);
+    assert_eq!(r["rev"].as_u64().unwrap(), rev_before + 1);
+    // RGB array form, then a partial update keeps the other fields.
+    let r = call(
+        &mut s,
+        "region_style",
+        json!({"region": "ball", "color": [10, 20, 30]}),
+    );
+    assert_eq!(r["data"]["style"]["color"], "#0a141e", "{r}");
+    assert_eq!(r["data"]["style"]["roughness"], 0.2);
+    let r = call(
+        &mut s,
+        "region_style",
+        json!({"region": "ball", "metalness": 0.1}),
+    );
+    assert_eq!(r["data"]["style"]["color"], "#0a141e");
+    assert_eq!(r["data"]["style"]["metalness"], 0.1);
+
+    // get_state reflects the stored style.
+    let r = call(&mut s, "get_state", json!({}));
+    let ball = r["data"]["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "ball")
+        .unwrap()
+        .clone();
+    assert_eq!(ball["style"]["color"], "#0a141e");
+    assert_eq!(ball["style"]["explicit"], true);
+
+    // Reset returns to the default by name.
+    let r = call(
+        &mut s,
+        "region_style",
+        json!({"region": "ball", "reset": true}),
+    );
+    assert_eq!(r["data"]["style"]["explicit"], false, "{r}");
+    assert_eq!(r["data"]["style"]["color"], default_color);
+
+    // Errors: unknown region, bad colour.
+    let r = call(
+        &mut s,
+        "region_style",
+        json!({"region": "nope", "color": "#000000"}),
+    );
+    assert_eq!(r["error"]["code"], "NOT_FOUND", "{r}");
+    let r = call(
+        &mut s,
+        "region_style",
+        json!({"region": "ball", "color": "blue"}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+
+    // Registered as a mutating tool.
+    let tools = sculpt_ops::list_tools();
+    let st = tools.iter().find(|t| t.name == "region_style").unwrap();
+    assert_eq!(serde_json::to_value(st.kind).unwrap(), "mutating");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn model_library_tools_save_list_load() {
+    let out = tmp_out("library");
+    let mut s = Session::new(0.5, 4.0, &out);
+    let r = call(
+        &mut s,
+        "add_primitive",
+        json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 10.0, "region": "ball"}),
+    );
+    assert_eq!(r["ok"], true);
+
+    // Empty library lists nothing.
+    let r = call(&mut s, "list_models", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["count"], 0, "{r}");
+
+    // Bad names are rejected.
+    let r = call(&mut s, "save_model", json!({"name": "../evil"}));
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(&mut s, "save_model", json!({"name": ".hidden"}));
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(&mut s, "save_model", json!({"name": "a/b"}));
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+
+    // Save into the library.
+    let r = call(&mut s, "save_model", json!({"name": "ball one"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["id"], "models/ball one.field");
+    let file = out.join("models").join("ball one.field");
+    assert!(file.is_file());
+    let vol_saved = call(&mut s, "get_state", json!({}))["data"]["volume_mm3"]
+        .as_f64()
+        .unwrap();
+
+    // list_models shows it.
+    let r = call(&mut s, "list_models", json!({}));
+    assert_eq!(r["data"]["count"], 1, "{r}");
+    let m = &r["data"]["models"][0];
+    assert_eq!(m["id"], "models/ball one.field");
+    assert_eq!(m["name"], "ball one");
+    assert_eq!(m["dir"], "models");
+    assert_eq!(m["removable"], true);
+
+    // Change the model: add a box, let the colour differ from the saved one.
+    call(
+        &mut s,
+        "add_primitive",
+        json!({"kind": "box", "center": [20, 0, 0], "half_extents_mm": [4, 4, 4], "region": "box"}),
+    );
+    let vol_big = call(&mut s, "get_state", json!({}))["data"]["volume_mm3"]
+        .as_f64()
+        .unwrap();
+    assert!(vol_big > vol_saved + 100.0);
+
+    // Loading the saved model restores the geometry as a new revision.
+    let rev_before = call(&mut s, "get_state", json!({}))["rev"]
+        .as_u64()
+        .unwrap();
+    let r = call(&mut s, "load_model", json!({"model": "ball one"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["rev"].as_u64().unwrap(), rev_before + 1);
+    assert_eq!(r["data"]["regions"], 2, "{r}"); // body + ball
+    let vol_loaded = call(&mut s, "get_state", json!({}))["data"]["volume_mm3"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (vol_loaded - vol_saved).abs() < 1.0,
+        "{vol_loaded} vs {vol_saved}"
+    );
+
+    // Unknown model is NOT_FOUND.
+    let r = call(&mut s, "load_model", json!({"model": "nope"}));
+    assert_eq!(r["error"]["code"], "NOT_FOUND", "{r}");
+
+    // A .field file in <out> itself is listed too and loadable by id.
+    let top = out.join("top.field");
+    std::fs::copy(&file, &top).unwrap();
+    let r = call(&mut s, "list_models", json!({}));
+    assert_eq!(r["data"]["count"], 2, "{r}");
+    let r = call(&mut s, "load_model", json!({"model": "top.field"}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    // Tools are registered.
+    let names: Vec<String> = sculpt_ops::list_tools()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    for n in ["region_style", "list_models", "load_model", "save_model"] {
+        assert!(names.iter().any(|x| x == n), "missing tool {n}");
+    }
+    let _ = std::fs::remove_dir_all(&out);
+}

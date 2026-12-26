@@ -8,9 +8,11 @@ use std::sync::Arc;
 
 use crate::block::{BS3, BandBlock, BlockKey};
 use crate::grid::Grid;
-use crate::region::Region;
+use crate::region::{Region, RegionStyle};
 
 const MAGIC: &[u8; 8] = b"SCLDFLD1";
+/// Trailing style section marker (older files end right before it).
+const STYLE_MAGIC: &[u8; 4] = b"STYL";
 
 fn write_key<W: Write>(w: &mut W, k: BlockKey) -> io::Result<()> {
     w.write_all(&k.x.to_le_bytes())?;
@@ -99,6 +101,18 @@ pub fn write_field(path: impl AsRef<Path>, grid: &Grid) -> io::Result<usize> {
         write_key(&mut w, *k)?;
         let r = grid.solid_region.get(k).copied().unwrap_or(0);
         w.write_all(&r.to_le_bytes())?;
+    }
+    // Region styles (optional trailing section).
+    let mut styled: Vec<u16> = grid.styles.keys().copied().collect();
+    styled.sort_unstable();
+    w.write_all(STYLE_MAGIC)?;
+    w.write_all(&(styled.len() as u32).to_le_bytes())?;
+    for id in styled {
+        let s = grid.styles[&id];
+        w.write_all(&id.to_le_bytes())?;
+        w.write_all(&s.color)?;
+        w.write_all(&s.roughness.clamp(0.0, 1.0).to_le_bytes())?;
+        w.write_all(&s.metalness.clamp(0.0, 1.0).to_le_bytes())?;
     }
     w.flush()?;
     Ok(std::fs::metadata(path.as_ref())?.len() as usize)
@@ -201,6 +215,39 @@ pub fn read_field(path: impl AsRef<Path>) -> io::Result<Grid> {
         for (k, r) in solid_entries {
             grid.set_solid(k, r);
         }
+    }
+    // Optional style section; older snapshots end here (EOF).
+    let mut tag = [0u8; 4];
+    match r.read_exact(&mut tag) {
+        Ok(()) => {
+            if &tag != STYLE_MAGIC {
+                return Err(invalid("bad style section marker"));
+            }
+            r.read_exact(&mut b4)?;
+            let n = u32::from_le_bytes(b4) as usize;
+            if n > 65536 {
+                return Err(invalid("too many region styles"));
+            }
+            let mut styles = im::HashMap::new();
+            for _ in 0..n {
+                let mut b2 = [0u8; 2];
+                let mut col = [0u8; 3];
+                r.read_exact(&mut b2)?;
+                let id = u16::from_le_bytes(b2);
+                r.read_exact(&mut col)?;
+                r.read_exact(&mut b4)?;
+                let rough = f32::from_le_bytes(b4);
+                r.read_exact(&mut b4)?;
+                let metal = f32::from_le_bytes(b4);
+                if !(rough.is_finite() && metal.is_finite()) {
+                    return Err(invalid("bad style values"));
+                }
+                styles.insert(id, RegionStyle::new(col, rough, metal));
+            }
+            grid.styles = Arc::new(styles);
+        }
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(e),
     }
     Ok(grid)
 }
