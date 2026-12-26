@@ -5,8 +5,7 @@
 //! arguments, a comparison operator and a target value.
 
 use schemars::JsonSchema;
-use sculpt_measure::{components, diff_grids, mass_props, symmetry_error, thickness_report};
-use sculpt_refs::{RefImage, landmark_errors, p95 as landmark_p95, silhouette_metrics};
+use sculpt_refs::{RefImage, landmark_errors_indexed, p95 as landmark_p95, silhouette_metrics};
 use sculpt_sdf::block::BS;
 use sculpt_sdf::{Grid, region_in_subtree};
 use serde::{Deserialize, Serialize};
@@ -232,37 +231,32 @@ fn lock_violation(doc: &Document, args: &Value) -> Result<f64, String> {
 fn eval_metric(doc: &Document, metric: &str, args: &Value) -> Result<f64, String> {
     let grid = doc.grid();
     match metric {
-        "volume.mm3" => Ok(mass_props(grid).volume_mm3 as f64),
-        "surface_area.mm2" => Ok(mass_props(grid).surface_area_mm2 as f64),
-        "components.count" => Ok(components(grid).len() as f64),
-        "symmetry.iou" => Ok(symmetry_error(grid, axis_arg(args)?).iou as f64),
-        "symmetry.mean_mm" => Ok(symmetry_error(grid, axis_arg(args)?).mean_mm as f64),
+        "volume.mm3" => Ok(doc.mass_props().volume_mm3 as f64),
+        "surface_area.mm2" => Ok(doc.mass_props().surface_area_mm2 as f64),
+        "components.count" => Ok(doc.components().len() as f64),
+        "symmetry.iou" => Ok(doc.symmetry(axis_arg(args)?).iou as f64),
+        "symmetry.mean_mm" => Ok(doc.symmetry(axis_arg(args)?).mean_mm as f64),
         "thickness.min_mm" => {
-            let r = thickness_report(grid, None, 0.0, samples_arg(args));
+            let r = doc.thickness_report(0.0, samples_arg(args));
             Ok(r.min_mm as f64)
         }
         "thickness.median_mm" => {
-            let r = thickness_report(grid, None, 0.0, samples_arg(args));
+            let r = doc.thickness_report(0.0, samples_arg(args));
             Ok(r.median_mm as f64)
         }
         "thickness.p05_mm" => {
-            let r = thickness_report(grid, None, 0.0, samples_arg(args));
+            let r = doc.thickness_report(0.0, samples_arg(args));
             Ok(r.p05_mm as f64)
         }
         "revision.iou" => match rev_pair(doc, args)? {
-            Some((a, b)) => {
-                let ga = doc.grid_of(a).map_err(|e| e.to_string())?;
-                let gb = doc.grid_of(b).map_err(|e| e.to_string())?;
-                Ok(diff_grids(ga, gb).iou as f64)
-            }
+            Some((a, b)) => Ok(doc.diff_revs(a, b).map_err(|e| e.to_string())?.iou as f64),
             None => Ok(1.0),
         },
         "revision.surface_p95_mm" => match rev_pair(doc, args)? {
-            Some((a, b)) => {
-                let ga = doc.grid_of(a).map_err(|e| e.to_string())?;
-                let gb = doc.grid_of(b).map_err(|e| e.to_string())?;
-                Ok(diff_grids(ga, gb).p95_surface_mm as f64)
-            }
+            Some((a, b)) => Ok(doc
+                .diff_revs(a, b)
+                .map_err(|e| e.to_string())?
+                .p95_surface_mm as f64),
             None => Ok(0.0),
         },
         "lock.violation_mm" => lock_violation(doc, args),
@@ -277,7 +271,10 @@ fn eval_metric(doc: &Document, metric: &str, args: &Value) -> Result<f64, String
                     .map(String::from)
                     .collect()
             });
-            let errs = landmark_errors(&doc.refs, grid, names.as_deref());
+            let index = doc
+                .surface_index_of(doc.current_id())
+                .map_err(|e| e.to_string())?;
+            let errs = landmark_errors_indexed(&doc.refs, grid, &index, names.as_deref());
             if errs.is_empty() {
                 return Err("лендмарки не заданы (ref_landmarks) или референсов нет".into());
             }

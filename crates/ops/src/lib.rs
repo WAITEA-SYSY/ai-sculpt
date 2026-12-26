@@ -10,11 +10,13 @@
 //!   distances and the changed bounds (metrics live in `sculpt-measure`).
 //! * [`criteria`] is the acceptance-criteria engine: the only source of PASS.
 
+pub mod cache;
 pub mod criteria;
 pub mod diff;
 pub mod doc;
 pub mod registry;
 
+pub use cache::{CacheStats, MAX_CACHED_REVS};
 pub use criteria::{CheckResult, CmpOp, Criterion, criteria_check, criteria_set};
 pub use diff::{DeltaSummary, DiffSummary, changed_region, delta_summary, diff_grids, diff_revs};
 pub use doc::{Document, HistoryEntry, OpRecord, RevId, Revision, now_ms};

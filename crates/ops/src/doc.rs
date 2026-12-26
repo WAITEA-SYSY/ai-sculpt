@@ -6,6 +6,7 @@ use sculpt_refs::RefStore;
 use sculpt_sdf::Grid;
 
 use crate::OpsError;
+use crate::cache::{RevCache, SharedCache};
 use crate::criteria::Criterion;
 use crate::diff::{DeltaSummary, delta_summary};
 
@@ -70,6 +71,8 @@ pub struct Document {
     pub criteria: Vec<Criterion>,
     /// Reference views (silhouettes, landmarks) for fitting and criteria.
     pub refs: RefStore,
+    /// Per-revision cache of derived geometry (mesh, index, metrics).
+    pub(crate) cache: SharedCache,
 }
 
 impl Document {
@@ -88,6 +91,7 @@ impl Document {
             current: 0,
             criteria: Vec::new(),
             refs: RefStore::new(),
+            cache: std::cell::RefCell::new(RevCache::default()),
         }
     }
 
@@ -104,6 +108,7 @@ impl Document {
             current: 0,
             criteria: Vec::new(),
             refs: RefStore::new(),
+            cache: std::cell::RefCell::new(RevCache::default()),
         }
     }
 

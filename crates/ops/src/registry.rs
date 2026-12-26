@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::criteria::{CheckResult, Criterion, criteria_check, criteria_set};
-use crate::diff::{diff_grids, diff_revs};
+use crate::diff::diff_revs;
 use crate::{Document, RevId};
 
 // ---------------------------------------------------------------------------
@@ -1044,13 +1044,13 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             let doc = &session.doc;
             let g = doc.grid();
             let stats = g.stats();
-            let mp = m::mass_props(g);
+            let mp = doc.mass_props();
             let bounds = g.bounds_mm();
             let mem_bytes = stats.band_bytes + stats.solid_bytes;
             // Region volumes from the component labels.
-            let comps = m::components(g);
+            let comps = doc.components();
             let mut vols: std::collections::BTreeMap<u16, f64> = std::collections::BTreeMap::new();
-            for c in &comps {
+            for c in comps.iter() {
                 *vols.entry(c.region).or_insert(0.0) += c.volume_mm3 as f64;
             }
             let regions: Vec<Value> = g
@@ -1232,7 +1232,8 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
         "project" => {
             let a: ProjectArgs = parse(args)?;
             let p = vec3(a.point);
-            let r = m::project(session.doc.grid(), p)
+            let index = session.doc.surface_index();
+            let r = m::project_indexed(session.doc.grid(), &index, p)
                 .ok_or_else(|| ToolError::new("INVALID_STATE", "модель пуста"))?;
             let data = json!({
                 "closest": v3_json(r.closest, 3),
@@ -1332,7 +1333,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
         }
         "mass_props" => {
             let _: EmptyArgs = parse(args)?;
-            let mp = m::mass_props(session.doc.grid());
+            let mp = session.doc.mass_props();
             let [ixx, iyy, izz, ixy, ixz, iyz] = mp.inertia;
             let data = json!({
                 "volume_mm3": round(mp.volume_mm3, 2),
@@ -1359,8 +1360,14 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 .dirs
                 .as_ref()
                 .map(|v| v.iter().map(|&p| vec3(p)).collect());
-            let r = m::thickness_at(session.doc.grid(), vec3(a.point), dirs.as_deref())
-                .ok_or_else(|| ToolError::new("INVALID_STATE", "не удалось измерить толщину в этой точке (модель пуста или луч не дошёл до противоположной стороны)"))?;
+            let index = session.doc.surface_index();
+            let r = m::thickness_at_indexed(
+                session.doc.grid(),
+                &index,
+                vec3(a.point),
+                dirs.as_deref(),
+            )
+            .ok_or_else(|| ToolError::new("INVALID_STATE", "не удалось измерить толщину в этой точке (модель пуста или луч не дошёл до противоположной стороны)"))?;
             let data = json!({
                 "thickness_mm": round(r.thickness_mm, 3),
                 "samples": r.samples,
@@ -1378,13 +1385,24 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
         }
         "thickness_report" => {
             let a: ThicknessReportArgs = parse(args)?;
-            let grid = session.doc.grid();
-            let sel = match &a.selector {
-                Some(s) => Some(s.resolve(grid)?),
-                None => None,
-            };
             let min_mm = a.min_mm.unwrap_or(1.0);
-            let r = m::thickness_report(grid, sel.as_ref(), min_mm, a.samples);
+            let r = match &a.selector {
+                None => session.doc.thickness_report(min_mm, a.samples),
+                Some(s) => {
+                    let grid = session.doc.grid();
+                    let sel = s.resolve(grid)?;
+                    let mesh = session.doc.mesh();
+                    let index = session.doc.surface_index();
+                    m::thickness_report_with_mesh(
+                        grid,
+                        &mesh,
+                        &index,
+                        Some(&sel),
+                        min_mm,
+                        a.samples,
+                    )
+                }
+            };
             let data = json!({
                 "min_mm": round(r.min_mm, 3),
                 "p05_mm": round(r.p05_mm, 3),
@@ -1403,7 +1421,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
         "components" => {
             let _: EmptyArgs = parse(args)?;
             let grid = session.doc.grid();
-            let comps = m::components(grid);
+            let comps = session.doc.components();
             let total = comps.len();
             let items: Vec<Value> = comps
                 .iter()
@@ -1443,7 +1461,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     "axis должен быть 0, 1 или 2",
                 ));
             }
-            let r = m::symmetry_error(session.doc.grid(), a.axis as usize);
+            let r = session.doc.symmetry(a.axis as usize);
             let data = json!({
                 "axis": a.axis,
                 "iou": round(r.iou, 4),
@@ -2026,8 +2044,13 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 }
                 (None, names) => names.clone(),
             };
-            let errs =
-                refs::landmark_errors(&session.doc.refs, session.doc.grid(), names.as_deref());
+            let index = session.doc.surface_index();
+            let errs = refs::landmark_errors_indexed(
+                &session.doc.refs,
+                session.doc.grid(),
+                &index,
+                names.as_deref(),
+            );
             if errs.is_empty() {
                 return Err(ToolError::new(
                     "NOT_FOUND",
@@ -2165,7 +2188,10 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 .iter()
                 .map(|r| refs::iou_model_ref(&working, r, 1))
                 .collect();
-            let disp = diff_grids(&base, &working);
+            let base_mesh = session.doc.mesh();
+            let working_mesh = working.extract_mesh();
+            let working_index = m::SurfaceIndex::new(&working_mesh, 4.0 * working.h);
+            let disp = m::diff_grids_with(&base, &working, &base_mesh, &working_index);
             let mean = |v: &[f32]| -> f32 {
                 if v.is_empty() {
                     0.0
@@ -2318,8 +2344,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
         }
         "export_mesh" => {
             let a: ExportMeshArgs = parse(args)?;
-            let grid = session.doc.grid();
-            let mesh = grid.extract_mesh();
+            let mesh = session.doc.mesh();
             if mesh.triangles.is_empty() {
                 return Err(ToolError::new(
                     "INVALID_STATE",
