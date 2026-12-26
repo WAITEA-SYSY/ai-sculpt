@@ -56,6 +56,7 @@ fn synthetic_references(out: &std::path::Path) -> (PathBuf, PathBuf) {
         mask: placeholder.clone(),
         source_path: String::new(),
         landmarks: Vec::new(),
+        feature_masks: Vec::new(),
     };
     let front = model_mask(&truth, &mk(front_rect()), 1);
     let side = model_mask(&truth, &mk(side_rect()), 1);
@@ -342,6 +343,330 @@ fn fit_to_reference_synthetic_e2e() {
     assert_eq!(r["error"]["code"], "INVALID_STATE");
     let r = call(&mut empty, "silhouette", json!({"view": "front"}));
     assert_eq!(r["error"]["code"], "NOT_FOUND");
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// Front pixel (36 mm, 90 px frame: x = +u, z = -v) of a world point.
+fn front_px(x: f32, z: f32) -> [f32; 2] {
+    [(x + 18.0) / 36.0 * 90.0, (18.0 - z) / 36.0 * 90.0]
+}
+
+#[test]
+fn region_landmarks_and_max_error_criterion() {
+    let out = tmp_out("region_lm");
+    let mut s = Session::new(0.25, 4.0, &out);
+    // Body sphere r=8 at the origin plus a separate ear sphere r=3.5 at (11.5, 0, 0).
+    let r = call(
+        &mut s,
+        "add_primitive",
+        json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 8.0}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let r = call(
+        &mut s,
+        "add_primitive",
+        json!({"kind": "sphere", "center": [11.5, 0, 0], "radius_mm": 3.5}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    // Ear region: cells of the ear sphere (selector excludes the body side).
+    let r = call(
+        &mut s,
+        "assign_region",
+        json!({"selector": {"sphere": {"center": [11.5, 0, 0], "radius_mm": 3.2}}, "name": "ear"}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+
+    // Reference image (the mask itself is not used by region landmarks).
+    let placeholder = Mask::filled(90, 90, false);
+    let mk = |rect: WorldRect| RefImage {
+        id: 0,
+        view: "truth".to_string(),
+        rect,
+        width: 90,
+        height: 90,
+        mask: placeholder.clone(),
+        source_path: String::new(),
+        landmarks: Vec::new(),
+        feature_masks: Vec::new(),
+    };
+    let front_mask = model_mask(s.doc.grid(), &mk(front_rect()), 1);
+    let png = out.join("front.png");
+    write_png(&png, &mask_to_reference_png(&front_mask)).unwrap();
+    let r = call(
+        &mut s,
+        "ref_add",
+        json!({
+            "view": "front", "image_path": png.to_string_lossy(),
+            "world_rect_mm": {"origin": [-18, 0, 18], "u_mm": [36, 0, 0], "v_mm": [0, 0, -36]}
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let ref_id = r["data"]["ref_id"].as_u64().unwrap();
+
+    // Region landmarks: centroid of the ear and its tip along +X.
+    let tip_px = front_px(14.45, 0.0);
+    let center_px = front_px(11.5, 0.0);
+    let r = call(
+        &mut s,
+        "ref_landmarks",
+        json!({"ref_id": ref_id, "landmarks": [
+            {"name": "ear_tip", "pixel": tip_px, "region": "ear", "anchor": "extreme", "dir": [1, 0, 0]},
+            {"name": "ear_center", "pixel": center_px, "region": "ear"}
+        ]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let items = r["data"]["items"].as_array().unwrap();
+    assert_eq!(items[0]["region"], "ear");
+    assert_eq!(items[0]["anchor"], "extreme");
+    assert_eq!(items[1]["anchor"], "centroid");
+    assert!(r["summary"].as_str().unwrap().contains("региональных 2"));
+
+    // Exact pixels: the region anchor sits on its viewing line -> error ~ 0.
+    let r = call(&mut s, "landmark_error", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["count"], 2);
+    assert!(
+        r["data"]["max_mm"].as_f64().unwrap() < 0.6,
+        "anchors on their lines: {r}"
+    );
+    let it = r["data"]["items"].as_array().unwrap();
+    assert_eq!(it[0]["region"], "ear");
+    assert!(it[0]["anchor"].is_array());
+    let anchor = it[1]["anchor"].as_array().unwrap();
+    assert!(
+        (anchor[0].as_f64().unwrap() - 11.5).abs() < 0.3,
+        "{anchor:?}"
+    );
+
+    // Criteria: max error of the two region landmarks passes.
+    let r = call(
+        &mut s,
+        "criteria_set",
+        json!({"items": [
+            {"name": "ear_ok", "metric": "landmark.error_max_mm", "args": {"names": ["ear_tip", "ear_center"]}, "op": "<=", "value": 0.6}
+        ]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let cc = call(&mut s, "criteria_check", json!({}));
+    assert_eq!(cc["data"]["pass"], true, "{cc}");
+
+    // Move the ear_center pixel 6 px right (6 * 0.4 = 2.4 mm): the error is the
+    // in-plane offset and the criterion fails.
+    let r = call(
+        &mut s,
+        "ref_landmarks",
+        json!({"ref_id": ref_id, "landmarks": [
+            {"name": "ear_center", "pixel": [center_px[0] + 6.0, center_px[1]], "region": "ear"}
+        ]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let r = call(&mut s, "landmark_error", json!({"names": ["ear_center"]}));
+    let err = r["data"]["max_mm"].as_f64().unwrap();
+    assert!((err - 2.4).abs() < 0.3, "shifted ear landmark error {err}");
+    let cc = call(&mut s, "criteria_check", json!({}));
+    assert_eq!(cc["data"]["pass"], false, "{cc}");
+    assert_eq!(cc["data"]["items"][0]["name"], "ear_ok");
+    assert_eq!(cc["data"]["items"][0]["pass"], false);
+
+    // Error paths.
+    let r = call(
+        &mut s,
+        "ref_landmarks",
+        json!({"ref_id": ref_id, "landmarks": [{"name": "x", "pixel": [10, 10], "region": "nope"}]}),
+    );
+    assert_eq!(r["error"]["code"], "NOT_FOUND", "{r}");
+    let r = call(
+        &mut s,
+        "ref_landmarks",
+        json!({"ref_id": ref_id, "landmarks": [{"name": "x", "pixel": [10, 10], "region": "ear", "anchor": "magic"}]}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        "ref_landmarks",
+        json!({"ref_id": ref_id, "landmarks": [{"name": "x", "pixel": [10, 10], "region": "ear", "anchor": "extreme"}]}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        "ref_landmarks",
+        json!({"ref_id": ref_id, "landmarks": [{"name": "x", "pixel": [10, 10], "anchor": "centroid"}]}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+fn disc_mask(w: usize, h: usize, cx: f32, cz: f32, radius: f32) -> Mask {
+    // Front frame: 36 mm across `w` px, centred at (0, 0), u = +X, v = -Z.
+    let mut m = Mask::filled(w, h, false);
+    let scale = 36.0 / w as f32;
+    for py in 0..h {
+        for px in 0..w {
+            let wx = -18.0 + (px as f32 + 0.5) * scale;
+            let wz = 18.0 - (py as f32 + 0.5) * scale;
+            if ((wx - cx).powi(2) + (wz - cz).powi(2)).sqrt() <= radius {
+                m.set(px, py, true);
+            }
+        }
+    }
+    m
+}
+
+#[test]
+fn region_mask_tool_and_criterion() {
+    let out = tmp_out("region_mask");
+    let mut s = Session::new(0.25, 4.0, &out);
+    // Body sphere r=8 at the origin plus a separate ear sphere r=3.5 at (11.5, 0, 0).
+    for (c, r) in [([0.0, 0.0, 0.0], 8.0), ([11.5, 0.0, 0.0], 3.5)] {
+        let r = call(
+            &mut s,
+            "add_primitive",
+            json!({"kind": "sphere", "center": c, "radius_mm": r}),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    let r = call(
+        &mut s,
+        "assign_region",
+        json!({"selector": {"sphere": {"center": [11.5, 0, 0], "radius_mm": 3.45}}, "name": "ear"}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+
+    // Reference image (90x90 px over 36 mm) + region masks.
+    let placeholder = Mask::filled(90, 90, false);
+    let mk = |rect: WorldRect| RefImage {
+        id: 0,
+        view: "truth".to_string(),
+        rect,
+        width: 90,
+        height: 90,
+        mask: placeholder.clone(),
+        source_path: String::new(),
+        landmarks: Vec::new(),
+        feature_masks: Vec::new(),
+    };
+    let front_mask = model_mask(s.doc.grid(), &mk(front_rect()), 1);
+    let ref_png = out.join("front.png");
+    write_png(&ref_png, &mask_to_reference_png(&front_mask)).unwrap();
+    let r = call(
+        &mut s,
+        "ref_add",
+        json!({
+            "view": "front", "image_path": ref_png.to_string_lossy(),
+            "world_rect_mm": {"origin": [-18, 0, 18], "u_mm": [36, 0, 0], "v_mm": [0, 0, -36]}
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let ref_id = r["data"]["ref_id"].as_u64().unwrap();
+
+    // Region mask before the feature mask is attached: clear error.
+    let r = call(&mut s, "region_mask", json!({"region": "ear"}));
+    assert_eq!(r["error"]["code"], "NOT_FOUND", "{r}");
+    let r = call(&mut s, "region_mask", json!({"region": "nope"}));
+    assert_eq!(r["error"]["code"], "NOT_FOUND", "{r}");
+
+    // Feature mask image: disc radius 3.45 mm centred on the ear (11.5, 0).
+    let ear_mask = disc_mask(90, 90, 11.5, 0.0, 3.45);
+    let ear_png = out.join("ear_mask.png");
+    write_png(&ear_png, &mask_to_reference_png(&ear_mask)).unwrap();
+
+    // Wrong size is rejected.
+    let small = out.join("small.png");
+    write_png(
+        &small,
+        &mask_to_reference_png(&disc_mask(30, 30, 11.5 / 3.0, 0.0, 3.45 / 3.0)),
+    )
+    .unwrap();
+    let r = call(
+        &mut s,
+        "ref_add_mask",
+        json!({"ref_id": ref_id, "region": "ear", "image_path": small.to_string_lossy()}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+
+    // Attach the feature mask.
+    let r = call(
+        &mut s,
+        "ref_add_mask",
+        json!({"ref_id": ref_id, "region": "ear", "image_path": ear_png.to_string_lossy()}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["masks"], 1);
+    assert_eq!(r["data"]["width"], 90);
+    assert!(PathBuf::from(r["data"]["mask_png"].as_str().unwrap()).exists());
+
+    // Measurement: IoU and chamfer of the ear region against the disc.
+    let r = call(&mut s, "region_mask", json!({"region": "ear"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let iou = r["data"]["iou"].as_f64().unwrap();
+    let chamfer = r["data"]["chamfer_mm"].as_f64().unwrap();
+    assert!(iou > 0.88 && iou <= 1.0, "ear region IoU {iou}");
+    assert!(chamfer < 0.6, "ear region chamfer {chamfer}");
+    assert_eq!(r["data"]["size_px"], json!([90, 90]));
+    assert!(PathBuf::from(r["data"]["mask_png"].as_str().unwrap()).exists());
+    assert!(PathBuf::from(r["data"]["overlay_png"].as_str().unwrap()).exists());
+
+    // Criteria: region.iou and region.chamfer_mm pass.
+    let r = call(
+        &mut s,
+        "criteria_set",
+        json!({"items": [
+            {"name": "ear_iou", "metric": "region.iou", "args": {"region": "ear", "ref": ref_id}, "op": ">=", "value": 0.88},
+            {"name": "ear_chamfer", "metric": "region.chamfer_mm", "args": {"region": "ear", "view": "front"}, "op": "<=", "value": 0.6},
+            {"name": "silhouette", "metric": "silhouette.iou", "args": {"view": "front"}, "op": ">=", "value": 0.99}
+        ]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let cc = call(&mut s, "criteria_check", json!({}));
+    assert_eq!(cc["data"]["pass"], true, "{cc}");
+    assert_eq!(cc["data"]["passed"], 3);
+    let iou_item = &cc["data"]["items"][0];
+    assert!(
+        (iou_item["value"].as_f64().unwrap() - iou).abs() < 0.002,
+        "{iou_item}"
+    );
+
+    // Replace the feature mask with a shifted disc (2.4 mm to the left): the
+    // region no longer matches, the criterion fails. Replaced, not added.
+    let shifted = out.join("ear_shifted.png");
+    write_png(
+        &shifted,
+        &mask_to_reference_png(&disc_mask(90, 90, 9.1, 0.0, 3.45)),
+    )
+    .unwrap();
+    let r = call(
+        &mut s,
+        "ref_add_mask",
+        json!({"ref_id": ref_id, "region": "ear", "image_path": shifted.to_string_lossy()}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["masks"], 1);
+    let r = call(&mut s, "region_mask", json!({"region": "ear"}));
+    let iou_shifted = r["data"]["iou"].as_f64().unwrap();
+    assert!(iou_shifted < 0.7, "shifted feature mask IoU {iou_shifted}");
+    let cc = call(&mut s, "criteria_check", json!({}));
+    assert_eq!(cc["data"]["pass"], false, "{cc}");
+    assert_eq!(cc["data"]["items"][0]["pass"], false);
+    assert_eq!(cc["data"]["items"][1]["pass"], false);
+
+    // Missing region / missing args.region are reported as criterion errors.
+    let r = call(
+        &mut s,
+        "criteria_set",
+        json!({"items": [
+            {"name": "bad_region", "metric": "region.iou", "args": {"region": "nope", "ref": ref_id}, "op": ">=", "value": 0.5},
+            {"name": "no_region_arg", "metric": "region.iou", "args": {"ref": ref_id}, "op": ">=", "value": 0.5}
+        ]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let cc = call(&mut s, "criteria_check", json!({}));
+    assert_eq!(cc["data"]["pass"], false);
+    for item in cc["data"]["items"].as_array().unwrap() {
+        assert_eq!(item["pass"], false, "{item}");
+        assert!(item["error"].is_string(), "{item}");
+    }
 
     let _ = std::fs::remove_dir_all(&out);
 }

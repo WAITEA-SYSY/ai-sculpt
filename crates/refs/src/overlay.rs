@@ -29,13 +29,18 @@ const CONTOUR: [u8; 3] = [245, 245, 240];
 const MISSING: [u8; 3] = [64, 116, 226];
 const EXCESS: [u8; 3] = [230, 82, 60];
 
-/// Colours: overlap gray-green, reference contour white, reference-only blue
-/// (material is missing), model-only red (excess material).
-pub fn deviation_overlay(grid: &Grid, r: &RefImage) -> OverlayResult {
-    let model = model_mask(grid, r, 1);
-    let (w, h) = (r.width, r.height);
+/// Pixel-class comparison of a model mask against a target mask with the
+/// target contour drawn on top: overlap gray-green, target contour white,
+/// target-only blue (missing material), model-only red (excess material).
+/// Returns `(png, missing, excess, both)` pixel counts. Both masks must have
+/// the same size.
+fn paint_overlay(
+    model: &crate::mask::Mask,
+    target: &crate::mask::Mask,
+) -> (Vec<u8>, usize, usize, usize) {
+    let (w, h) = (target.width, target.height);
     let mut on_contour = vec![false; w * h];
-    for (x, y) in boundary_pixels(&r.mask) {
+    for (x, y) in boundary_pixels(target) {
         on_contour[x + y * w] = true;
     }
     let mut rgb = vec![0u8; w * h * 3];
@@ -44,7 +49,7 @@ pub fn deviation_overlay(grid: &Grid, r: &RefImage) -> OverlayResult {
         for x in 0..w {
             let i = x + y * w;
             let m = model.get(x, y);
-            let t = r.mask.get(x, y);
+            let t = target.get(x, y);
             let col = match (m, t) {
                 (true, true) => {
                     both += 1;
@@ -63,11 +68,29 @@ pub fn deviation_overlay(grid: &Grid, r: &RefImage) -> OverlayResult {
             rgb[i * 3..i * 3 + 3].copy_from_slice(&col);
         }
     }
-    let n = (w * h).max(1) as f32;
+    (encode_rgb_png(&rgb, w, h), missing, excess, both)
+}
+
+/// Overlay PNG of any model mask against a target mask (same pixel classes
+/// and colours as [`deviation_overlay`]); returns an empty image for masks of
+/// different sizes.
+pub fn mask_overlay_png(model: &crate::mask::Mask, target: &crate::mask::Mask) -> Vec<u8> {
+    if model.width != target.width || model.height != target.height {
+        return Vec::new();
+    }
+    paint_overlay(model, target).0
+}
+
+/// Colours: overlap gray-green, reference contour white, reference-only blue
+/// (material is missing), model-only red (excess material).
+pub fn deviation_overlay(grid: &Grid, r: &RefImage) -> OverlayResult {
+    let model = model_mask(grid, r, 1);
+    let (png, missing, excess, both) = paint_overlay(&model, &r.mask);
+    let n = (r.width * r.height).max(1) as f32;
     OverlayResult {
-        width: w,
-        height: h,
-        png: encode_rgb_png(&rgb, w, h),
+        width: r.width,
+        height: r.height,
+        png,
         iou: iou_masks(&model, &r.mask),
         missing_frac: missing as f32 / n,
         excess_frac: excess as f32 / n,

@@ -538,11 +538,52 @@ pub struct RefAddArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct RefAddMaskArgs {
+    /// Reference id (or use `view`; omitted = the only reference).
+    #[serde(default)]
+    pub ref_id: Option<u32>,
+    /// Reference view name (used when `ref_id` is omitted).
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Feature name: matches a document region name (e.g. "mouth", "eye_l").
+    pub region: String,
+    /// Path to the mask image (PNG/JPEG/BMP): a shape on a plain background
+    /// or alpha; must have the same size as the reference image.
+    pub image_path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RegionMaskArgs {
+    /// Reference id (or use `view`; omitted = the only reference).
+    #[serde(default)]
+    pub ref_id: Option<u32>,
+    /// Reference view name.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Document region name (attach its reference mask with ref_add_mask first).
+    pub region: String,
+    /// Target raster size in pixels (long side); default = reference resolution.
+    #[serde(default)]
+    pub px: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct LandmarkArg {
     /// Landmark name; the same name in two views marks the same 3D point.
     pub name: String,
     /// Pixel coordinates [px, py] in the reference image.
     pub pixel: [f32; 2],
+    /// Optional document region name: the error is measured from the region's
+    /// anchor point to the viewing line (single view) or to the triangulated
+    /// target (two non-parallel views) instead of the surface hit.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Anchor rule for a region landmark: "centroid" (default) or "extreme".
+    #[serde(default)]
+    pub anchor: Option<String>,
+    /// Direction [x, y, z] in world mm for the "extreme" anchor.
+    #[serde(default)]
+    pub dir: Option<P3>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -746,15 +787,22 @@ fn tool_defs() -> Vec<ToolDef> {
             schema: schema_of::<RefAddArgs>,
         },
         ToolDef {
+            name: "ref_add_mask",
+            description: "Attach a named feature mask (region ROI, e.g. mouth or eye) to a reference: shape on a plain background or alpha, same size as the reference; the name matches a document region.",
+            kind: StateMutating,
+            undoable: false,
+            schema: schema_of::<RefAddMaskArgs>,
+        },
+        ToolDef {
             name: "ref_landmarks",
-            description: "Store named 2D landmarks (pixel coordinates) on a reference; the same name in two views defines one 3D target.",
+            description: "Store named 2D landmarks (pixel coordinates) on a reference; the same name in two views defines one 3D target. With region (+ anchor centroid|extreme, dir for extreme) the error is measured from the region anchor to the viewing line.",
             kind: StateMutating,
             undoable: false,
             schema: schema_of::<RefLandmarksArgs>,
         },
         ToolDef {
             name: "landmark_error",
-            description: "Distance in mm from each landmark's 3D target to the current model surface (p95, max, items).",
+            description: "Distance in mm from each landmark to the current model: target-to-surface for plain landmarks, region anchor-to-line/target for region-tied ones (p95, max, items with region/anchor).",
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<LandmarkErrorArgs>,
@@ -765,6 +813,13 @@ fn tool_defs() -> Vec<ToolDef> {
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<SilhouetteArgs>,
+        },
+        ToolDef {
+            name: "region_mask",
+            description: "Compare a model region's projected mask (inside cells labelled with the region) with the named feature mask of a reference: IoU, chamfer_mm, fractions, mask PNG and overlay PNG.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<RegionMaskArgs>,
         },
         ToolDef {
             name: "render",
@@ -1960,6 +2015,61 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             );
             observed(data, summary)
         }
+        "ref_add_mask" => {
+            let a: RefAddMaskArgs = parse(args)?;
+            if a.region.trim().is_empty() || a.region.len() > 40 {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "имя региона маски: 1..40 символов",
+                ));
+            }
+            let (ref_id, view, rw, rh) = {
+                let r = resolve_ref_by(&session.doc, a.ref_id, a.view.as_deref())?;
+                (r.id, r.view.clone(), r.width, r.height)
+            };
+            let mask = refs::load_mask(std::path::Path::new(&a.image_path))
+                .map_err(|e| ToolError::new("INVALID_ARGS", e.to_string()))?;
+            if mask.width != rw || mask.height != rh {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    format!(
+                        "размер маски {}×{} не совпадает с референсом #{ref_id} ({rw}×{rh})",
+                        mask.width, mask.height
+                    ),
+                ));
+            }
+            let stats = refs::MaskStats::of(&mask);
+            let count = session
+                .doc
+                .refs
+                .set_feature_mask(ref_id, &a.region, mask.clone())
+                .ok_or_else(|| {
+                    ToolError::new(
+                        "INVALID_ARGS",
+                        format!("референс #{ref_id} не найден или на нём уже 16 масок фич"),
+                    )
+                })?;
+            let png = session.save_artifact("png", &refs::mask_to_png(&mask))?;
+            let data = json!({
+                "ref_id": ref_id,
+                "view": view,
+                "region": a.region,
+                "width": mask.width,
+                "height": mask.height,
+                "foreground_frac": round(stats.foreground_frac, 3),
+                "bbox_px": stats.bbox_px.map(|b| json!(b)),
+                "masks": count,
+                "mask_png": png,
+            });
+            let summary = format!(
+                "маска фичи «{}» на референсе #{ref_id} «{view}»: {}×{} px, {:.1}% кадра, масок на референсе {count}",
+                a.region,
+                mask.width,
+                mask.height,
+                stats.foreground_frac * 100.0
+            );
+            observed(data, summary)
+        }
         "ref_landmarks" => {
             let a: RefLandmarksArgs = parse(args)?;
             let (w, h, rect, view) = {
@@ -1971,6 +2081,8 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             if a.landmarks.is_empty() || a.landmarks.len() > 50 {
                 return Err(ToolError::new("INVALID_ARGS", "landmarks: 1..=50"));
             }
+            let grid = session.doc.grid().clone();
+            let mut parsed: Vec<(refs::Landmark, Value)> = Vec::with_capacity(a.landmarks.len());
             for l in &a.landmarks {
                 if l.name.trim().is_empty() || l.name.len() > 40 {
                     return Err(ToolError::new(
@@ -1988,23 +2100,97 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                         ),
                     ));
                 }
-            }
-            let mut items = Vec::new();
-            for l in &a.landmarks {
-                session
-                    .doc
-                    .refs
-                    .set_landmark(a.ref_id, &l.name, l.pixel)
-                    .ok_or_else(|| {
-                        ToolError::new("NOT_FOUND", format!("референс {} не найден", a.ref_id))
-                    })?;
+                let mut anchor = refs::LandmarkAnchor::Centroid;
+                let mut dir = None;
+                if let Some(region) = &l.region {
+                    if region.trim().is_empty() || region.len() > 40 {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "имя региона лендмарка: 1..40 символов",
+                        ));
+                    }
+                    if grid.region_by_name(region).is_none() {
+                        return Err(ToolError::new(
+                            "NOT_FOUND",
+                            format!(
+                                "регион «{region}» не найден: сначала assign_region или add_primitive с region"
+                            ),
+                        ));
+                    }
+                    match l.anchor.as_deref() {
+                        None | Some("centroid") => {}
+                        Some("extreme") => anchor = refs::LandmarkAnchor::Extreme,
+                        Some(other) => {
+                            return Err(ToolError::new(
+                                "INVALID_ARGS",
+                                format!(
+                                    "anchor должен быть centroid или extreme, получено «{other}»"
+                                ),
+                            ));
+                        }
+                    }
+                    if anchor == refs::LandmarkAnchor::Extreme {
+                        let d = l.dir.ok_or_else(|| {
+                            ToolError::new(
+                                "INVALID_ARGS",
+                                format!(
+                                    "лендмарк «{}»: для anchor extreme нужен dir [x, y, z]",
+                                    l.name
+                                ),
+                            )
+                        })?;
+                        let v = vec3(d);
+                        if !v.is_finite() || v.length() < 1e-6 {
+                            return Err(ToolError::new(
+                                "INVALID_ARGS",
+                                format!(
+                                    "лендмарк «{}»: dir должен быть ненулевым конечным вектором",
+                                    l.name
+                                ),
+                            ));
+                        }
+                        dir = Some(v);
+                    }
+                } else if l.anchor.is_some() || l.dir.is_some() {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        format!(
+                            "лендмарк «{}»: anchor/dir задаются только вместе с region",
+                            l.name
+                        ),
+                    ));
+                }
                 let world =
                     rect.origin + rect.u_mm * (l.pixel[0] / w) + rect.v_mm * (l.pixel[1] / h);
-                items.push(json!({
+                let mut item = json!({
                     "name": l.name,
                     "pixel": [round(l.pixel[0], 2), round(l.pixel[1], 2)],
                     "world": v3_json(world, 2),
-                }));
+                });
+                if let Some(region) = &l.region {
+                    item["region"] = json!(region);
+                    item["anchor"] = json!(anchor.name());
+                    if let Some(d) = dir {
+                        item["dir"] = v3_json(d, 2);
+                    }
+                }
+                parsed.push((
+                    refs::Landmark {
+                        name: l.name.clone(),
+                        pixel: l.pixel,
+                        region: l.region.clone(),
+                        anchor,
+                        dir,
+                    },
+                    item,
+                ));
+            }
+            let mut items = Vec::with_capacity(parsed.len());
+            for (lm, item) in parsed {
+                session.doc.refs.set_landmark(a.ref_id, lm).ok_or_else(|| {
+                    ToolError::new("NOT_FOUND", format!("референс {} не найден", a.ref_id))
+                })?;
+                items.push(item);
             }
             let count = session
                 .doc
@@ -2012,10 +2198,16 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 .get(a.ref_id)
                 .map(|r| r.landmarks.len())
                 .unwrap_or(0);
+            let n_region = a.landmarks.iter().filter(|l| l.region.is_some()).count();
+            let reg_note = if n_region > 0 {
+                format!(", из них региональных {n_region}")
+            } else {
+                String::new()
+            };
             observed(
                 json!({"ref_id": a.ref_id, "count": count, "items": items}),
                 format!(
-                    "лендмарки «{view}»: добавлено {}, всего {count}",
+                    "лендмарки «{view}»: добавлено {}{reg_note}, всего {count}",
                     a.landmarks.len()
                 ),
             )
@@ -2064,11 +2256,18 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 .iter()
                 .take(20)
                 .map(|e| {
-                    json!({
+                    let mut item = json!({
                         "name": e.name,
                         "error_mm": round(e.error_mm, 3),
                         "target": v3_json(e.target, 2),
-                    })
+                    });
+                    if let Some(region) = &e.region {
+                        item["region"] = json!(region);
+                    }
+                    if let Some(anchor) = e.anchor {
+                        item["anchor"] = v3_json(anchor, 2);
+                    }
+                    item
                 })
                 .collect();
             let worst = errs
@@ -2124,6 +2323,64 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 format!(
                     "силуэт «{}»: IoU {:.3} с референсом, контур (chamfer) {:.2} мм, PNG: {png}",
                     r.view, iou, chamfer
+                ),
+            )
+        }
+        "region_mask" => {
+            let a: RegionMaskArgs = parse(args)?;
+            if session.doc.grid().region_by_name(&a.region).is_none() {
+                return Err(ToolError::new(
+                    "NOT_FOUND",
+                    format!("регион «{}» не найден", a.region),
+                ));
+            }
+            let r = resolve_ref_by(&session.doc, a.ref_id, a.view.as_deref())?.clone();
+            if r.feature_mask(&a.region).is_none() {
+                return Err(ToolError::new(
+                    "NOT_FOUND",
+                    format!(
+                        "у референса #{} «{}» нет маски фичи «{}»: сначала ref_add_mask",
+                        r.id, r.view, a.region
+                    ),
+                ));
+            }
+            let mut step = 1usize;
+            if let Some(px) = a.px {
+                let px = px.clamp(16, 512) as usize;
+                let long = r.width.max(r.height);
+                if px < long {
+                    step = long.div_ceil(px).max(1);
+                }
+            }
+            let m = refs::region_mask_metrics(session.doc.grid(), &r, &a.region, step).ok_or_else(
+                || {
+                    ToolError::new(
+                        "NOT_FOUND",
+                        format!("регион «{}» или маска фичи не найдены", a.region),
+                    )
+                },
+            )?;
+            let mask_png = session.save_artifact("png", &refs::mask_to_png(&m.model))?;
+            let overlay_png =
+                session.save_artifact("png", &refs::mask_overlay_png(&m.model, &m.target))?;
+            let data = json!({
+                "ref_id": r.id,
+                "view": r.view,
+                "region": a.region,
+                "size_px": [m.width, m.height],
+                "iou": round(m.iou, 4),
+                "chamfer_mm": round(m.chamfer_mm, 3),
+                "model_frac": round(m.model_frac, 4),
+                "ref_frac": round(m.ref_frac, 4),
+                "bounds_px": m.model.bbox().map(|b| json!(b)),
+                "mask_png": mask_png,
+                "overlay_png": overlay_png,
+            });
+            observed(
+                data,
+                format!(
+                    "маска региона «{}»: IoU {:.3} с референсом, контур {:.2} мм, PNG: {overlay_png}",
+                    a.region, m.iou, m.chamfer_mm
                 ),
             )
         }

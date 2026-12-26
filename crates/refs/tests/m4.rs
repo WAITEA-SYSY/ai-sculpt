@@ -2,10 +2,11 @@
 
 use glam::Vec3;
 use sculpt_refs::{
-    Mask, RefImage, RefStore, WorldRect, decode_png, landmark_errors, landmark_target, load_mask,
-    mask_to_reference_png, model_mask, p95, silhouette_metrics, write_png,
+    FeatureMask, Landmark, LandmarkAnchor, Mask, RefImage, RefStore, WorldRect, decode_png,
+    landmark_errors, landmark_target, load_mask, mask_to_reference_png, model_mask, p95,
+    region_anchor, region_mask_metrics, region_model_mask, silhouette_metrics, write_png,
 };
-use sculpt_sdf::{Grid, Primitive};
+use sculpt_sdf::{Grid, Primitive, Selector};
 
 fn sphere(center: Vec3, r: f32) -> Grid {
     let mut g = Grid::new(0.25, 4.0);
@@ -43,6 +44,7 @@ fn ref_image(id: u32, view: &str, rect: WorldRect, mask: Mask) -> RefImage {
         mask,
         source_path: String::new(),
         landmarks: Vec::new(),
+        feature_masks: Vec::new(),
     }
 }
 
@@ -160,8 +162,12 @@ fn landmarks_two_views_intersect_and_single_view_hits_surface() {
     );
 
     // Both views: the two viewing lines intersect exactly at P.
-    store.set_landmark(front_id, "probe", fp).unwrap();
-    store.set_landmark(side_id, "probe", sp).unwrap();
+    store
+        .set_landmark(front_id, Landmark::new("probe", fp))
+        .unwrap();
+    store
+        .set_landmark(side_id, Landmark::new("probe", sp))
+        .unwrap();
     let target = landmark_target(&store, &g, "probe").unwrap();
     assert!((target - p).length() < 1e-3, "two-view target {target:?}");
 
@@ -179,7 +185,7 @@ fn landmarks_two_views_intersect_and_single_view_hits_surface() {
     // Single view: the target lies on the surface visible from the +normal
     // side of the front view (normal is -Z, so the visible point is (0,0,-10)).
     store
-        .set_landmark(front_id, "front_only", [30.0, 50.0])
+        .set_landmark(front_id, Landmark::new("front_only", [30.0, 50.0]))
         .unwrap();
     let t = landmark_target(&store, &g, "front_only").unwrap();
     assert!(
@@ -225,4 +231,264 @@ fn landmarks_two_views_intersect_and_single_view_hits_surface() {
     // Unknown landmark name yields an empty error list.
     assert!(landmark_errors(&store, &g, Some(&["missing".to_string()])).is_empty());
     assert!(landmark_target(&store, &g, "missing").is_none());
+}
+
+#[test]
+fn region_landmarks_measure_anchor_offset() {
+    // Body sphere r=8 at the origin plus a separate ear sphere r=3.5 at (11.5, 0, 0),
+    // the ear region is the sphere around the ear centre minus the body side.
+    let mut g = sphere(Vec3::ZERO, 8.0);
+    g.add_primitive(&Primitive::sphere(Vec3::new(11.5, 0.0, 0.0), 3.5));
+    g.assign_region(
+        &Selector::Sphere {
+            center: Vec3::new(11.5, 0.0, 0.0),
+            radius: 3.2,
+        },
+        "ear",
+        None,
+    )
+    .unwrap();
+
+    // Region anchors: centroid ~ sphere centre, extreme along +X ~ ear tip.
+    let centroid = region_anchor(&g, "ear", LandmarkAnchor::Centroid, None).unwrap();
+    assert!(
+        (centroid - Vec3::new(11.5, 0.0, 0.0)).length() < 0.25,
+        "ear centroid {centroid:?}"
+    );
+    let tip = region_anchor(&g, "ear", LandmarkAnchor::Extreme, Some(Vec3::X)).unwrap();
+    assert!(
+        tip.x > 13.9 && tip.x < 14.9 && tip.y.abs() < 0.2 && tip.z.abs() < 0.2,
+        "ear tip {tip:?}"
+    );
+    assert!(region_anchor(&g, "ear", LandmarkAnchor::Extreme, None).is_none());
+    assert!(region_anchor(&g, "ear", LandmarkAnchor::Extreme, Some(Vec3::ZERO)).is_none());
+    assert!(region_anchor(&g, "missing", LandmarkAnchor::Centroid, None).is_none());
+    let body_centroid = region_anchor(&g, "body", LandmarkAnchor::Centroid, None).unwrap();
+    assert!(body_centroid.x < 3.0, "body centroid {body_centroid:?}");
+
+    // Front view: plane z = 0, 0.5 mm/px. The centroid has z = 0, so its pixel
+    // line passes through it: the error must be ~0.
+    let mut store = RefStore::new();
+    store.add(
+        "front",
+        front_rect(),
+        "front.png",
+        Mask::filled(60, 60, false),
+    );
+    let front = store.get(1).unwrap().clone();
+    let cp = front.world_to_pixel(centroid).unwrap();
+    store
+        .set_landmark(
+            1,
+            Landmark::on_region("ear_c", cp, "ear", LandmarkAnchor::Centroid, None),
+        )
+        .unwrap();
+
+    // Tip landmark with an extreme anchor: pixel = projection of the tip.
+    let tp = front.world_to_pixel(tip).unwrap();
+    store
+        .set_landmark(
+            1,
+            Landmark::on_region("ear_tip", tp, "ear", LandmarkAnchor::Extreme, Some(Vec3::X)),
+        )
+        .unwrap();
+
+    let errs = landmark_errors(&store, &g, None);
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    for e in &errs {
+        assert_eq!(e.region.as_deref(), Some("ear"));
+        assert!(e.anchor.is_some());
+        assert!(e.error_mm < 0.2, "{} error {}", e.name, e.error_mm);
+    }
+    // Two-view? No: single view, target is the nearest point on the pixel line.
+    let ec = errs.iter().find(|e| e.name == "ear_c").unwrap();
+    assert!((ec.target - centroid).length() < 0.05);
+
+    // Shift the centroid pixel by 6 px along u (3 mm) and 4 px along v (2 mm):
+    // the error is the in-plane offset, sqrt(3^2 + 2^2) = 3.606 mm.
+    store
+        .set_landmark(
+            1,
+            Landmark::on_region(
+                "ear_c",
+                [cp[0] + 6.0, cp[1] + 4.0],
+                "ear",
+                LandmarkAnchor::Centroid,
+                None,
+            ),
+        )
+        .unwrap();
+    let errs = landmark_errors(&store, &g, Some(&["ear_c".to_string()]));
+    let want = (3.0f32 * 3.0 + 2.0 * 2.0).sqrt();
+    assert!(
+        (errs[0].error_mm - want).abs() < 0.2,
+        "offset error {} vs {want}",
+        errs[0].error_mm
+    );
+
+    // Second view (plane x = 0): with both views the target is triangulated;
+    // the error is the 3D distance from the anchor to the triangulated point.
+    store.add("side", side_rect(), "side.png", Mask::filled(60, 60, false));
+    let side = store.get(2).unwrap().clone();
+    let sp = side.world_to_pixel(centroid).unwrap();
+    // Restore the exact front pixel and add the exact side pixel: error ~ 0.
+    store
+        .set_landmark(
+            1,
+            Landmark::on_region("ear_c", cp, "ear", LandmarkAnchor::Centroid, None),
+        )
+        .unwrap();
+    store
+        .set_landmark(
+            2,
+            Landmark::on_region("ear_c", sp, "ear", LandmarkAnchor::Centroid, None),
+        )
+        .unwrap();
+    let errs = landmark_errors(&store, &g, Some(&["ear_c".to_string()]));
+    assert!(
+        errs[0].error_mm < 0.15,
+        "two-view error {}",
+        errs[0].error_mm
+    );
+    assert!(
+        (errs[0].target - centroid).length() < 0.15,
+        "triangulated target {:?}",
+        errs[0].target
+    );
+    // Move the front pixel 6 px (3 mm along X): the triangulated target moves 3 mm in X.
+    store
+        .set_landmark(
+            1,
+            Landmark::on_region(
+                "ear_c",
+                [cp[0] + 6.0, cp[1]],
+                "ear",
+                LandmarkAnchor::Centroid,
+                None,
+            ),
+        )
+        .unwrap();
+    let errs = landmark_errors(&store, &g, Some(&["ear_c".to_string()]));
+    assert!(
+        (errs[0].error_mm - 3.0).abs() < 0.2,
+        "two-view offset error {}",
+        errs[0].error_mm
+    );
+
+    // A region landmark whose region does not exist on the model is skipped.
+    store
+        .set_landmark(
+            1,
+            Landmark::on_region(
+                "ghost",
+                cp,
+                "no_such_region",
+                LandmarkAnchor::Centroid,
+                None,
+            ),
+        )
+        .unwrap();
+    assert!(landmark_errors(&store, &g, Some(&["ghost".to_string()])).is_empty());
+}
+
+#[test]
+fn region_mask_metrics_and_feature_masks() {
+    // Body sphere r=8 at the origin plus a separate ear sphere r=3.5 at (11.5, 0, 0).
+    let mut g = sphere(Vec3::ZERO, 8.0);
+    g.add_primitive(&Primitive::sphere(Vec3::new(11.5, 0.0, 0.0), 3.5));
+    g.assign_region(
+        &Selector::Sphere {
+            center: Vec3::new(11.5, 0.0, 0.0),
+            radius: 3.45,
+        },
+        "ear",
+        None,
+    )
+    .unwrap();
+
+    let mut r = ref_image(1, "front", front_rect(), Mask::filled(60, 60, false));
+    r.mask = model_mask(&g, &r, 1);
+
+    // No feature mask yet: metrics unavailable, model mask still available.
+    assert!(region_model_mask(&g, &r, "ear", 1).is_some());
+    assert!(region_mask_metrics(&g, &r, "ear", 1).is_none());
+    assert!(region_model_mask(&g, &r, "nope", 1).is_none());
+
+    // Hand-built feature mask: a circle of radius 3.45 mm around (11.5, 0) in
+    // the front rect (60x60 px, 0.5 mm/px, u = +X, v = -Z).
+    let disc = |cx: f32, radius: f32| -> Mask {
+        let mut m = Mask::filled(60, 60, false);
+        for py in 0..60 {
+            for px in 0..60 {
+                let wx = -15.0 + (px as f32 + 0.5) * 0.5;
+                let wz = 15.0 - (py as f32 + 0.5) * 0.5;
+                if ((wx - cx).powi(2) + wz * wz).sqrt() <= radius {
+                    m.set(px, py, true);
+                }
+            }
+        }
+        m
+    };
+    let ear_mask = disc(11.5, 3.45);
+    let ear_count = ear_mask.count();
+    r.feature_masks.push(FeatureMask {
+        name: "ear".to_string(),
+        mask: ear_mask.clone(),
+    });
+    let m = region_mask_metrics(&g, &r, "ear", 1).unwrap();
+    assert_eq!((m.width, m.height), (60, 60));
+    assert_eq!(m.target.count(), ear_count);
+    assert!(
+        m.iou > 0.9 && m.iou <= 1.0,
+        "ear mask IoU {} (model {} px, ref {} px)",
+        m.iou,
+        m.model.count(),
+        m.target.count()
+    );
+    assert!(m.chamfer_mm < 0.6, "ear chamfer {}", m.chamfer_mm);
+    assert!(
+        m.model_frac > 0.02 && m.model_frac < 0.15,
+        "model frac {}",
+        m.model_frac
+    );
+    assert!((m.ref_frac - ear_count as f32 / 3600.0).abs() < 1e-6);
+
+    // The body region is a completely different mask: low IoU against the ear disc.
+    r.feature_masks.push(FeatureMask {
+        name: "body".to_string(),
+        mask: ear_mask.clone(),
+    });
+    let mb = region_mask_metrics(&g, &r, "body", 1).unwrap();
+    assert!(mb.iou < 0.3, "body vs ear disc IoU {}", mb.iou);
+    assert!(
+        mb.model.count() > 2 * m.model.count(),
+        "body is much larger than the ear"
+    );
+
+    // Downsampled by 2: same picture at 30x30.
+    let md = region_mask_metrics(&g, &r, "ear", 2).unwrap();
+    assert_eq!((md.width, md.height), (30, 30));
+    assert!(md.iou > 0.85, "downsampled ear IoU {}", md.iou);
+
+    // Shifted feature mask (2 mm in X): IoU follows the analytic two-circle lens.
+    *r.feature_masks
+        .iter_mut()
+        .find(|f| f.name == "ear")
+        .unwrap() = FeatureMask {
+        name: "ear".to_string(),
+        mask: disc(9.5, 3.45),
+    };
+    let ms = region_mask_metrics(&g, &r, "ear", 1).unwrap();
+    let (rr, d) = (3.45f32, 2.0f32);
+    let lens = 2.0 * rr * rr * (d / (2.0 * rr)).acos() - 0.5 * d * (4.0 * rr * rr - d * d).sqrt();
+    let iou_exact = lens / (2.0 * std::f32::consts::PI * rr * rr - lens);
+    assert!(
+        (ms.iou - iou_exact).abs() < 0.06,
+        "shifted mask IoU {} vs analytic {iou_exact}",
+        ms.iou
+    );
+    println!(
+        "model ear iou {} chamfer {}; shifted iou {} (analytic {iou_exact}); body iou {}",
+        m.iou, m.chamfer_mm, ms.iou, mb.iou
+    );
 }

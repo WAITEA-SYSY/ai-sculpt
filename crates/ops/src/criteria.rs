@@ -5,7 +5,10 @@
 //! arguments, a comparison operator and a target value.
 
 use schemars::JsonSchema;
-use sculpt_refs::{RefImage, landmark_errors_indexed, p95 as landmark_p95, silhouette_metrics};
+use sculpt_refs::{
+    RefImage, landmark_errors_indexed, max_error as landmark_max_error, p95 as landmark_p95,
+    region_mask_metrics, silhouette_metrics,
+};
 use sculpt_sdf::block::BS;
 use sculpt_sdf::{Grid, region_in_subtree};
 use serde::{Deserialize, Serialize};
@@ -264,6 +267,27 @@ fn eval_metric(doc: &Document, metric: &str, args: &Value) -> Result<f64, String
             let r = resolve_ref(doc, args)?;
             Ok(silhouette_metrics(grid, r).iou as f64)
         }
+        "region.iou" | "region.chamfer_mm" => {
+            let r = resolve_ref(doc, args)?;
+            let region = args
+                .get("region")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("metric '{metric}' requires args.region (region name)"))?;
+            if grid.region_by_name(region).is_none() {
+                return Err(format!("регион '{region}' не найден"));
+            }
+            let m = region_mask_metrics(grid, r, region, 1).ok_or_else(|| {
+                format!(
+                    "у референса #{} нет маски фичи '{region}': сначала ref_add_mask",
+                    r.id
+                )
+            })?;
+            if metric == "region.iou" {
+                Ok(m.iou as f64)
+            } else {
+                Ok(m.chamfer_mm as f64)
+            }
+        }
         "landmark.error_p95_mm" | "landmark.error_mm" => {
             let names: Option<Vec<String>> = args.get("names").and_then(Value::as_array).map(|a| {
                 a.iter()
@@ -279,6 +303,22 @@ fn eval_metric(doc: &Document, metric: &str, args: &Value) -> Result<f64, String
                 return Err("лендмарки не заданы (ref_landmarks) или референсов нет".into());
             }
             Ok(landmark_p95(&errs) as f64)
+        }
+        "landmark.error_max_mm" => {
+            let names: Option<Vec<String>> = args.get("names").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            });
+            let index = doc
+                .surface_index_of(doc.current_id())
+                .map_err(|e| e.to_string())?;
+            let errs = landmark_errors_indexed(&doc.refs, grid, &index, names.as_deref());
+            if errs.is_empty() {
+                return Err("лендмарки не заданы (ref_landmarks) или референсов нет".into());
+            }
+            Ok(landmark_max_error(&errs) as f64)
         }
         other => Err(format!("metric '{other}' is not available yet")),
     }

@@ -3,7 +3,7 @@
 
 use glam::Vec3;
 use sculpt_measure as m;
-use sculpt_sdf::block::{BS, local_index};
+use sculpt_sdf::block::{BS, BlockKey, local_index};
 use sculpt_sdf::{Grid, SdfError, Selector};
 
 use crate::mask::{Mask, chamfer_mm, downsample_mask, iou_masks};
@@ -228,6 +228,19 @@ pub fn inside_points(grid: &Grid) -> Vec<Vec3> {
 /// its projected corners. `morph` (if given) is applied to points before
 /// projection, so the morph search never rebuilds the field.
 fn projected_mask(grid: &Grid, points: &[Vec3], r: &RefImage, morph: Option<&MorphParams>) -> Mask {
+    let solids: Vec<BlockKey> = grid.solid.iter_set().collect();
+    projected_mask_with(grid, points, &solids, r, morph)
+}
+
+/// Projection of `points` plus the convex hulls of the projected corners of
+/// `solids` (solid blocks wholly inside the shape).
+pub(crate) fn projected_mask_with(
+    grid: &Grid,
+    points: &[Vec3],
+    solids: &[BlockKey],
+    r: &RefImage,
+    morph: Option<&MorphParams>,
+) -> Mask {
     let (cw, ch) = (r.width, r.height);
     let mut mask = Mask::filled(cw, ch, false);
     let uu = r.rect.u_mm.length_squared();
@@ -294,7 +307,7 @@ fn projected_mask(grid: &Grid, points: &[Vec3], r: &RefImage, morph: Option<&Mor
             p.x * ay.x + p.y * ay.y + p.z * ay.z + oy,
         )
     };
-    for key in grid.solid.iter_set() {
+    for &key in solids {
         let o = key.origin_cell().as_vec3() * grid.h;
         let mut pts = [(0.0f32, 0.0f32); 8];
         for (i, pt) in pts.iter_mut().enumerate() {

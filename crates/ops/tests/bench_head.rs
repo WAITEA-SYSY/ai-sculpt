@@ -80,6 +80,7 @@ fn truth_refs(out: &Path) -> (PathBuf, PathBuf) {
         mask: placeholder.clone(),
         source_path: String::new(),
         landmarks: Vec::new(),
+        feature_masks: Vec::new(),
     };
     let front = model_mask(&truth, &mk(front_rect()), 1);
     let side = model_mask(&truth, &mk(side_rect()), 1);
@@ -151,6 +152,7 @@ fn bench_micro_head() {
         mask: img,
         source_path: String::new(),
         landmarks: Vec::new(),
+        feature_masks: Vec::new(),
     };
     timed("model_mask (full res)", || {
         sculpt_refs::model_mask(&g, &r, 1)

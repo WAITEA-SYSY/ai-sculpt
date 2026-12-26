@@ -17,14 +17,95 @@ pub struct WorldRect {
     pub v_mm: Vec3,
 }
 
+/// How a region-tied landmark picks its anchor point on the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LandmarkAnchor {
+    /// Volume centroid of the region's solid.
+    #[default]
+    Centroid,
+    /// Centre of the region cells farthest along `dir` (world mm).
+    Extreme,
+}
+
+impl LandmarkAnchor {
+    /// Stable name used in tool arguments and reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            LandmarkAnchor::Centroid => "centroid",
+            LandmarkAnchor::Extreme => "extreme",
+        }
+    }
+
+    /// Parses the tool-level anchor name; `None` means the default `centroid`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "centroid" => Some(LandmarkAnchor::Centroid),
+            "extreme" => Some(LandmarkAnchor::Extreme),
+            _ => None,
+        }
+    }
+}
+
 /// A named 2D landmark in reference pixels.
+///
+/// A plain landmark (`region == None`) is matched against the model surface
+/// on its viewing line(s). A region-tied landmark names a document region:
+/// its error is the distance between the region's anchor point (centroid or
+/// extreme along `dir`) and the landmark's viewing line (single view) or the
+/// triangulated target (two non-parallel views), so it measures where a named
+/// feature actually sits instead of whether the ray hits the surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Landmark {
     pub name: String,
     pub pixel: [f32; 2],
+    /// Optional document region name.
+    pub region: Option<String>,
+    /// Anchor rule for a region-tied landmark.
+    pub anchor: LandmarkAnchor,
+    /// Direction for an `Extreme` anchor (world mm, need not be unit).
+    pub dir: Option<Vec3>,
 }
 
-/// One reference view: silhouette mask + world mapping + landmarks.
+impl Landmark {
+    /// Plain pixel landmark (no region).
+    pub fn new(name: &str, pixel: [f32; 2]) -> Self {
+        Self {
+            name: name.to_string(),
+            pixel,
+            region: None,
+            anchor: LandmarkAnchor::Centroid,
+            dir: None,
+        }
+    }
+
+    /// Region-tied landmark: error from the region anchor to the viewing line.
+    pub fn on_region(
+        name: &str,
+        pixel: [f32; 2],
+        region: &str,
+        anchor: LandmarkAnchor,
+        dir: Option<Vec3>,
+    ) -> Self {
+        Self {
+            name: name.to_string(),
+            pixel,
+            region: Some(region.to_string()),
+            anchor,
+            dir,
+        }
+    }
+}
+
+/// A named feature mask (ROI) on a reference image. The name matches a
+/// document region (e.g. `"mouth"`, `"eye_l"`): the model's projection of that
+/// region is compared with this mask.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeatureMask {
+    pub name: String,
+    pub mask: Mask,
+}
+
+/// One reference view: silhouette mask + world mapping + landmarks + feature masks.
 #[derive(Clone, Debug)]
 pub struct RefImage {
     pub id: u32,
@@ -36,6 +117,8 @@ pub struct RefImage {
     pub mask: Mask,
     pub source_path: String,
     pub landmarks: Vec<Landmark>,
+    /// Named feature masks (same pixel grid as `mask`).
+    pub feature_masks: Vec<FeatureMask>,
 }
 
 impl RefImage {
@@ -81,6 +164,14 @@ impl RefImage {
     pub fn stats(&self) -> MaskStats {
         MaskStats::of(&self.mask)
     }
+
+    /// Feature mask with the given name, if attached.
+    pub fn feature_mask(&self, name: &str) -> Option<&Mask> {
+        self.feature_masks
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| &f.mask)
+    }
 }
 
 /// All reference views of a document (ids start at 1).
@@ -111,6 +202,7 @@ impl RefStore {
             mask,
             source_path: source_path.to_string(),
             landmarks: Vec::new(),
+            feature_masks: Vec::new(),
         });
         id
     }
@@ -139,20 +231,38 @@ impl RefStore {
         self.refs.is_empty()
     }
 
-    /// Replaces (or adds) a landmark on a reference. Returns the new count.
-    pub fn set_landmark(&mut self, id: u32, name: &str, pixel: [f32; 2]) -> Option<usize> {
+    /// Replaces (or adds) a landmark on a reference (matched by name).
+    /// Returns the new count, or `None` for an unknown reference or a full
+    /// landmark list (100 entries, which is never reached for a replace).
+    pub fn set_landmark(&mut self, id: u32, landmark: Landmark) -> Option<usize> {
         let r = self.get_mut(id)?;
-        if let Some(l) = r.landmarks.iter_mut().find(|l| l.name == name) {
-            l.pixel = pixel;
+        if let Some(l) = r.landmarks.iter_mut().find(|l| l.name == landmark.name) {
+            *l = landmark;
         } else {
             if r.landmarks.len() >= 100 {
                 return None;
             }
-            r.landmarks.push(Landmark {
-                name: name.to_string(),
-                pixel,
-            });
+            r.landmarks.push(landmark);
         }
         Some(r.landmarks.len())
+    }
+
+    /// Replaces (or adds) a named feature mask on a reference. Returns the
+    /// number of feature masks, or `None` for an unknown reference or a full
+    /// list (16 masks, which is never reached for a replace).
+    pub fn set_feature_mask(&mut self, id: u32, name: &str, mask: Mask) -> Option<usize> {
+        let r = self.get_mut(id)?;
+        if let Some(f) = r.feature_masks.iter_mut().find(|f| f.name == name) {
+            f.mask = mask;
+        } else {
+            if r.feature_masks.len() >= 16 {
+                return None;
+            }
+            r.feature_masks.push(FeatureMask {
+                name: name.to_string(),
+                mask,
+            });
+        }
+        Some(r.feature_masks.len())
     }
 }

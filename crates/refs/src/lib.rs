@@ -4,6 +4,7 @@ pub mod fit;
 pub mod landmark;
 pub mod mask;
 pub mod overlay;
+pub mod region;
 pub mod store;
 
 pub use fit::{
@@ -11,14 +12,16 @@ pub use fit::{
     iou_model_ref, iou_morphed, model_mask, silhouette_metrics,
 };
 pub use landmark::{
-    LandmarkError, landmark_errors, landmark_errors_indexed, landmark_line, landmark_target, p95,
+    LandmarkError, landmark_errors, landmark_errors_indexed, landmark_line, landmark_target,
+    max_error, p95, region_anchor,
 };
 pub use mask::{
     Mask, MaskStats, boundary_pixels, chamfer_mm, decode_png, downsample_mask,
     extract_mask_from_image, iou_masks, load_mask, mask_to_png, mask_to_reference_png, write_png,
 };
-pub use overlay::{OverlayResult, deviation_overlay};
-pub use store::{Landmark, RefImage, RefStore, WorldRect};
+pub use overlay::{OverlayResult, deviation_overlay, mask_overlay_png};
+pub use region::{RegionMaskMetrics, region_mask_metrics, region_model_mask};
+pub use store::{FeatureMask, Landmark, LandmarkAnchor, RefImage, RefStore, WorldRect};
 
 /// Errors returned by reference handling.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
