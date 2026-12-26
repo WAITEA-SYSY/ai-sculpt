@@ -433,7 +433,9 @@ dependencies = [
 name = "sculpt-mcp"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "sculpt-ops",
+ "sculpt-sdf",
  "serde_json",
 ]
 
