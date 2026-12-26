@@ -57,6 +57,7 @@ fn synthetic_references(out: &std::path::Path) -> (PathBuf, PathBuf) {
         source_path: String::new(),
         landmarks: Vec::new(),
         feature_masks: Vec::new(),
+        rgb: None,
     };
     let front = model_mask(&truth, &mk(front_rect()), 1);
     let side = model_mask(&truth, &mk(side_rect()), 1);
@@ -389,6 +390,7 @@ fn region_landmarks_and_max_error_criterion() {
         source_path: String::new(),
         landmarks: Vec::new(),
         feature_masks: Vec::new(),
+        rgb: None,
     };
     let front_mask = model_mask(s.doc.grid(), &mk(front_rect()), 1);
     let png = out.join("front.png");
@@ -546,6 +548,7 @@ fn region_mask_tool_and_criterion() {
         source_path: String::new(),
         landmarks: Vec::new(),
         feature_masks: Vec::new(),
+        rgb: None,
     };
     let front_mask = model_mask(s.doc.grid(), &mk(front_rect()), 1);
     let ref_png = out.join("front.png");
@@ -667,6 +670,64 @@ fn region_mask_tool_and_criterion() {
         assert_eq!(item["pass"], false, "{item}");
         assert!(item["error"].is_string(), "{item}");
     }
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn render_textured_uses_reference_colours() {
+    let out = tmp_out("textured");
+    let mut s = Session::new(0.25, 4.0, &out);
+    let r = call(
+        &mut s,
+        "add_primitive",
+        json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 10.0}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+
+    // No references yet: clear error.
+    let r = call(&mut s, "render", json!({"mode": "textured"}));
+    assert_eq!(r["error"]["code"], "INVALID_STATE", "{r}");
+
+    // Reference image: a flat clay-coloured disc on the dark background
+    // (mask_to_png palette), 90x90 px over 36 mm.
+    let disc = disc_mask(90, 90, 0.0, 0.0, 10.0);
+    let png = out.join("disc.png");
+    write_png(&png, &sculpt_refs::mask_to_png(&disc)).unwrap();
+    let r = call(
+        &mut s,
+        "ref_add",
+        json!({
+            "view": "front", "image_path": png.to_string_lossy(),
+            "world_rect_mm": {"origin": [-18, 0, 18], "u_mm": [36, 0, 0], "v_mm": [0, 0, -36]}
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let ref_id = r["data"]["ref_id"].as_u64().unwrap();
+
+    // Render from the reference camera with the same frame: the centre pixel
+    // takes the flat clay fill colour from the reference image.
+    let r = call(
+        &mut s,
+        "render",
+        json!({"mode": "textured", "ref_id": ref_id, "size_px": 90, "extent_mm": 36.0}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["mode"], "textured");
+    assert_eq!(r["data"]["ref_id"], ref_id);
+    let img = &r["data"]["images"][0];
+    assert_eq!(img["width"], 90);
+    assert!(img["coverage"].as_f64().unwrap() > 0.15);
+    let bytes = std::fs::read(img["path"].as_str().unwrap()).unwrap();
+    let rgba = sculpt_refs::decode_png(&bytes).unwrap();
+    let c = rgba.get_pixel(45, 45);
+    assert_eq!(
+        (c[0], c[1], c[2]),
+        (206, 196, 180),
+        "centre pixel must take the projected reference colour"
+    );
+    let corner = rgba.get_pixel(2, 2);
+    assert_eq!((corner[0], corner[1], corner[2]), (26, 28, 32));
 
     let _ = std::fs::remove_dir_all(&out);
 }

@@ -17,11 +17,14 @@ pub use landmark::{
 };
 pub use mask::{
     Mask, MaskStats, boundary_pixels, chamfer_mm, decode_png, downsample_mask,
-    extract_mask_from_image, iou_masks, load_mask, mask_to_png, mask_to_reference_png, write_png,
+    extract_mask_from_image, iou_masks, load_mask, load_rgb, mask_to_png, mask_to_reference_png,
+    write_png,
 };
 pub use overlay::{OverlayResult, deviation_overlay, mask_overlay_png};
 pub use region::{RegionMaskMetrics, region_mask_metrics, region_model_mask};
-pub use store::{FeatureMask, Landmark, LandmarkAnchor, RefImage, RefStore, WorldRect};
+pub use store::{
+    FeatureMask, Landmark, LandmarkAnchor, RefImage, RefStore, WorldRect, projected_colour,
+};
 
 /// Errors returned by reference handling.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]

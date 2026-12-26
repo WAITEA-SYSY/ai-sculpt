@@ -153,6 +153,16 @@ pub fn load_mask(path: &Path) -> Result<Mask, RefError> {
     extract_mask_from_image(&img)
 }
 
+/// Loads an image file as RGB8 pixels and its size `(width, height, rgb)`
+/// for the textured render (projected reference colours).
+pub fn load_rgb(path: &Path) -> Result<(usize, usize, Vec<u8>), RefError> {
+    let img = image::open(path)
+        .map_err(|e| RefError::Image(format!("не удалось открыть {}: {e}", path.display())))?;
+    let rgb = img.to_rgb8();
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    Ok((w, h, rgb.into_raw()))
+}
+
 pub(crate) fn encode_rgb_png(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut bytes: Vec<u8> = Vec::new();
     {

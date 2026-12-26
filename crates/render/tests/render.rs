@@ -1,7 +1,9 @@
 //! Render tests: view parsing, clay lighting, curvature colours, PNG output.
 
 use glam::Vec3;
-use sculpt_render::{RenderMode, RenderOptions, mean_curvature, parse_view, render_view};
+use sculpt_render::{
+    RenderMode, RenderOptions, mean_curvature, parse_view, render_view, render_view_textured,
+};
 use sculpt_sdf::{Grid, Primitive};
 
 fn decode(png: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -123,4 +125,36 @@ fn curvature_render_colours_sphere_and_box() {
     assert!((h_sphere - 0.1).abs() < 0.02, "sphere H = {h_sphere}");
     let h_box = mean_curvature(&b, Vec3::new(8.0, 0.0, 0.0));
     assert!(h_box.abs() < 0.02, "box face H = {h_box}");
+}
+
+#[test]
+fn textured_render_uses_sampler_and_clay_fallback() {
+    let mut g = Grid::new(0.25, 4.0);
+    g.add_primitive(&Primitive::sphere(Vec3::ZERO, 10.0));
+    let mut opts = RenderOptions::new(RenderMode::Clay);
+    opts.size_px = 96;
+    // Camera at +Z: screen right = +X, up = +Y. The right half gets red from
+    // the sampler, the left half gets None and falls back to clay.
+    let img = render_view_textured(&g, Vec3::Z, &opts, |p, _n| {
+        if p.x > 0.0 { Some([200, 30, 20]) } else { None }
+    });
+    let (w, h, buf) = decode(&img.png);
+    assert_eq!((w, h), (96, 96));
+    let right = px(&buf, w, 60, 48);
+    assert_eq!(
+        right,
+        [200, 30, 20],
+        "right centre must be the projected colour: {right:?}"
+    );
+    let left = px(&buf, w, 36, 48);
+    assert!(
+        left[0] > 90 && left[0] > left[2] && left != [200, 30, 20],
+        "left must fall back to clay: {left:?}"
+    );
+    assert_eq!(px(&buf, w, 1, 1), [26, 28, 32]);
+    assert!(
+        img.coverage > 0.1 && img.coverage < 0.6,
+        "coverage {}",
+        img.coverage
+    );
 }

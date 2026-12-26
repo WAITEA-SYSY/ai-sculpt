@@ -119,6 +119,9 @@ pub struct RefImage {
     pub landmarks: Vec<Landmark>,
     /// Named feature masks (same pixel grid as `mask`).
     pub feature_masks: Vec<FeatureMask>,
+    /// RGB8 pixels of the source image (`width * height * 3`), used by the
+    /// textured render (projected colours). `None` for synthetic references.
+    pub rgb: Option<Vec<u8>>,
 }
 
 impl RefImage {
@@ -172,6 +175,47 @@ impl RefImage {
             .find(|f| f.name == name)
             .map(|f| &f.mask)
     }
+
+    /// Reference colour at pixel coordinates `(px, py)`: bilinear sample of
+    /// the stored RGB pixels. `None` outside the image, outside the reference
+    /// silhouette, or when no RGB pixels were stored.
+    pub fn colour_at(&self, px: f32, py: f32) -> Option<[u8; 3]> {
+        let rgb = self.rgb.as_ref()?;
+        let (w, h) = (self.width, self.height);
+        if w == 0 || h == 0 || rgb.len() != w * h * 3 || !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        let ix = px.floor() as i32;
+        let iy = py.floor() as i32;
+        if ix < 0 || iy < 0 || ix >= w as i32 || iy >= h as i32 {
+            return None;
+        }
+        if !self.mask.get(ix as usize, iy as usize) {
+            return None;
+        }
+        let x = (px - 0.5).clamp(0.0, (w - 1) as f32);
+        let y = (py - 0.5).clamp(0.0, (h - 1) as f32);
+        let x0 = x.floor() as usize;
+        let y0 = y.floor() as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let at = |xx: usize, yy: usize, c: usize| rgb[(yy * w + xx) * 3 + c] as f32;
+        let mut out = [0u8; 3];
+        for (c, slot) in out.iter_mut().enumerate() {
+            let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
+            let bot = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
+            *slot = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+        }
+        Some(out)
+    }
+}
+
+/// Colour of the reference image at the orthographic projection of world
+/// point `p` (see [`RefImage::colour_at`]).
+pub fn projected_colour(r: &RefImage, p: Vec3) -> Option<[u8; 3]> {
+    let [px, py] = r.world_to_pixel(p)?;
+    r.colour_at(px, py)
 }
 
 /// All reference views of a document (ids start at 1).
@@ -203,6 +247,7 @@ impl RefStore {
             source_path: source_path.to_string(),
             landmarks: Vec::new(),
             feature_masks: Vec::new(),
+            rgb: None,
         });
         id
     }
@@ -245,6 +290,18 @@ impl RefStore {
             r.landmarks.push(landmark);
         }
         Some(r.landmarks.len())
+    }
+
+    /// Stores RGB8 pixels (`width * height * 3`) for the reference's textured
+    /// render. Returns `false` for an unknown reference.
+    pub fn set_rgb(&mut self, id: u32, rgb: Vec<u8>) -> bool {
+        match self.get_mut(id) {
+            Some(r) => {
+                r.rgb = Some(rgb);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Replaces (or adds) a named feature mask on a reference. Returns the

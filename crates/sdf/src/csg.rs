@@ -45,8 +45,8 @@ pub fn smax(a: f32, b: f32, k: f32) -> f32 {
 impl Grid {
     /// Combines the grid with an analytic primitive in the affected ROI.
     ///
-    /// * `blend_mm` is the smooth-union blend width (only for `SmoothUnion`),
-    ///   clamped to the band width.
+    /// * `blend_mm` is the smooth blend width for `SmoothUnion` and `Subtract`
+    ///   (smooth subtraction rounds the cut rim), clamped to the band width.
     /// * `region` is the region id assigned to newly created geometry (0 = body).
     ///
     /// ROI rules (only blocks that can actually change are touched):
@@ -59,9 +59,10 @@ impl Grid {
     /// Plain union / subtract / intersect are built from `min` / `max` of exact
     /// signed distance fields, which stays a valid distance field (unit gradient
     /// away from the creases), so those are not redistanced: the analytic values
-    /// keep their full precision. A smooth union (`blend_mm > 0`) breaks the
-    /// eikonal property, so the changed blocks (plus one layer of neighbours)
-    /// are redistanced afterwards. Untouched blocks keep their `Arc`.
+    /// keep their full precision. A smooth union or smooth subtraction
+    /// (`blend_mm > 0`) breaks the eikonal property, so the changed blocks
+    /// (plus one layer of neighbours) are redistanced afterwards. Untouched
+    /// blocks keep their `Arc`.
     pub fn combine_primitive(
         &mut self,
         prim: &Primitive,
@@ -71,7 +72,7 @@ impl Grid {
     ) -> RasterStats {
         let h = self.h;
         let bm = self.band_mm();
-        let k = if combine == Combine::SmoothUnion {
+        let k = if matches!(combine, Combine::SmoothUnion | Combine::Subtract) {
             blend_mm.clamp(0.0, bm)
         } else {
             0.0
@@ -146,7 +147,13 @@ impl Grid {
                             let new_val = match combine {
                                 Combine::Union => old.min(d),
                                 Combine::SmoothUnion => smin(old, d, k),
-                                Combine::Subtract => old.max(-d),
+                                Combine::Subtract => {
+                                    if k > 0.0 {
+                                        smax(old, -d, k)
+                                    } else {
+                                        old.max(-d)
+                                    }
+                                }
                                 Combine::Intersect => old.max(d),
                             };
                             out.vals[idx] = new_val;
@@ -154,7 +161,7 @@ impl Grid {
                                 let active = match combine {
                                     // Union: the whole added primitive belongs to the region.
                                     Combine::Union | Combine::SmoothUnion => d < 0.0,
-                                    Combine::Subtract => -d > old,
+                                    Combine::Subtract => -d > old - k,
                                     Combine::Intersect => d > old,
                                 };
                                 if active && let Some(l) = labels.as_mut() {
@@ -203,7 +210,10 @@ impl Grid {
 
         // A smooth union loses the unit-gradient property inside the blend zone;
         // repair the distance field in the changed blocks and their neighbours.
-        if combine == Combine::SmoothUnion && k > 0.0 && !changed_keys.is_empty() {
+        if matches!(combine, Combine::SmoothUnion | Combine::Subtract)
+            && k > 0.0
+            && !changed_keys.is_empty()
+        {
             let roi = expand_keys(&changed_keys, 1);
             self.redistance_blocks(&roi);
         }

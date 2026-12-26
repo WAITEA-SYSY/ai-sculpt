@@ -193,6 +193,60 @@ fn encode_png(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
 /// Renders the model from an orthographic camera at `camera_dir` (pointing
 /// from the model towards the camera).
 pub fn render_view(grid: &Grid, camera_dir: Vec3, opts: &RenderOptions) -> RenderedImage {
+    let mode = opts.mode;
+    render_trace(
+        grid,
+        camera_dir,
+        opts,
+        move |_grid, p, n, light, half_vec| match mode {
+            RenderMode::Clay => clay_colour(n, light, half_vec),
+            RenderMode::Curvature => {
+                let hc = mean_curvature(grid, p);
+                let shade = 0.40 + 0.60 * n.dot(light).max(0.0);
+                curvature_color(hc, shade)
+            }
+        },
+    )
+}
+
+/// Textured render: every hit pixel takes `sample(p, n)` — the reference
+/// image colour projected onto the surface — when it returns one; hits
+/// without a projected colour fall back to clay shading. `opts.mode` is ignored.
+pub fn render_view_textured(
+    grid: &Grid,
+    camera_dir: Vec3,
+    opts: &RenderOptions,
+    mut sample: impl FnMut(Vec3, Vec3) -> Option<[u8; 3]>,
+) -> RenderedImage {
+    render_trace(
+        grid,
+        camera_dir,
+        opts,
+        move |_grid, p, n, light, half_vec| {
+            sample(p, n).unwrap_or_else(|| clay_colour(n, light, half_vec))
+        },
+    )
+}
+
+fn clay_colour(n: Vec3, light: Vec3, half_vec: Vec3) -> [u8; 3] {
+    let diff = n.dot(light).max(0.0);
+    let spec = n.dot(half_vec).max(0.0).powf(28.0) * 0.28;
+    let inten = 0.20 + 0.80 * diff;
+    [
+        (CLAY[0] * inten + 255.0 * spec).min(255.0) as u8,
+        (CLAY[1] * inten + 255.0 * spec).min(255.0) as u8,
+        (CLAY[2] * inten + 255.0 * spec).min(255.0) as u8,
+    ]
+}
+
+/// Orthographic render: every hit pixel gets its colour from `colour(p, n,
+/// light, half_vec, grid)`; misses keep the background.
+fn render_trace(
+    grid: &Grid,
+    camera_dir: Vec3,
+    opts: &RenderOptions,
+    mut colour: impl FnMut(&Grid, Vec3, Vec3, Vec3, Vec3) -> [u8; 3],
+) -> RenderedImage {
     let d = camera_dir.try_normalize().unwrap_or(Vec3::Z);
     let size = opts.size_px.clamp(32, 1024);
     let n_px = (size * size) as usize;
@@ -236,23 +290,7 @@ pub fn render_view(grid: &Grid, camera_dir: Vec3, opts: &RenderOptions) -> Rende
                 continue;
             };
             hits += 1;
-            let col_rgb = match opts.mode {
-                RenderMode::Clay => {
-                    let diff = n.dot(light).max(0.0);
-                    let spec = n.dot(half_vec).max(0.0).powf(28.0) * 0.28;
-                    let inten = 0.20 + 0.80 * diff;
-                    [
-                        (CLAY[0] * inten + 255.0 * spec).min(255.0) as u8,
-                        (CLAY[1] * inten + 255.0 * spec).min(255.0) as u8,
-                        (CLAY[2] * inten + 255.0 * spec).min(255.0) as u8,
-                    ]
-                }
-                RenderMode::Curvature => {
-                    let hc = mean_curvature(grid, p);
-                    let shade = 0.40 + 0.60 * n.dot(light).max(0.0);
-                    curvature_color(hc, shade)
-                }
-            };
+            let col_rgb = colour(grid, p, n, light, half_vec);
             let i = ((col + row * size) * 3) as usize;
             rgb[i..i + 3].copy_from_slice(&col_rgb);
         }

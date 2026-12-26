@@ -4,7 +4,8 @@ use glam::Vec3;
 use sculpt_refs::{
     FeatureMask, Landmark, LandmarkAnchor, Mask, RefImage, RefStore, WorldRect, decode_png,
     landmark_errors, landmark_target, load_mask, mask_to_reference_png, model_mask, p95,
-    region_anchor, region_mask_metrics, region_model_mask, silhouette_metrics, write_png,
+    projected_colour, region_anchor, region_mask_metrics, region_model_mask, silhouette_metrics,
+    write_png,
 };
 use sculpt_sdf::{Grid, Primitive, Selector};
 
@@ -45,6 +46,7 @@ fn ref_image(id: u32, view: &str, rect: WorldRect, mask: Mask) -> RefImage {
         source_path: String::new(),
         landmarks: Vec::new(),
         feature_masks: Vec::new(),
+        rgb: None,
     }
 }
 
@@ -491,4 +493,37 @@ fn region_mask_metrics_and_feature_masks() {
         "model ear iou {} chamfer {}; shifted iou {} (analytic {iou_exact}); body iou {}",
         m.iou, m.chamfer_mm, ms.iou, mb.iou
     );
+}
+
+#[test]
+fn projected_colour_samples_rgb_inside_mask() {
+    // 60x60 front view (0.5 mm/px); RGB pixels encode their own coordinates.
+    let mut r = ref_image(1, "front", front_rect(), Mask::filled(60, 60, true));
+    let mut rgb = vec![0u8; 60 * 60 * 3];
+    for py in 0..60 {
+        for px in 0..60 {
+            let i = (py * 60 + px) * 3;
+            rgb[i] = (px * 4) as u8;
+            rgb[i + 1] = (py * 4) as u8;
+            rgb[i + 2] = 100;
+        }
+    }
+    // World point at pixel (10, 20): (-15 + 10 * 0.5, 0, 15 - 20 * 0.5) = (-10, 0, 5).
+    let p = Vec3::new(-10.0, 0.0, 5.0);
+    assert!(
+        projected_colour(&r, p).is_none(),
+        "no RGB pixels stored yet"
+    );
+    r.rgb = Some(rgb);
+    let c = projected_colour(&r, p).unwrap();
+    // Bilinear sample between pixels (9, 19), (10, 19), (9, 20), (10, 20).
+    assert!((34..=46).contains(&(c[0] as i32)), "red channel {}", c[0]);
+    assert!((74..=86).contains(&(c[1] as i32)), "green channel {}", c[1]);
+    assert_eq!(c[2], 100);
+    // Outside the silhouette mask: no colour.
+    r.mask.set(10, 20, false);
+    assert!(projected_colour(&r, p).is_none());
+    // Outside the image: no colour.
+    r.mask.set(10, 20, true);
+    assert!(projected_colour(&r, Vec3::new(100.0, 0.0, 0.0)).is_none());
 }

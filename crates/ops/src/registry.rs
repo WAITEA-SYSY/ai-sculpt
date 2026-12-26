@@ -374,7 +374,8 @@ pub struct AddPrimitiveArgs {
     /// "union" (default), "smooth_union", "subtract" or "intersect".
     #[serde(default)]
     pub combine: Option<String>,
-    /// Blend width for smooth_union, mm (clamped to the band).
+    /// Blend width in mm for smooth_union and subtract (clamped to the band;
+    /// a smooth subtraction rounds the cut rim).
     #[serde(default)]
     pub blend_mm: Option<f32>,
     /// Region name for the geometry the primitive contributes (created if
@@ -632,7 +633,9 @@ pub struct RenderArgs {
     /// Default: ["front", "iso"]. Ignored for mode "deviation".
     #[serde(default)]
     pub views: Option<Vec<String>>,
-    /// "clay" (default), "curvature" (mean curvature colours) or "deviation" (silhouette difference against a reference).
+    /// "clay" (default), "curvature" (mean curvature colours), "textured"
+    /// (reference image colours projected onto the surface; needs ref_id/view,
+    /// views is ignored) or "deviation" (silhouette difference against a reference).
     #[serde(default)]
     pub mode: Option<String>,
     /// Square image size in pixels, 64..=768 (default 320).
@@ -832,7 +835,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "render",
-            description: "Render orthographic PNG views of the model: clay shading, curvature colours, or a deviation overlay against a reference view.",
+            description: "Render orthographic PNG views of the model: clay shading, curvature colours, textured (reference colours projected onto the surface, needs a reference), or a deviation overlay against a reference view.",
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<RenderArgs>,
@@ -1808,7 +1811,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             });
             let summary = format!(
                 "{what}: {combine_name}{}",
-                if combine == Combine::SmoothUnion {
+                if matches!(combine, Combine::SmoothUnion | Combine::Subtract) && blend > 0.0 {
                     format!(", сглаживание {blend} мм")
                 } else {
                     String::new()
@@ -2077,6 +2080,13 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 .doc
                 .refs
                 .add(&a.view, rect, &a.image_path, mask.clone());
+            // Keep the RGB pixels too: the textured render projects them onto the surface.
+            if let Ok((rw, rh, rgb)) = refs::load_rgb(path)
+                && rw == w
+                && rh == h
+            {
+                session.doc.refs.set_rgb(id, rgb);
+            }
             let png_path = session.save_artifact("png", &refs::mask_to_png(&mask))?;
             let data = json!({
                 "ref_id": id,
@@ -2639,6 +2649,56 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                             "рендер ({mode}, {size} px): {} вид(ов) → {}",
                             images.len(),
                             paths.join(", ")
+                        ),
+                    )
+                }
+                "textured" => {
+                    if session.doc.refs.is_empty() {
+                        return Err(ToolError::new(
+                            "INVALID_STATE",
+                            "для режима textured нужен референс: сначала ref_add",
+                        ));
+                    }
+                    let r = resolve_ref_by(&session.doc, a.ref_id, a.view.as_deref())?.clone();
+                    if r.rgb.is_none() {
+                        return Err(ToolError::new(
+                            "INVALID_STATE",
+                            format!(
+                                "у референса #{} нет RGB-пикселей: пересоздайте его через ref_add",
+                                r.id
+                            ),
+                        ));
+                    }
+                    // The reference frame is drawn as seen from the -normal side.
+                    let dir = -r.normal();
+                    let opts = render::RenderOptions {
+                        mode: render::RenderMode::Clay,
+                        size_px: size,
+                        extent_mm: a.extent_mm,
+                    };
+                    let img =
+                        render::render_view_textured(session.doc.grid(), dir, &opts, |p, _n| {
+                            refs::projected_colour(&r, p)
+                        });
+                    let path = session.save_artifact("png", &img.png)?;
+                    let data = json!({
+                        "mode": mode,
+                        "ref_id": r.id,
+                        "view": r.view,
+                        "size_px": size,
+                        "images": [{
+                            "view": r.view,
+                            "path": path,
+                            "width": img.width,
+                            "height": img.height,
+                            "coverage": round(img.coverage, 3),
+                        }],
+                    });
+                    observed(
+                        data,
+                        format!(
+                            "текстурный рендер (проекция референса #{} «{}», {size} px) → {path}",
+                            r.id, r.view
                         ),
                     )
                 }

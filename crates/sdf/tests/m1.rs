@@ -1033,3 +1033,46 @@ fn subtract_with_region_labels_the_cavity_wall() {
     g.combine_primitive(&other, Combine::Union, 0.0, 0);
     assert_eq!(g.label_at(IVec3::new(0, 0, -51)), 0);
 }
+
+#[test]
+fn csg_smooth_subtract_rounds_the_cut_rim() {
+    let h = 0.25f32;
+    let make = |blend: f32| -> Grid {
+        let mut g = Grid::new(h, 4.0);
+        g.add_primitive(&Primitive::sphere(Vec3::ZERO, 10.0));
+        // A spherical bite r=4 centred at z=9: its bottom is at z=5, so it
+        // cuts a dent into the top of the r=10 sphere with a sharp rim.
+        let cutter = Primitive::sphere(Vec3::new(0.0, 0.0, 9.0), 4.0);
+        let mouth = g.ensure_region("mouth", None);
+        g.combine_primitive(&cutter, Combine::Subtract, blend, mouth);
+        g
+    };
+    let sharp = make(0.0);
+    let smooth = make(2.0);
+    let (ms, mm) = (sharp.extract_mesh(), smooth.extract_mesh());
+    assert!(ms.is_watertight() && mm.is_watertight());
+    let (vs, vm) = (ms.volume(), mm.volume());
+    let full = 4.0 / 3.0 * PI * 1000.0;
+    assert!(
+        vs < full && vm < full,
+        "cut must remove material: {vs} {vm} < {full}"
+    );
+    // Smooth subtraction (smax) rounds the rim: the blended field is slightly
+    // more outside near the crease, so a little more material is removed, but
+    // the difference stays local to the rim.
+    assert!(vs > vm + 0.3, "smooth {vm} vs sharp {vs}");
+    assert!(
+        vs - vm < 25.0,
+        "blend changed too much volume: {vs} vs {vm}"
+    );
+    // The redistanced smooth field keeps |grad| ~ 1 in the band.
+    let q95 = gradient_quantile(&smooth, 0.95);
+    assert!(q95 < 0.05, "p95 gradient error {q95}");
+    // The cavity wall carries the region label; the untouched bottom stays body.
+    let wall = IVec3::new(0, 0, 19); // lattice point (0, 0, 4.75), below the cavity bottom
+    let phi = smooth.sample_cell(wall);
+    assert!(phi < 0.0, "wall cell must be inside: {phi}");
+    let mouth = smooth.region_by_name("mouth").unwrap().id;
+    assert_eq!(smooth.label_at(wall), mouth);
+    assert_eq!(smooth.label_at(IVec3::new(0, 0, -39)), 0);
+}
