@@ -3,6 +3,7 @@
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org)
 [![MCP](https://img.shields.io/badge/MCP-stdio-6b5bd6.svg)](SKILL.md)
+[![CI](https://github.com/WAITEA-SYSY/ai-sculpt/actions/workflows/ci.yml/badge.svg)](https://github.com/WAITEA-SYSY/ai-sculpt/actions/workflows/ci.yml)
 
 **Детерминированный 3D-скульптинг для LLM-агентов через MCP.** Вместо «глаз» нейросети — солверы: разреженное SDF-поле, точные измерения, критерии приёмки PASS/FAIL и откат ревизий. Агент формулирует намерение типизированными командами, а геометрию считает Rust-ядро.
 
@@ -27,7 +28,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 - **CSG и примитивы**: sphere, ellipsoid, box (с `rot_deg`), capsule, torus; union / smooth_union (blend) / subtract / intersect.
 - **Правки**: inflate, smooth, stroke (inflate/crease/pinch/flatten), grab, warp (сдвиг/поворот/масштаб), deform (twist/taper/bend), symmetrize; fast-sweeping redistance в ROI после каждой правки.
 - **Регионы и замки**: метки регионов; жёсткие замки (`LOCKED`) для inflate/stroke/symmetrize, мягкий пропуск с `locked_skipped` для остальных.
-- **Ревизии**: DAG, `rollback`, `checkout` и ветки, `diff_revs` (IoU, Δобъёма, точные расстояния до поверхности), `history`.
+- **Ревизии**: DAG, `rollback`, `checkout` и ветки, `diff_revs` (IoU, Δобъёма, точные расстояния до поверхности), `history`. Производные на ревизию (меш, масс-свойства, компоненты, симметрия, толщина, diff) кэшируются по `RevId`.
 - **Измерения**: probe, raycast (first/last/all), project (точная ближайшая точка меша), slice (marching squares, площадь/периметр/дырки, PNG с осями и линейкой, SVG), mass_props, components, thickness_at/report, symmetry_error, diff.
 - **Критерии**: `criteria_set` / `criteria_check`; метрики volume, surface_area, components.count, symmetry.*, thickness.*, revision.*, lock.violation_mm, silhouette.iou, landmark.error_p95_mm; операторы `>=`, `<=`, `==`, `within`; `margin >= 0` = PASS.
 - **Референсы**: `ref_add` (PNG/JPEG, world_rect, извлечение силуэта), `ref_landmarks`, `landmark_error` (3D-цель по двум видам), `silhouette` (IoU / chamfer / PNG), `fit_to_reference` (морфы + контур, `iou_before/after`).
@@ -43,7 +44,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 ```bash
 cargo build --release          # бинарь target/release/sculpt
-cargo test --release           # 57 тестов
+cargo test --release           # 60 тестов
 ```
 
 Нужен Rust с edition 2024 (проверено на 1.100).
@@ -81,6 +82,19 @@ sculpt export model.field model.stl      # .stl / .obj / .glb / .field
 ```
 
 Снапшот `.field` — бинарный файл поля; отсутствующий файл означает пустой документ.
+
+## Живой прогон по референсам
+
+Полный контур «референс → fit → FAIL → семантическая правка → PASS → экспорт» через настоящий
+`sculpt.exe mcp` (JSON-RPC stdio, 32 вызова, 18.8 с) на эталоне из четырёх эллипсоидов:
+база (тело без ушей) → `fit_to_reference` (морфы, IoU 0.687/0.787 → 0.835/0.934, критерии 2/5) →
+два `add_primitive`-уха → IoU **0.964/0.960**, ошибка лендмарков 24.9 → **1.94 мм**, критерии **5/5** →
+`render` (clay/curvature/deviation) → `export_mesh` (watertight GLB, 306 876 треугольников).
+
+![live run clay](docs/live/clay_iso.png)
+
+<sub>`render {"views":["iso"],"mode":"clay"}` после подгонки. Подробности и таблица шагов —
+[docs/live/RUN.md](docs/live/RUN.md); воспроизведение — `cargo build --release && python scripts/live_refs/run.py`.</sub>
 
 ## Как это работает
 
@@ -136,17 +150,56 @@ crates/
 
 Зависимости: `sdf ← measure ← refs ← ops ← mcp ← cli`, `sdf ← render ← ops`.
 
-## Числа (синтетические тесты)
+## Числа
+
+### Тесты
 
 - Сфера r=10, h=0.25: объём и площадь в пределах 0.3%, меш watertight.
 - Срез экватора: площадь и периметр в пределах 1%; raycast ±h/10.
 - Подгонка под референсы, сфера → эллипсоид 13×7.5×10 с бугром: IoU 0.749 → **0.986** (front 0.993, side 0.979), ошибка лендмарка 5.4 → <1.0 мм, повтор после rollback побитово совпадает.
-- 57 тестов (sdf 23, measure 12, refs 2, render 3, ops 12, mcp 3, cli 2) — зелёные в release и debug; `clippy -D warnings` и `rustfmt` чисты.
+- 60 тестов (sdf 23, measure 12, refs 2, render 3, ops 15, mcp 3, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
+
+### Бенчмарк головы (h = 0.5 мм, ~90 мм, `bench_head_h05`)
+
+Сценарий: сборка головы (эллипсоид + сглаженные уши и нос) → `inflate` → `symmetry_error` →
+`thickness_report` → `project` ×10 → `slice` → рендеры → `criteria_check` (холодный/тёплый) →
+`diff_revs` → пробы `fit_morphs` / `apply_morph` / `fit_silhouette` → `fit_to_reference` (оба вида) →
+экспорт. Запуск: `cargo test --release -p sculpt-ops --test bench_head -- --ignored --nocapture`.
+
+| метрика | первый замер | сейчас |
+|---|---|---|
+| весь сценарий | 167.9 с | **26.3 с** |
+| сборка головы | 14.0 с (inflate 6.8 с) | 3.8 с (inflate 3.1 с) |
+| `mass_props` / `components` | 3.1 с / 2.1 с | 0 мс (кэш ревизии) |
+| `thickness_report` | 2.1 с | 50 мс |
+| `project` ×10 | 20.4 с | 10 мс |
+| `criteria_check` холодный / тёплый | 20.8 с / 20.9 с | 2.45 с / 1.72 с |
+| `diff_revs` | 7.1 с | 1.70 с |
+| `export_mesh` STL / GLB | 2.2 с / 2.2 с | 0.15 с / 0.13 с |
+| `fit_to_reference` (оба вида) | 57.2 с, IoU 0.5846 → 0.6353 | **8.9 с**, 0.8167 → 0.9814 (97 оценок) |
+| `fit_morphs` (бюджет 10 оценок) | — | 48 мс |
+| `apply_morph` (масштаб 1.02) | — | 1.05 с |
+| кэш ревизий | — | 37 попаданий, 2 промаха; меш 12.1 МБ |
+
+Промежуточный замер после кэша ревизий и `LocalChunk`-представления (без правок ядра SDF):
+72.0 с всего, `fit_to_reference` 49.4 с — там же маска силуэта ещё страдала «шахматкой»
+(IoU 0.5619), из-за чего подгонка не сходилась.
+
+Что дало ускорение: разреженный redistance только по band-блокам ROI (локальные halo-оболочки
+вместо плотного bbox), ROI у `warp` по движущейся полосе и её образу, только граничный слой
+inside-точек для силуэтов, растрирование футпринта ячейки в `projected_mask` (исправление
+«шахматки» в масках и рост IoU подгонки).
+
+### Живой прогон по референсам (h = 0.5 мм, `scripts/live_refs/run.py`)
+
+32 вызова MCP, 18.8 с; IoU по видам 0.687/0.787 → 0.835/0.934 (морфы) → **0.964/0.960** (уши);
+лендмарки p95 24.9 → 17.9 → **1.94 мм**; критерии 2/5 → **5/5**; экспорт 306 876 треугольников,
+watertight, 334 748 мм³. Подробности — [docs/live/RUN.md](docs/live/RUN.md).
 
 ## Ограничения и планы
 
 - Нет встроенного LLM-агента и UI: только MCP + CLI + файлы.
-- `fit_silhouette` — эвристика по пятнам контура (не ARAP/лапласиан); `selector` и `weight` в `fit_to_reference` пока игнорируются.
+- `fit_silhouette` — эвристика по пятнам контура (не ARAP/лапласиан); `selector` и `weight` в `fit_to_reference` пока игнорируются; при 0 итераций ревизия всё равно записывается (пустая). `landmark_error` перестраивает `SurfaceIndex` на каждый вызов (~0.6–0.9 с на голове h=0.5).
 - CLI-снапшот `.field` не хранит референсы и историю ревизий (референсы живут в MCP-сессии).
 - Нет: alpha-штампов/fine-блоков, `ref_auto_landmarks`, `apply_stamp`, 3MF, matcap/WGPU.
 - Этапы M0–M4 завершены; M5-бэклог — по потребности.
@@ -157,6 +210,7 @@ crates/
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --release --workspace
+cargo test --release -p sculpt-ops --test bench_head -- --ignored --nocapture   # бенчмарк
 ```
 
 ## Лицензия

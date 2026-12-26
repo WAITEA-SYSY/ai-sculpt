@@ -1,0 +1,631 @@
+{
+  "server": {
+    "name": "ai-sculpt",
+    "version": "0.1.0"
+  },
+  "tools": 33,
+  "binary": "target/release/sculpt.exe",
+  "cell_mm": 0.5,
+  "band": 4,
+  "refs": {
+    "front": "docs/live/ref_front.png",
+    "side": "docs/live/ref_side.png"
+  },
+  "landmarks": {
+    "front": [
+      {
+        "name": "ear_l_tip",
+        "pixel": [
+          100.0,
+          46.0
+        ]
+      },
+      {
+        "name": "ear_r_tip",
+        "pixel": [
+          220.0,
+          46.0
+        ]
+      },
+      {
+        "name": "body_bottom",
+        "pixel": [
+          160.0,
+          248.0
+        ]
+      },
+      {
+        "name": "cheek_l",
+        "pixel": [
+          76.0,
+          160.0
+        ]
+      },
+      {
+        "name": "muzzle_tip",
+        "pixel": [
+          160.0,
+          172.0
+        ]
+      }
+    ],
+    "side": [
+      {
+        "name": "ear_l_tip",
+        "pixel": [
+          160.0,
+          46.0
+        ]
+      },
+      {
+        "name": "ear_r_tip",
+        "pixel": [
+          160.0,
+          46.0
+        ]
+      },
+      {
+        "name": "body_bottom",
+        "pixel": [
+          160.0,
+          248.0
+        ]
+      },
+      {
+        "name": "cheek_l",
+        "pixel": [
+          160.0,
+          160.0
+        ]
+      },
+      {
+        "name": "muzzle_tip",
+        "pixel": [
+          264.0,
+          172.0
+        ]
+      }
+    ]
+  },
+  "criteria": [
+    {
+      "name": "one_component",
+      "metric": "components.count",
+      "op": "==",
+      "value": 1
+    },
+    {
+      "name": "silhouette_front",
+      "metric": "silhouette.iou",
+      "args": {
+        "view": "front"
+      },
+      "op": ">=",
+      "value": 0.95
+    },
+    {
+      "name": "silhouette_side",
+      "metric": "silhouette.iou",
+      "args": {
+        "view": "side"
+      },
+      "op": ">=",
+      "value": 0.95
+    },
+    {
+      "name": "symmetry_x",
+      "metric": "symmetry.iou",
+      "args": {
+        "axis": 0
+      },
+      "op": ">=",
+      "value": 0.95
+    },
+    {
+      "name": "landmarks_p95",
+      "metric": "landmark.error_p95_mm",
+      "op": "<=",
+      "value": 2.5
+    }
+  ],
+  "metrics": {
+    "before_fit": {
+      "iou_front": 0.6869,
+      "chamfer_front": 6.814,
+      "iou_side": 0.7871,
+      "chamfer_side": 4.399,
+      "landmark_p95": 24.859,
+      "landmark_max": 24.859
+    },
+    "after_morphs": {
+      "iou_front": 0.835,
+      "chamfer_front": 3.153,
+      "iou_side": 0.9336,
+      "chamfer_side": 1.342,
+      "landmark_p95": 17.877,
+      "landmark_max": 17.877
+    },
+    "after_ears": {
+      "iou_front": 0.9644,
+      "chamfer_front": 0.76,
+      "iou_side": 0.9599,
+      "chamfer_side": 0.787,
+      "landmark_p95": 1.942,
+      "landmark_max": 1.942
+    },
+    "final": {
+      "iou_front": 0.9644,
+      "chamfer_front": 0.76,
+      "iou_side": 0.9599,
+      "chamfer_side": 0.787,
+      "landmark_p95": 1.942,
+      "landmark_max": 1.942
+    }
+  },
+  "fit_morphs": {
+    "displacement": {
+      "max_mm": 7.923,
+      "mean_mm": 4.37,
+      "p95_mm": 6.954
+    },
+    "evals": 101,
+    "iou_after": 0.8843,
+    "iou_before": 0.737,
+    "morph": {
+      "scale": [
+        1.12,
+        1.08,
+        1.16
+      ],
+      "translate_mm": [
+        -0.5,
+        0.5,
+        1.5
+      ]
+    },
+    "per_view": [
+      {
+        "iou_after": 0.835,
+        "iou_before": 0.6869,
+        "ref_id": 1,
+        "view": "front"
+      },
+      {
+        "iou_after": 0.9336,
+        "iou_before": 0.7871,
+        "ref_id": 2,
+        "view": "side"
+      }
+    ],
+    "silhouette_iterations": 0
+  },
+  "fit_silhouette": {
+    "displacement": {
+      "max_mm": 0.0,
+      "mean_mm": 0.0,
+      "p95_mm": 0.0
+    },
+    "evals": 0,
+    "iou_after": 0.9622,
+    "iou_before": 0.9622,
+    "morph": {
+      "scale": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "translate_mm": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "per_view": [
+      {
+        "iou_after": 0.9644,
+        "iou_before": 0.9644,
+        "ref_id": 1,
+        "view": "front"
+      },
+      {
+        "iou_after": 0.9599,
+        "iou_before": 0.9599,
+        "ref_id": 2,
+        "view": "side"
+      }
+    ],
+    "silhouette_iterations": 0
+  },
+  "criteria_after_morphs": {
+    "items": [
+      {
+        "margin": 0.0,
+        "metric": "components.count",
+        "name": "one_component",
+        "pass": true,
+        "target": 1.0,
+        "value": 1.0
+      },
+      {
+        "margin": -0.115,
+        "metric": "silhouette.iou",
+        "name": "silhouette_front",
+        "pass": false,
+        "target": 0.95,
+        "value": 0.835
+      },
+      {
+        "margin": -0.016,
+        "metric": "silhouette.iou",
+        "name": "silhouette_side",
+        "pass": false,
+        "target": 0.95,
+        "value": 0.934
+      },
+      {
+        "margin": 0.014,
+        "metric": "symmetry.iou",
+        "name": "symmetry_x",
+        "pass": true,
+        "target": 0.95,
+        "value": 0.964
+      },
+      {
+        "margin": -15.377,
+        "metric": "landmark.error_p95_mm",
+        "name": "landmarks_p95",
+        "pass": false,
+        "target": 2.5,
+        "value": 17.877
+      }
+    ],
+    "pass": false,
+    "passed": 2,
+    "total": 5
+  },
+  "criteria_final": {
+    "items": [
+      {
+        "margin": 0.0,
+        "metric": "components.count",
+        "name": "one_component",
+        "pass": true,
+        "target": 1.0,
+        "value": 1.0
+      },
+      {
+        "margin": 0.014,
+        "metric": "silhouette.iou",
+        "name": "silhouette_front",
+        "pass": true,
+        "target": 0.95,
+        "value": 0.964
+      },
+      {
+        "margin": 0.01,
+        "metric": "silhouette.iou",
+        "name": "silhouette_side",
+        "pass": true,
+        "target": 0.95,
+        "value": 0.96
+      },
+      {
+        "margin": 0.018,
+        "metric": "symmetry.iou",
+        "name": "symmetry_x",
+        "pass": true,
+        "target": 0.95,
+        "value": 0.968
+      },
+      {
+        "margin": 0.558,
+        "metric": "landmark.error_p95_mm",
+        "name": "landmarks_p95",
+        "pass": true,
+        "target": 2.5,
+        "value": 1.942
+      }
+    ],
+    "pass": true,
+    "passed": 5,
+    "total": 5
+  },
+  "renders": {
+    "docs/live/clay_front.png": 0.566,
+    "docs/live/clay_iso.png": 0.228,
+    "docs/live/curvature_front.png": 0.566,
+    "docs/live/deviation_front.png": 0.9644,
+    "docs/live/deviation_side.png": 0.9599
+  },
+  "deviation": {
+    "front": {
+      "excess_frac": 0.009,
+      "height": 320,
+      "iou": 0.9644,
+      "missing_frac": 0.001,
+      "mode": "deviation",
+      "overlap_frac": 0.27,
+      "path": "F:/APPS/ai-sculpt/out/live/artifact_0014.png",
+      "ref_id": 1,
+      "view": "front",
+      "width": 320
+    },
+    "side": {
+      "excess_frac": 0.006,
+      "height": 320,
+      "iou": 0.9599,
+      "missing_frac": 0.003,
+      "mode": "deviation",
+      "overlap_frac": 0.226,
+      "path": "F:/APPS/ai-sculpt/out/live/artifact_0015.png",
+      "ref_id": 2,
+      "view": "side",
+      "width": 320
+    }
+  },
+  "export": {
+    "bytes": 7365844,
+    "format": "glb",
+    "path": "out/live/final.glb",
+    "triangles": 306876,
+    "units": "m",
+    "volume_mm3": 334748.44,
+    "watertight": true
+  },
+  "mass_props": {
+    "bounds": {
+      "max": [
+        43.0,
+        50.079,
+        57.0
+      ],
+      "min": [
+        -43.06,
+        -37.94,
+        -44.9
+      ]
+    },
+    "centroid": [
+      -0.455,
+      0.615,
+      3.361
+    ],
+    "inertia": [
+      263287296.0,
+      292817312.0,
+      229688560.0,
+      9365.4,
+      -546191.8,
+      2538671.5
+    ],
+    "surface_area_mm2": 25550.95,
+    "triangles": 306876,
+    "volume_mm3": 334703.09
+  },
+  "steps": [
+    {
+      "tool": "add_primitive",
+      "ms": 104.0,
+      "ok": true,
+      "rev": 1,
+      "summary": "эллипсоид (38.0,35.0,40.0) мм в (0.0, 0.0, 0.0): union; объём 222823.5 мм³ (+222823.5), IoU с прошлой 0.000"
+    },
+    {
+      "tool": "add_primitive",
+      "ms": 125.3,
+      "ok": true,
+      "rev": 2,
+      "summary": "эллипсоид (14.0,12.5,11.0) мм в (0.0, 34.0, -7.0): smooth_union, сглаживание 5 мм; объём 227142.1 мм³ (+4318.5), IoU с прошлой 0.981"
+    },
+    {
+      "tool": "ref_add",
+      "ms": 8.7,
+      "ok": true,
+      "rev": 2,
+      "summary": "референс #1 «front»: 320×320 px, силуэт занимает 27.1% кадра, PNG: F:/APPS/ai-sculpt/out/live/artifact_0001.png"
+    },
+    {
+      "tool": "ref_add",
+      "ms": 3.7,
+      "ok": true,
+      "rev": 2,
+      "summary": "референс #2 «side»: 320×320 px, силуэт занимает 22.9% кадра, PNG: F:/APPS/ai-sculpt/out/live/artifact_0002.png"
+    },
+    {
+      "tool": "ref_landmarks",
+      "ms": 0.2,
+      "ok": true,
+      "rev": 2,
+      "summary": "лендмарки «front»: добавлено 5, всего 5"
+    },
+    {
+      "tool": "ref_landmarks",
+      "ms": 0.2,
+      "ok": true,
+      "rev": 2,
+      "summary": "лендмарки «side»: добавлено 5, всего 5"
+    },
+    {
+      "tool": "silhouette",
+      "ms": 9.8,
+      "ok": true,
+      "rev": 2,
+      "summary": "силуэт «front»: IoU 0.687 с референсом, контур (chamfer) 6.81 мм, PNG: F:/APPS/ai-sculpt/out/live/artifact_0003.png"
+    },
+    {
+      "tool": "silhouette",
+      "ms": 8.1,
+      "ok": true,
+      "rev": 2,
+      "summary": "силуэт «side»: IoU 0.787 с референсом, контур (chamfer) 4.40 мм, PNG: F:/APPS/ai-sculpt/out/live/artifact_0004.png"
+    },
+    {
+      "tool": "landmark_error",
+      "ms": 642.3,
+      "ok": true,
+      "rev": 2,
+      "summary": "ошибка лендмарков: p95 24.86 мм, max 24.86 мм (5 шт., худший — «ear_r_tip»)"
+    },
+    {
+      "tool": "criteria_set",
+      "ms": 0.1,
+      "ok": true,
+      "rev": 2,
+      "summary": "установлено критериев: 5 (one_component, silhouette_front, silhouette_side, symmetry_x, landmarks_p95)"
+    },
+    {
+      "tool": "fit_to_reference",
+      "ms": 6642.9,
+      "ok": true,
+      "rev": 3,
+      "summary": "подгонка (morphs): IoU 0.737 → 0.884, смещение поверхности: среднее 4.37 мм, p95 6.95 мм (оценок морфов 101, итераций силуэта 0); объём 318687.1 мм³ (+91545.0), IoU с прошлой 0.713"
+    },
+    {
+      "tool": "silhouette",
+      "ms": 9.8,
+      "ok": true,
+      "rev": 3,
+      "summary": "силуэт «front»: IoU 0.835 с референсом, контур (chamfer) 3.15 мм, PNG: F:/APPS/ai-sculpt/out/live/artifact_0005.png"
+    },
+    {
+      "tool": "silhouette",
+      "ms": 9.2,
+      "ok": true,
+      "rev": 3,
+      "summary": "силуэт «side»: IoU 0.934 с референсом, контур (chamfer) 1.34 мм, PNG: F:/APPS/ai-sculpt/out/live/artifact_0006.png"
+    },
+    {
+      "tool": "landmark_error",
+      "ms": 690.3,
+      "ok": true,
+      "rev": 3,
+      "summary": "ошибка лендмарков: p95 17.88 мм, max 17.88 мм (5 шт., худший — «ear_r_tip»)"
+    },
+    {
+      "tool": "criteria_check",
+      "ms": 514.3,
+      "ok": true,
+      "rev": 3,
+      "summary": "пройдено 2 из 5; не пройдены: silhouette_front, silhouette_side, landmarks_p95"
+    },
+    {
+      "tool": "add_primitive",
+      "ms": 133.0,
+      "ok": true,
+      "rev": 4,
+      "summary": "эллипсоид (13.0,12.0,15.0) мм в (-30.0, 0.0, 42.0): smooth_union, сглаживание 5 мм; объём 326566.6 мм³ (+7879.5), IoU с прошлой 0.976"
+    },
+    {
+      "tool": "add_primitive",
+      "ms": 178.5,
+      "ok": true,
+      "rev": 5,
+      "summary": "эллипсоид (13.0,12.0,15.0) мм в (30.0, 0.0, 42.0): smooth_union, сглаживание 5 мм; объём 334703.1 мм³ (+8136.5), IoU с прошлой 0.976"
+    },
+    {
+      "tool": "silhouette",
+      "ms": 10.9,
+      "ok": true,
+      "rev": 5,
+      "summary": "силуэт «front»: IoU 0.964 с референсом, контур (chamfer) 0.76 мм, PNG: F:/APPS/ai-sculpt/out/live/artifact_0007.png"
+    },
+    {
+      "tool": "silhouette",
+      "ms": 10.0,
+      "ok": true,
+      "rev": 5,
+      "summary": "силуэт «side»: IoU 0.960 с референсом, контур (chamfer) 0.79 мм, PNG: F:/APPS/ai-sculpt/out/live/artifact_0008.png"
+    },
+    {
+      "tool": "landmark_error",
+      "ms": 874.1,
+      "ok": true,
+      "rev": 5,
+      "summary": "ошибка лендмарков: p95 1.94 мм, max 1.94 мм (5 шт., худший — «muzzle_tip»)"
+    },
+    {
+      "tool": "fit_to_reference",
+      "ms": 2078.0,
+      "ok": true,
+      "rev": 6,
+      "summary": "подгонка (silhouette): IoU 0.962 → 0.962, смещение поверхности: среднее 0.00 мм, p95 0.00 мм (оценок морфов 0, итераций силуэта 0); объём 334703.1 мм³ (+0.0), IoU с прошлой 1.000"
+    },
+    {
+      "tool": "silhouette",
+      "ms": 11.4,
+      "ok": true,
+      "rev": 6,
+      "summary": "силуэт «front»: IoU 0.964 с референсом, контур (chamfer) 0.76 мм, PNG: F:/APPS/ai-sculpt/out/live/artifact_0009.png"
+    },
+    {
+      "tool": "silhouette",
+      "ms": 11.0,
+      "ok": true,
+      "rev": 6,
+      "summary": "силуэт «side»: IoU 0.960 с референсом, контур (chamfer) 0.79 мм, PNG: F:/APPS/ai-sculpt/out/live/artifact_0010.png"
+    },
+    {
+      "tool": "landmark_error",
+      "ms": 727.1,
+      "ok": true,
+      "rev": 6,
+      "summary": "ошибка лендмарков: p95 1.94 мм, max 1.94 мм (5 шт., худший — «muzzle_tip»)"
+    },
+    {
+      "tool": "criteria_check",
+      "ms": 467.2,
+      "ok": true,
+      "rev": 6,
+      "summary": "все критерии пройдены: 5 из 5"
+    },
+    {
+      "tool": "render",
+      "ms": 2571.1,
+      "ok": true,
+      "rev": 6,
+      "summary": "рендер (clay, 512 px): 2 вид(ов) → F:/APPS/ai-sculpt/out/live/artifact_0011.png, F:/APPS/ai-sculpt/out/live/artifact_0012.png"
+    },
+    {
+      "tool": "render",
+      "ms": 2658.2,
+      "ok": true,
+      "rev": 6,
+      "summary": "рендер (curvature, 512 px): 1 вид(ов) → F:/APPS/ai-sculpt/out/live/artifact_0013.png"
+    },
+    {
+      "tool": "render",
+      "ms": 9.7,
+      "ok": true,
+      "rev": 6,
+      "summary": "отклонения от «front»: IoU 0.964, не хватает 0.1% кадра, лишнее 0.9%, PNG: F:/APPS/ai-sculpt/out/live/artifact_0014.png"
+    },
+    {
+      "tool": "render",
+      "ms": 9.6,
+      "ok": true,
+      "rev": 6,
+      "summary": "отклонения от «side»: IoU 0.960, не хватает 0.3% кадра, лишнее 0.6%, PNG: F:/APPS/ai-sculpt/out/live/artifact_0015.png"
+    },
+    {
+      "tool": "export_mesh",
+      "ms": 171.4,
+      "ok": true,
+      "rev": 6,
+      "summary": "экспорт glb: 306876 треугольников, watertight да, объём 334748.4 мм³ → out/live/final.glb"
+    },
+    {
+      "tool": "mass_props",
+      "ms": 100.6,
+      "ok": true,
+      "rev": 6,
+      "summary": "объём 334703.1 мм³, площадь 25551.0 мм², центр (-0.5, 0.6, 3.4), габарит (-43.1, -37.9, -44.9)..(43.0, 50.1, 57.0)"
+    },
+    {
+      "tool": "get_state",
+      "ms": 0.2,
+      "ok": true,
+      "rev": 6,
+      "summary": "ревизия 6: 771 band + 340 solid блоков, 6.023698 МБ, объём 334703.1 мм³, регионов 1, критериев 5"
+    }
+  ]
+}
