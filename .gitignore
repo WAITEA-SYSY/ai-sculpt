@@ -3,3 +3,4 @@
 /out
 **/*.rs.bk
 *.pdb
+/.opencode

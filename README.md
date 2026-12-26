@@ -44,7 +44,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 ```bash
 cargo build --release          # бинарь target/release/sculpt
-cargo test --release           # 60 тестов
+cargo test --release           # 61 тест
 ```
 
 Нужен Rust с edition 2024 (проверено на 1.100).
@@ -157,7 +157,7 @@ crates/
 - Сфера r=10, h=0.25: объём и площадь в пределах 0.3%, меш watertight.
 - Срез экватора: площадь и периметр в пределах 1%; raycast ±h/10.
 - Подгонка под референсы, сфера → эллипсоид 13×7.5×10 с бугром: IoU 0.749 → **0.986** (front 0.993, side 0.979), ошибка лендмарка 5.4 → <1.0 мм, повтор после rollback побитово совпадает.
-- 60 тестов (sdf 23, measure 12, refs 2, render 3, ops 15, mcp 3, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
+- 61 тест (sdf 23, measure 13, refs 2, render 3, ops 15, mcp 3, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
 
 ### Бенчмарк головы (h = 0.5 мм, ~90 мм, `bench_head_h05`)
 

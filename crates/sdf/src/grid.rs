@@ -18,6 +18,8 @@ pub struct RasterStats {
     pub solid_blocks: usize,
     pub changed_blocks: usize,
     pub cells_evaluated: u64,
+    /// Tiny detached inside islands removed after subtract / intersect.
+    pub cells_pruned: u64,
 }
 
 /// Memory / occupancy summary.

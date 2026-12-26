@@ -690,6 +690,29 @@ fn components_split_and_merge() {
 }
 
 #[test]
+fn subtract_prunes_rim_specks() {
+    // Real-image regression (out/user_ref): carving a large mouth cavity out
+    // of a 48 mm ball at h = 0.5 left three one-cell inside islands on the
+    // rim where the cut grazes the old surface; subtraction must prune them
+    // so the result stays one component.
+    let mut g = Grid::new(0.5, 4.0);
+    g.add_primitive(&Primitive::sphere(Vec3::new(0.87, 0.0, -3.478), 48.043));
+    let mouth = Primitive::ellipsoid(Vec3::new(-1.85, -40.0, -6.24), Vec3::new(33.0, 20.0, 19.0));
+    let st = g.combine_primitive(&mouth, Combine::Subtract, 0.0, 0);
+    assert!(
+        st.cells_pruned >= 3,
+        "fixture should trigger speck pruning, pruned {}",
+        st.cells_pruned
+    );
+    let comps = components(&g);
+    assert_eq!(comps.len(), 1, "specks left after subtract: {comps:?}");
+    // The cavity itself is still there: the mouth centre is outside the solid.
+    assert!(g.sample(Vec3::new(-1.85, -44.0, -6.24)) > 1.5);
+    // And the untouched back of the ball is still solid.
+    assert!(g.sample(Vec3::new(0.87, 20.0, -3.478)) < -1.5);
+}
+
+#[test]
 fn thickness_sphere_slab_and_report() {
     // Sphere r=10: inward rays through the centre hit the far side at 20 mm.
     let g = sphere(10.0);

@@ -1,11 +1,12 @@
 //! CSG combinations with analytic primitives: union, smooth union, subtract, intersect.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use glam::IVec3;
 use rayon::prelude::*;
 
-use crate::block::{BS, BS3, BlockKey, local_index};
+use crate::block::{BS, BS3, BlockKey, CODE_MAX, cell_to_block, local_coords, local_index};
 use crate::edit::BlockOut;
 use crate::grid::{Grid, RasterStats, block_range_for_aabb, expand_keys, keys_in_range};
 use crate::primitive::Primitive;
@@ -19,6 +20,11 @@ pub enum Combine {
     Subtract,
     Intersect,
 }
+
+/// Isolated inside islands up to this many cells are pruned after subtract
+/// and intersect: they are sub-voxel slivers of the old surface cut by the
+/// primitive rim, never intended geometry.
+const SPECK_MAX_CELLS: usize = 3;
 
 /// Polynomial smooth minimum (iq). `k >= 0` is the blend width in mm.
 #[inline]
@@ -184,11 +190,117 @@ impl Grid {
             self.redistance_blocks(&roi);
         }
 
+        // Subtraction and intersection can leave sub-voxel slivers of the old
+        // surface along the cut rim: a lattice cell whose centre still falls in
+        // the remaining solid while all of its neighbours are outside becomes a
+        // detached one-cell island. Prune such specks (union adds intended
+        // geometry, so it is left alone).
+        let mut cells_pruned = 0u64;
+        if matches!(combine, Combine::Subtract | Combine::Intersect) && !changed_keys.is_empty() {
+            let roi = expand_keys(&changed_keys, 1);
+            cells_pruned = self.prune_specks(&roi);
+        }
+
         RasterStats {
             band_blocks: self.blocks.len(),
             solid_blocks: self.solid.count_ones(),
             changed_blocks,
             cells_evaluated: (keys.len() * BS3) as u64,
+            cells_pruned,
         }
+    }
+
+    /// Removes tiny isolated inside islands confined to the band blocks of
+    /// `roi`. A component counts as a speck when it has at most
+    /// `SPECK_MAX_CELLS` inside cells and touches neither a solid block nor a
+    /// band block outside `roi` (which would connect it to the main body).
+    /// Returns the number of cleared cells.
+    fn prune_specks(&mut self, roi: &[BlockKey]) -> u64 {
+        const DIRS: [IVec3; 6] = [
+            IVec3::new(1, 0, 0),
+            IVec3::new(-1, 0, 0),
+            IVec3::new(0, 1, 0),
+            IVec3::new(0, -1, 0),
+            IVec3::new(0, 0, 1),
+            IVec3::new(0, 0, -1),
+        ];
+        let roi_set: HashSet<BlockKey> = roi.iter().copied().collect();
+        let mut visited: HashSet<IVec3> = HashSet::new();
+        let mut clear: Vec<IVec3> = Vec::new();
+        let mut queue: VecDeque<IVec3> = VecDeque::new();
+        let mut comp: Vec<IVec3> = Vec::new();
+        for &key in roi {
+            let Some(block) = self.blocks.get(&key) else {
+                continue;
+            };
+            let origin = key.origin_cell();
+            for lz in 0..BS {
+                for ly in 0..BS {
+                    for lx in 0..BS {
+                        if block.phi[local_index(lx, ly, lz)] >= 0 {
+                            continue;
+                        }
+                        let start = origin + IVec3::new(lx as i32, ly as i32, lz as i32);
+                        if !visited.insert(start) {
+                            continue;
+                        }
+                        comp.clear();
+                        queue.clear();
+                        queue.push_back(start);
+                        let mut touches_main = false;
+                        while let Some(c) = queue.pop_front() {
+                            comp.push(c);
+                            for d in DIRS {
+                                let n = c + d;
+                                let nkey = cell_to_block(n);
+                                if let Some(nb) = self.blocks.get(&nkey) {
+                                    let [nx, ny, nz] = local_coords(n);
+                                    if nb.phi[local_index(nx, ny, nz)] >= 0 {
+                                        continue;
+                                    }
+                                    if !roi_set.contains(&nkey) {
+                                        touches_main = true;
+                                    } else if visited.insert(n) {
+                                        queue.push_back(n);
+                                    }
+                                } else if self.solid.get(nkey) {
+                                    touches_main = true;
+                                }
+                            }
+                        }
+                        if !touches_main && comp.len() <= SPECK_MAX_CELLS {
+                            clear.extend_from_slice(&comp);
+                        }
+                    }
+                }
+            }
+        }
+        if clear.is_empty() {
+            return 0;
+        }
+        let removed = clear.len() as u64;
+        let mut by_block: HashMap<BlockKey, Vec<usize>> = HashMap::new();
+        for c in clear {
+            let [lx, ly, lz] = local_coords(c);
+            by_block
+                .entry(cell_to_block(c))
+                .or_default()
+                .push(local_index(lx, ly, lz));
+        }
+        for (key, idxs) in by_block {
+            let Some(block) = self.blocks.get(&key) else {
+                continue;
+            };
+            let mut nb = (**block).clone();
+            for idx in idxs {
+                nb.phi[idx] = CODE_MAX;
+            }
+            if nb.phi.iter().all(|&v| v == CODE_MAX) {
+                self.set_empty(key);
+            } else {
+                self.set_band(key, nb);
+            }
+        }
+        removed
     }
 }

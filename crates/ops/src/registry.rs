@@ -1668,6 +1668,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 "kind": a.kind, "combine": combine_name,
                 "band_blocks": stats.band_blocks, "solid_blocks": stats.solid_blocks,
                 "changed_blocks": stats.changed_blocks, "cells_evaluated": stats.cells_evaluated,
+                "cells_pruned": stats.cells_pruned,
                 "cells_changed": 0u64, "locked_skipped": 0u64,
             });
             let summary = format!(
