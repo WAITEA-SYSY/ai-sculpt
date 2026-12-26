@@ -142,10 +142,20 @@ pub fn publish_snapshot(session: &Session, dir: &Path, rev: u32) -> io::Result<(
     Ok(())
 }
 
+/// Revision recorded in `dir/published.json`, if a readable snapshot is there.
+pub fn published_rev_on_disk(dir: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(dir.join("published.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    u32::try_from(v.get("rev")?.as_u64()?).ok()
+}
+
 /// Serves JSON-RPC on `reader`/`writer` for a session shared with another
 /// thread. When `publish_dir` is set, the model snapshot for the web UI is
 /// published there after every tool call that changed the document (and once
-/// at startup). The session lock is held only while one message is handled.
+/// on the first message). A freshly started pooled worker holds an empty
+/// document (rev 0): it does not overwrite a snapshot that another worker has
+/// already published, so idle pool workers cannot blank the UI. The session
+/// lock is held only while one message is handled.
 pub fn serve_shared_publishing<R: BufRead, W: Write>(
     session: Arc<Mutex<Session>>,
     mut reader: R,
@@ -186,11 +196,16 @@ pub fn serve_shared_publishing<R: BufRead, W: Write>(
                     });
                 if published_rev.is_none() {
                     let cur = guard.doc.current_id();
-                    if publish_snapshot(&guard, dir, cur).is_ok() {
+                    // An empty, never-edited worker must not clobber the model
+                    // another pooled worker published.
+                    if cur == 0 && published_rev_on_disk(dir).is_some_and(|r| r > 0) {
+                        published_rev = Some(0);
+                    } else if publish_snapshot(&guard, dir, cur).is_ok() {
                         published_rev = Some(cur);
                     }
                 }
                 if let Some(r) = rev
+                    && r > 0
                     && Some(r) != published_rev
                     && publish_snapshot(&guard, dir, r).is_ok()
                 {

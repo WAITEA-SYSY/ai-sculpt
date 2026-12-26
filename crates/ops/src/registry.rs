@@ -1191,7 +1191,6 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             let regions: Vec<Value> = g
                 .regions
                 .iter()
-                .take(20)
                 .map(|r| {
                     json!({
                         "name": r.name,
@@ -1211,6 +1210,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 "triangles": mp.triangles,
                 "volume_mm3": round(mp.volume_mm3, 1),
                 "regions": regions,
+                "region_count": g.regions.len(),
                 "criteria_count": doc.criteria.len(),
             });
             let summary = format!(

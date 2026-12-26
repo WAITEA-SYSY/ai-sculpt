@@ -44,7 +44,7 @@ LLM плохо «видит» 3D-геометрию и не умеет счит�
 
 ```bash
 cargo build --release          # бинарь target/release/sculpt
-cargo test --release           # 80 тестов
+cargo test --release           # 81 тест
 ```
 
 Нужен Rust с edition 2024 (проверено на 1.100).
@@ -97,7 +97,7 @@ sculpt ui --doc model.field --port 8765        # только просмотр �
 ai-sculpt-gui.exe --doc model.field            # лончер: открывает браузер, сохраняет .field после правок агента
 ```
 
-В OpenCode сервер подключается в `opencode.json` (`"mcp": {"servers": {"ai-sculpt": {"type": "local", "command": [".../sculpt.exe", "mcp", "--out", ".../out", "--h", "0.5", "--ui-port", "8765"], "cwd": ".../ai-sculpt"}}}`): страница открывается на `http://127.0.0.1:8765`, агент читает комментарии через `ui_messages`. Пула-воркеры MCP пишут снимок модели в `<out>/ui_published/` (атомарно, `published.field` + `published.json`), поэтому процесс, владеющий портом UI, всегда показывает последнюю ревизию, а инбокс у всех общий. HTTP API: `/api/meta`, `/api/mesh.glb`, `/api/labels.bin`, `/api/pick`, `/api/messages` (GET/POST). Сервер слушает только `127.0.0.1` и не имеет аутентификации — для локальной работы.
+В OpenCode сервер подключается в `opencode.json` (`"mcp": {"servers": {"ai-sculpt": {"type": "local", "command": [".../sculpt.exe", "mcp", "--out", ".../out", "--h", "0.5", "--ui-port", "8765"], "cwd": ".../ai-sculpt"}}}`): страница открывается на `http://127.0.0.1:8765`, агент читает комментарии через `ui_messages`. Пула-воркеры MCP пишут снимок модели в `<out>/ui_published/` (атомарно, `published.field` + `published.json`), поэтому процесс, владеющий портом UI, всегда показывает последнюю ревизию, а инбокс у всех общий. Свежий пул-воркер с пустым документом (rev 0) не затирает уже опубликованный снимок, так что простаивающие воркеры не обнуляют модель в UI. HTTP API: `/api/meta`, `/api/mesh.glb`, `/api/labels.bin`, `/api/pick`, `/api/messages` (GET/POST). Сервер слушает только `127.0.0.1` и не имеет аутентификации — для локальной работы.
 
 ## Живой прогон по референсам
 
@@ -162,7 +162,7 @@ flowchart LR
 
 | Группа | Инструменты |
 |---|---|
-| Документ | `get_state`, `history`, `diff_revs`, `rollback` |
+| Документ | `get_state` (все регионы + `region_count`), `history`, `diff_revs`, `rollback` |
 | Измерения | `probe`, `raycast`, `project`, `slice`, `mass_props`, `thickness_at`, `thickness_report`, `components`, `symmetry_error`, `silhouette`, `region_mask`, `render` |
 | Критерии | `criteria_set`, `criteria_check` |
 | Референсы | `ref_add`, `ref_add_mask`, `ref_shading`, `ref_landmarks`, `landmark_error`, `fit_to_reference` |
@@ -194,7 +194,7 @@ crates/
 - Сфера r=10, h=0.25: объём и площадь в пределах 0.3%, меш watertight.
 - Срез экватора: площадь и периметр в пределах 1%; raycast ±h/10.
 - Подгонка под референсы, сфера → эллипсоид 13×7.5×10 с бугром: IoU 0.749 → **0.986** (front 0.993, side 0.979), ошибка лендмарка 5.4 → <1.0 мм, повтор после rollback побитово совпадает.
-- 80 тестов (sdf 28, measure 13, refs 6, render 4, ops 22, mcp 5, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
+- 81 тест (sdf 28, measure 13, refs 6, render 4, ops 22, mcp 6, cli 2) — зелёные в release; `clippy -D warnings` и `rustfmt` чисты. CI (`.github/workflows/ci.yml`): lint на Ubuntu, release-тесты и сборка на Ubuntu + Windows.
 
 ### Бенчмарк головы (h = 0.5 мм, ~90 мм, `bench_head_h05`)
 

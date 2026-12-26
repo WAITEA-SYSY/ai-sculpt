@@ -417,4 +417,92 @@ mod ui_http {
         sculpt_ops::ui::reset(&out);
         let _ = std::fs::remove_dir_all(&out);
     }
+
+    #[test]
+    fn fresh_worker_does_not_clobber_published_snapshot() {
+        // Worker B published an edited model (rev 3).
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_pool2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let publish_dir = out.join("ui_published");
+        let mut sess_b = Session::new(0.5, 4.0, &out);
+        let r = dispatch(
+            &mut sess_b,
+            "add_primitive",
+            json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 8.0, "region": "ball"}),
+        );
+        assert!(r.ok);
+        sculpt_mcp::publish_snapshot(&sess_b, &publish_dir, 3).unwrap();
+        let before = std::fs::read(publish_dir.join("published.field")).unwrap();
+        let read_call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_state", "arguments": {}}});
+
+        // A freshly spawned pool worker (empty document, rev 0) handles a read
+        // call: the published snapshot stays as worker B left it.
+        let add_call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "add_primitive", "arguments": {"kind": "sphere", "center": [0, 0, 0], "radius_mm": 4.0, "region": "dot"}}});
+        let fresh = Arc::new(Mutex::new(Session::new(0.5, 4.0, &out)));
+        let mut out_buf = Vec::new();
+        let mut reader = std::io::Cursor::new(format!("{read_call}\n"));
+        // First message: read only.
+        sculpt_mcp::serve_shared_publishing(
+            fresh.clone(),
+            &mut reader,
+            &mut out_buf,
+            Some(publish_dir.clone()),
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out_buf).contains("\"rev\":0"),
+            "{}",
+            String::from_utf8_lossy(&out_buf)
+        );
+        assert_eq!(
+            std::fs::read(publish_dir.join("published.field")).unwrap(),
+            before,
+            "an empty fresh worker must not overwrite the published model"
+        );
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(publish_dir.join("published.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["rev"], 3, "{meta}");
+
+        // The same worker now edits its document (rev 1): the snapshot is replaced.
+        let mut out_buf = Vec::new();
+        sculpt_mcp::serve_shared_publishing(
+            fresh,
+            std::io::Cursor::new(format!("{add_call}\n")),
+            &mut out_buf,
+            Some(publish_dir.clone()),
+        )
+        .unwrap();
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(publish_dir.join("published.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["rev"], 1, "{meta}");
+        assert_ne!(
+            std::fs::read(publish_dir.join("published.field")).unwrap(),
+            before
+        );
+
+        // Without any snapshot on disk a fresh worker publishes its empty model.
+        let out2 = std::env::temp_dir().join(format!("ai_sculpt_ui_pool3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out2);
+        let dir2 = out2.join("ui_published");
+        let fresh2 = Arc::new(Mutex::new(Session::new(0.5, 4.0, &out2)));
+        sculpt_mcp::serve_shared_publishing(
+            fresh2,
+            std::io::Cursor::new(format!("{read_call}\n")),
+            Vec::new(),
+            Some(dir2.clone()),
+        )
+        .unwrap();
+        let meta: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir2.join("published.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["rev"], 0, "{meta}");
+        assert!(dir2.join("published.field").exists());
+
+        let _ = std::fs::remove_dir_all(&out);
+        let _ = std::fs::remove_dir_all(&out2);
+    }
 }

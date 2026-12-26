@@ -71,7 +71,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 
 | Инструмент | Тип | Аргументы (главные) | Ответ (`data`) |
 |---|---|---|---|
-| `get_state` | read | — | rev, cell_mm, bounds_mm, blocks, memory_mb, regions[{name,parent,locked,volume_mm3}], criteria_count |
+| `get_state` | read | — | rev, cell_mm, bounds_mm, blocks, memory_mb, regions[{name,parent,locked,volume_mm3}] (все), region_count, criteria_count |
 | `history` | read | `limit?` (≤20) | items[{rev,parent,tool,summary,delta}] |
 | `diff_revs` | read | `a, b` | iou, volume_delta_mm3, mean/p95/max_surface_mm, changed_bounds_mm |
 | `probe` | read | `point` | inside, phi_mm, far, region, locked |
@@ -174,6 +174,7 @@ id референса или имя вида, либо `args.view`), `region.iou
 2. `selection`: `{kind:"region", region:"horn", region_id, point_mm}` → правь через `selector: {"region":"horn"}`; `{kind:"sphere", point_mm:[x,y,z], radius_mm}` → `selector: {"sphere":{"center":[…],"radius_mm":…}}`. Для мелких деталей используй `box` с `round_mm` (зубы), `prism`, `cone`, `sphere`/`ellipsoid`, `torus`, `subtract` с `blend_mm`.
 3. После правок измерь (`silhouette`/`region_mask`/`landmark_error`/`criteria_check`) и ответь `ui_reply {"text":"…"}` — сообщение появится в чате UI, модель там обновится сама (ревизия).
 4. `ui_messages {"after": N}` возвращает всю переписку с id > N.
+5. В пуле воркеров (OpenCode запускает несколько `sculpt mcp --ui-port N`) документ живёт в том воркере, который обрабатывает вызовы; свежий воркер стартует с пустым документом, но не затирает снимок в `<out>/ui_published/`. Для долгой работы сохраняй модель (`export_field`) и открывай её через `ai-sculpt-gui --doc model.field`.
 
 ## Визуальная проверка (`render`)
 
