@@ -4,8 +4,8 @@ use glam::Vec3;
 use sculpt_refs::{
     FeatureMask, Landmark, LandmarkAnchor, Mask, RefImage, RefStore, WorldRect, decode_png,
     landmark_errors, landmark_target, load_mask, mask_to_reference_png, model_mask, p95,
-    projected_colour, region_anchor, region_mask_metrics, region_model_mask, silhouette_metrics,
-    write_png,
+    projected_colour, region_anchor, region_mask_metrics, region_model_mask, shading_report,
+    silhouette_metrics, write_png,
 };
 use sculpt_sdf::{Grid, Primitive, Selector};
 
@@ -526,4 +526,62 @@ fn projected_colour_samples_rgb_inside_mask() {
     // Outside the image: no colour.
     r.mask.set(10, 20, true);
     assert!(projected_colour(&r, Vec3::new(100.0, 0.0, 0.0)).is_none());
+}
+
+#[test]
+fn shading_report_grid_and_gradient() {
+    // 24x16 image, all pixels selected, horizontal luminance ramp 20 -> 220.
+    let (w, h) = (24usize, 16usize);
+    let mut r = ref_image(1, "front", front_rect(), Mask::filled(w, h, true));
+    let mut rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let v = (20.0 + 200.0 * x as f32 / (w - 1) as f32).round() as u8;
+            let i = (y * w + x) * 3;
+            rgb[i] = v;
+            rgb[i + 1] = v;
+            rgb[i + 2] = v;
+        }
+    }
+    let full = r.mask.clone();
+    // No RGB pixels stored -> None.
+    assert!(shading_report(&r, &full, 8).is_none());
+    r.rgb = Some(rgb);
+    let rep = shading_report(&r, &full, 8).unwrap();
+    assert_eq!((rep.cols, rep.rows), (8, 5)); // rows = round(16 * 8 / 24) = 5
+    assert_eq!(rep.roi_px, [0, 0, 24, 16]);
+    assert_eq!(rep.pixels, 24 * 16);
+    let mid = rep.grid[2].as_bytes().to_vec();
+    assert_eq!(mid.len(), 8);
+    for i in 1..8 {
+        assert!(
+            mid[i] > mid[i - 1],
+            "row must brighten left to right: {}",
+            rep.grid[2]
+        );
+    }
+    assert_eq!(mid[0], b'0');
+    assert_eq!(mid[7], b'9');
+    assert!(rep.contrast > 0.6, "contrast {}", rep.contrast);
+    assert!(rep.grad_mean > 3.0, "grad {}", rep.grad_mean);
+    // Brightness grows towards +x (image right): direction ~ 0 degrees.
+    assert!(
+        rep.bright_dir_deg < 5.0 || rep.bright_dir_deg > 355.0,
+        "dir {}",
+        rep.bright_dir_deg
+    );
+
+    // Left half only: darker, smaller ROI, half the pixels.
+    let mut left = Mask::filled(w, h, false);
+    for y in 0..h {
+        for x in 0..w / 2 {
+            left.set(x, y, true);
+        }
+    }
+    let rl = shading_report(&r, &left, 8).unwrap();
+    assert_eq!(rl.roi_px, [0, 0, 12, 16]);
+    assert_eq!(rl.pixels, 12 * 16);
+    assert!(rl.luma_max < 130.0, "left half max {}", rl.luma_max);
+    // Empty selection -> None.
+    assert!(shading_report(&r, &Mask::filled(w, h, false), 8).is_none());
 }

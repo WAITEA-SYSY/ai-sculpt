@@ -457,3 +457,56 @@ fn add_primitive_prism_tool_and_validation() {
 
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn add_primitive_cone_tool_and_validation() {
+    use sculpt_ops::{Session, dispatch};
+    use serde_json::{Value, json};
+
+    let out = std::env::temp_dir().join(format!("ai_sculpt_cone_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::new(0.5, 4.0, &out);
+    let call = |s: &mut Session, args: Value| -> Value {
+        serde_json::to_value(dispatch(s, "add_primitive", args)).unwrap()
+    };
+
+    // Cone r=5, height 12: volume = pi*25*12/3 = 314.16 mm3.
+    let r = call(
+        &mut s,
+        json!({"kind": "cone", "base": [0, 0, 0], "apex": [0, 0, 12], "radius_mm": 5.0}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("конус"), "{r}");
+    let vol = r["data"]["delta"]["volume_mm3"].as_f64().unwrap();
+    assert!((vol - 314.16).abs() < 25.0, "cone volume {vol}");
+
+    // Bad arguments.
+    let r = call(
+        &mut s,
+        json!({"kind": "cone", "base": [0, 0, 0], "apex": [0, 0, 12]}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        json!({"kind": "cone", "base": [0, 0, 0], "apex": [0, 0, 12], "radius_mm": 0.0}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        json!({"kind": "cone", "apex": [0, 0, 12], "radius_mm": 5.0}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        json!({"kind": "cone", "base": [0, 0, 0], "radius_mm": 5.0}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        json!({"kind": "cone", "base": [0, 0, 3], "apex": [0, 0, 3], "radius_mm": 5.0}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+
+    let _ = std::fs::remove_dir_all(&out);
+}

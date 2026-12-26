@@ -5,6 +5,7 @@ pub mod landmark;
 pub mod mask;
 pub mod overlay;
 pub mod region;
+pub mod shading;
 pub mod store;
 
 pub use fit::{
@@ -16,12 +17,13 @@ pub use landmark::{
     max_error, p95, region_anchor,
 };
 pub use mask::{
-    Mask, MaskStats, boundary_pixels, chamfer_mm, decode_png, downsample_mask,
+    Mask, MaskStats, boundary_pixels, chamfer_mm, decode_png, downsample_mask, encode_rgb_png,
     extract_mask_from_image, iou_masks, load_mask, load_rgb, mask_to_png, mask_to_reference_png,
     write_png,
 };
 pub use overlay::{OverlayResult, deviation_overlay, mask_overlay_png};
 pub use region::{RegionMaskMetrics, region_mask_metrics, region_model_mask};
+pub use shading::{ShadingReport, shading_report};
 pub use store::{
     FeatureMask, Landmark, LandmarkAnchor, RefImage, RefStore, WorldRect, projected_colour,
 };

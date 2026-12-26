@@ -163,7 +163,8 @@ pub fn load_rgb(path: &Path) -> Result<(usize, usize, Vec<u8>), RefError> {
     Ok((w, h, rgb.into_raw()))
 }
 
-pub(crate) fn encode_rgb_png(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+/// Encodes RGB8 pixels (`w * h * 3` bytes) as a PNG file.
+pub fn encode_rgb_png(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut bytes: Vec<u8> = Vec::new();
     {
         let mut enc = png::Encoder::new(&mut bytes, w as u32, h as u32);

@@ -315,3 +315,80 @@ fn prism_triangle_sdf_aabb_and_mesh_volume() {
         "prism volume {vol} vs 600"
     );
 }
+
+#[test]
+fn cone_sdf_aabb_and_mesh_volume() {
+    // Right circular cone: base disk radius 5 at z=0, apex at z=12.
+    // Height 12, half-angle sine = 5/13.
+    let prim = Primitive::cone(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 12.0), 5.0);
+    let mid_d = 6.0 * 5.0 / 13.0; // lateral distance from the axis at mid-height
+    assert!((prim.sdf(Vec3::new(0.0, 0.0, 6.0)) + mid_d).abs() < 1e-3);
+    assert!(
+        prim.sdf(Vec3::new(0.0, 0.0, 0.0)).abs() < 1e-4,
+        "base centre is on the surface"
+    );
+    assert!(
+        (prim.sdf(Vec3::new(0.0, 0.0, 1.0)) + 1.0).abs() < 1e-3,
+        "inside: 1 mm above the base"
+    );
+    assert!(
+        (prim.sdf(Vec3::new(0.0, 0.0, -1.0)) - 1.0).abs() < 1e-3,
+        "below the base"
+    );
+    assert!(
+        (prim.sdf(Vec3::new(6.0, 0.0, 0.0)) - 1.0).abs() < 1e-3,
+        "1 mm outside the base rim"
+    );
+    assert!(
+        (prim.sdf(Vec3::new(0.0, 0.0, 13.0)) - 1.0).abs() < 1e-3,
+        "above the apex"
+    );
+    assert!(
+        (prim.sdf(Vec3::new(0.0, 6.0, 0.0)) - 1.0).abs() < 1e-3,
+        "1 mm outside the base disk in +Y"
+    );
+    assert!(
+        prim.sdf(Vec3::new(0.0, 4.0, 0.0)).abs() < 1e-4,
+        "inside the base disk lies on the flat base"
+    );
+    // aabb is conservative and covers the base disk and the apex.
+    let bb = prim.aabb();
+    assert!(bb.min.x <= -5.0 && bb.max.x >= 5.0 && bb.min.z <= 0.0 && bb.max.z >= 12.0);
+
+    // Mirroring: the cone pointing down gives the mirrored field.
+    let down = Primitive::cone(Vec3::new(0.0, 0.0, 12.0), Vec3::new(0.0, 0.0, 0.0), 5.0);
+    for p in [
+        Vec3::new(0.0, 0.0, 6.0),
+        Vec3::new(1.0, 0.5, 3.0),
+        Vec3::new(7.0, 0.0, 2.0),
+    ] {
+        let m = Vec3::new(p.x, p.y, 12.0 - p.z);
+        assert!(
+            (prim.sdf(m) - down.sdf(p)).abs() < 1e-4,
+            "mirror mismatch at {p:?}"
+        );
+    }
+
+    // Oblique axis (45° in XZ): distance depends only on the distance from the axis.
+    let obl = Primitive::cone(Vec3::new(0.0, 0.0, 0.0), Vec3::new(8.0, 0.0, 8.0), 3.0);
+    let full_h = (8.0f32 * 8.0 * 2.0).sqrt(); // 11.314
+    // Distance from the axis midpoint to the lateral surface: (H/2) * sin(half-angle).
+    let mid_lat = 0.5 * full_h * 3.0 / (9.0f32 + full_h * full_h).sqrt();
+    assert!((obl.sdf(Vec3::new(4.0, 0.0, 4.0)) + mid_lat).abs() < 1e-3);
+    assert!((obl.sdf(Vec3::new(4.0, 1.0, 4.0)) - obl.sdf(Vec3::new(4.0, -1.0, 4.0))).abs() < 1e-4);
+    // At mid-height the cone radius is r/2 = 1.5: |y| = 1 is inside, |y| = 2 is outside.
+    assert!(obl.sdf(Vec3::new(4.0, 1.0, 4.0)) < 0.0);
+    assert!(obl.sdf(Vec3::new(4.0, 2.0, 4.0)) > 0.0);
+
+    // Mesh: watertight and volume = pi r^2 h / 3 = 100 pi ~ 314.16.
+    let mut g = Grid::new(0.2, 4.0);
+    g.add_primitive(&prim);
+    let mesh = g.extract_mesh();
+    assert!(mesh.is_watertight(), "cone mesh is not watertight");
+    let vol = mesh.volume();
+    let exact = PI * 25.0 * 12.0 / 3.0;
+    assert!(
+        (vol - exact).abs() / exact < 0.03,
+        "cone volume {vol} vs {exact}"
+    );
+}

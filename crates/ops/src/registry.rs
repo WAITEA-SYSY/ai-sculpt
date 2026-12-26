@@ -332,7 +332,7 @@ pub struct CriteriaSetArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AddPrimitiveArgs {
-    /// "sphere", "ellipsoid", "box", "capsule", "torus" or "prism".
+    /// "sphere", "ellipsoid", "box", "capsule", "torus", "prism" or "cone".
     pub kind: String,
     /// Center [x, y, z] in mm for sphere/ellipsoid/box.
     #[serde(default)]
@@ -371,6 +371,12 @@ pub struct AddPrimitiveArgs {
     /// Prism half thickness along Y in mm (> 0).
     #[serde(default)]
     pub half_depth_mm: Option<f32>,
+    /// Cone base centre [x, y, z] in mm (the flat disk of `radius_mm`).
+    #[serde(default)]
+    pub base: Option<P3>,
+    /// Cone apex [x, y, z] in mm (the point the cone tapers to).
+    #[serde(default)]
+    pub apex: Option<P3>,
     /// "union" (default), "smooth_union", "subtract" or "intersect".
     #[serde(default)]
     pub combine: Option<String>,
@@ -575,6 +581,26 @@ pub struct RegionMaskArgs {
     /// Target raster size in pixels (long side); default = reference resolution.
     #[serde(default)]
     pub px: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RefShadingArgs {
+    /// Reference id (or use `view`; omitted = the only reference).
+    #[serde(default)]
+    pub ref_id: Option<u32>,
+    /// Reference view name.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Feature mask name (attached with ref_add_mask) to restrict the analysis;
+    /// default: the whole reference silhouette.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Optional pixel box [x0, y0, x1, y1] (half-open, clamped) to restrict the analysis.
+    #[serde(default)]
+    pub pixel_bbox: Option<[f32; 4]>,
+    /// Grid columns, 4..=32 (default 16).
+    #[serde(default)]
+    pub cols: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -825,6 +851,13 @@ fn tool_defs() -> Vec<ToolDef> {
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<SilhouetteArgs>,
+        },
+        ToolDef {
+            name: "ref_shading",
+            description: "Analyse reference image shading (depth cues for 3D form): luminance contrast, gradient statistics, brightness growth direction and a coarse 0-9 luminance grid (rows of digits, '.' = no silhouette) for the whole silhouette, a feature mask region or a pixel bbox. Needs RGB pixels from ref_add.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<RefShadingArgs>,
         },
         ToolDef {
             name: "region_mask",
@@ -1759,11 +1792,49 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                         ),
                     )
                 }
+                "cone" => {
+                    let r = a.radius_mm.ok_or_else(|| {
+                        ToolError::new("INVALID_ARGS", "нужен radius_mm для конуса")
+                    })?;
+                    if !r.is_finite() || r <= 0.0 {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "radius_mm конуса должен быть конечным и > 0",
+                        ));
+                    }
+                    let base = a.base.map(vec3).ok_or_else(|| {
+                        ToolError::new("INVALID_ARGS", "нужен base [x, y, z] для конуса")
+                    })?;
+                    let apex = a.apex.map(vec3).ok_or_else(|| {
+                        ToolError::new("INVALID_ARGS", "нужен apex [x, y, z] для конуса")
+                    })?;
+                    if !base.is_finite() || !apex.is_finite() {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "base и apex конуса должны быть конечными",
+                        ));
+                    }
+                    let len = (apex - base).length();
+                    if len < 1e-3 {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "base и apex конуса совпадают: нужна ненулевая высота",
+                        ));
+                    }
+                    (
+                        Primitive::cone(base, apex, r),
+                        format!(
+                            "конус r={r:.2} мм {}→{} (h={len:.1})",
+                            fmt3(base),
+                            fmt3(apex)
+                        ),
+                    )
+                }
                 other => {
                     return Err(ToolError::new(
                         "INVALID_ARGS",
                         format!(
-                            "kind должен быть sphere, ellipsoid, box, capsule, torus или prism, получено «{other}»"
+                            "kind должен быть sphere, ellipsoid, box, capsule, torus, prism или cone, получено «{other}»"
                         ),
                     ));
                 }
@@ -2413,6 +2484,101 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 format!(
                     "силуэт «{}»: IoU {:.3} с референсом, контур (chamfer) {:.2} мм, PNG: {png}",
                     r.view, iou, chamfer
+                ),
+            )
+        }
+        "ref_shading" => {
+            let a: RefShadingArgs = parse(args)?;
+            let r = resolve_ref_by(&session.doc, a.ref_id, a.view.as_deref())?.clone();
+            if r.rgb.is_none() {
+                return Err(ToolError::new(
+                    "INVALID_STATE",
+                    format!(
+                        "у референса #{} нет RGB-пикселей: пересоздайте его через ref_add",
+                        r.id
+                    ),
+                ));
+            }
+            let mut sel = match &a.region {
+                Some(name) => r.feature_mask(name).cloned().ok_or_else(|| {
+                    ToolError::new(
+                        "NOT_FOUND",
+                        format!(
+                            "у референса #{} «{}» нет маски фичи «{name}»: сначала ref_add_mask",
+                            r.id, r.view
+                        ),
+                    )
+                })?,
+                None => r.mask.clone(),
+            };
+            if let Some(b) = a.pixel_bbox {
+                let [bx0, by0, bx1, by1] = b;
+                if !(bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite())
+                    || bx1 <= bx0
+                    || by1 <= by0
+                {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        "pixel_bbox: нужен [x0, y0, x1, y1] с x1 > x0 и y1 > y0",
+                    ));
+                }
+                let x0 = bx0.floor().max(0.0) as usize;
+                let y0 = by0.floor().max(0.0) as usize;
+                let x1 = (bx1.ceil().max(0.0) as usize).min(r.width);
+                let y1 = (by1.ceil().max(0.0) as usize).min(r.height);
+                if x1 <= x0 || y1 <= y0 {
+                    return Err(ToolError::new("INVALID_ARGS", "pixel_bbox вне изображения"));
+                }
+                for y in 0..r.height {
+                    for x in 0..r.width {
+                        if x < x0 || x >= x1 || y < y0 || y >= y1 {
+                            sel.set(x, y, false);
+                        }
+                    }
+                }
+            }
+            let cols = a.cols.unwrap_or(16) as usize;
+            let rep = refs::shading_report(&r, &sel, cols).ok_or_else(|| {
+                ToolError::new(
+                    "INVALID_ARGS",
+                    "область анализа пуста: выберите region/pixel_bbox внутри силуэта",
+                )
+            })?;
+            let mut data = json!({
+                "ref_id": r.id,
+                "view": r.view,
+                "cols": rep.cols,
+                "rows": rep.rows,
+                "roi_px": rep.roi_px,
+                "grid": rep.grid,
+                "luma_min": round(rep.luma_min, 1),
+                "luma_max": round(rep.luma_max, 1),
+                "luma_mean": round(rep.luma_mean, 1),
+                "contrast": round(rep.contrast, 3),
+                "grad_mean": round(rep.grad_mean, 2),
+                "grad_p90": round(rep.grad_p90, 2),
+                "bright_dir_deg": round(rep.bright_dir_deg, 0),
+                "pixels": rep.pixels,
+            });
+            if let Some(name) = &a.region {
+                data["region"] = json!(name);
+            }
+            let scope = a
+                .region
+                .as_ref()
+                .map(|n| format!(" (регион «{n}»)"))
+                .unwrap_or_default();
+            observed(
+                data,
+                format!(
+                    "светотень «{}»{scope}: контраст {:.0}%, градиент {:.1} (p90 {:.1}), ярче к {:.0}°; сетка {}×{}",
+                    r.view,
+                    rep.contrast * 100.0,
+                    rep.grad_mean,
+                    rep.grad_p90,
+                    rep.bright_dir_deg,
+                    rep.cols,
+                    rep.rows
                 ),
             )
         }

@@ -88,6 +88,41 @@ pub enum Primitive {
         vertices: Vec<[f32; 2]>,
         half_depth: f32,
     },
+    /// Right circular cone: flat base disk at `base` of `radius`, tapering to
+    /// the point `apex`. Round cross-section (unlike the flat `Prism`).
+    Cone {
+        base: [f32; 3],
+        apex: [f32; 3],
+        radius: f32,
+    },
+}
+
+/// Exact signed distance to a right circular cone with a flat base disk
+/// (iq's capped cone with the top radius equal to zero).
+fn sd_cone(p: Vec3, base: Vec3, apex: Vec3, radius: f32) -> f32 {
+    let axis = apex - base;
+    let len = axis.length();
+    if len < 1e-6 {
+        return p.distance(base) - radius;
+    }
+    let dir = axis / len;
+    let mid = (base + apex) * 0.5;
+    let h = len * 0.5;
+    let q = p - mid;
+    let qy = q.dot(dir);
+    let qx = (q - dir * qy).length();
+    // Capped cone along local y: base radius r1 at y = -h, apex radius 0 at y = +h.
+    let (r1, r2) = (radius, 0.0f32);
+    let k1 = (r2, h);
+    let k2 = (r2 - r1, 2.0 * h);
+    let ca = (qx - qx.min(if qy < 0.0 { r1 } else { r2 }), qy.abs() - h);
+    let t =
+        (((k1.0 - qx) * k2.0 + (k1.1 - qy) * k2.1) / (k2.0 * k2.0 + k2.1 * k2.1)).clamp(0.0, 1.0);
+    let cb = (qx - k1.0 + k2.0 * t, qy - k1.1 + k2.1 * t);
+    let s = if cb.0 < 0.0 && ca.1 < 0.0 { -1.0 } else { 1.0 };
+    s * (ca.0 * ca.0 + ca.1 * ca.1)
+        .min(cb.0 * cb.0 + cb.1 * cb.1)
+        .sqrt()
 }
 
 /// Exact signed distance in the XZ plane to a convex polygon (CCW or CW
@@ -197,6 +232,15 @@ impl Primitive {
         }
     }
 
+    /// Right circular cone from `base` (disk of `radius`) to the point `apex`.
+    pub fn cone(base: Vec3, apex: Vec3, radius: f32) -> Self {
+        Self::Cone {
+            base: base.to_array(),
+            apex: apex.to_array(),
+            radius,
+        }
+    }
+
     pub fn torus(center: Vec3, big_r: f32, small_r: f32, axis: Vec3) -> Self {
         let axis = axis.try_normalize().unwrap_or(Vec3::Z);
         Self::Torus {
@@ -218,6 +262,9 @@ impl Primitive {
             let q = p - Vec3::from_array(*center);
             let d2 = sd_convex_polygon_2d(q.x, q.z, vertices);
             return d2.max(q.y.abs() - *half_depth);
+        }
+        if let Primitive::Cone { base, apex, radius } = self {
+            return sd_cone(p, Vec3::from_array(*base), Vec3::from_array(*apex), *radius);
         }
         match *self {
             Primitive::Sphere { center, radius } => {
@@ -278,6 +325,7 @@ impl Primitive {
                 (dr * dr + z * z).sqrt() - small_r
             }
             Primitive::Prism { .. } => unreachable!("prism is evaluated before the match"),
+            Primitive::Cone { .. } => unreachable!("cone is evaluated before the match"),
         }
     }
 
@@ -351,6 +399,14 @@ impl Primitive {
                     big_r * (1.0 - a.z * a.z).max(0.0).sqrt() + small_r,
                 );
                 Aabb::from_center_half(Vec3::from_array(center), half)
+            }
+            Primitive::Cone { base, apex, radius } => {
+                let b = Vec3::from_array(base);
+                let a = Vec3::from_array(apex);
+                Aabb {
+                    min: b.min(a) - Vec3::splat(radius),
+                    max: b.max(a) + Vec3::splat(radius),
+                }
             }
             Primitive::Prism {
                 ref center,

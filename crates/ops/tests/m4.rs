@@ -731,3 +731,155 @@ fn render_textured_uses_reference_colours() {
 
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn ref_shading_tool_reports_gradient_grid() {
+    let out = tmp_out("shading");
+    let mut s = Session::new(0.25, 4.0, &out);
+    // 90x90 RGB image: white background, a disc of radius 9 mm whose gray
+    // value ramps from 30 (left) to 200 (right).
+    let (w, h) = (90usize, 90usize);
+    let mut rgb = vec![255u8; w * h * 3];
+    let mut disc = Mask::filled(w, h, false);
+    for y in 0..h {
+        for x in 0..w {
+            let px = -18.0 + (x as f32 + 0.5) * 0.4;
+            let pz = 18.0 - (y as f32 + 0.5) * 0.4;
+            if (px * px + pz * pz).sqrt() <= 9.0 {
+                let v = (30.0 + 170.0 * x as f32 / (w - 1) as f32).round() as u8;
+                let i = (y * w + x) * 3;
+                rgb[i] = v;
+                rgb[i + 1] = v;
+                rgb[i + 2] = v;
+                disc.set(x, y, true);
+            }
+        }
+    }
+    let png = out.join("ramp_disc.png");
+    write_png(&png, &sculpt_refs::encode_rgb_png(&rgb, w, h)).unwrap();
+    let r = call(
+        &mut s,
+        "ref_add",
+        json!({
+            "view": "front", "image_path": png.to_string_lossy(),
+            "world_rect_mm": {"origin": [-18, 0, 18], "u_mm": [36, 0, 0], "v_mm": [0, 0, -36]}
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let ref_id = r["data"]["ref_id"].as_u64().unwrap();
+
+    // Whole silhouette, 9 columns.
+    let r = call(&mut s, "ref_shading", json!({"ref_id": ref_id, "cols": 9}));
+    assert_eq!(r["ok"], true, "{r}");
+    let d = &r["data"];
+    let grid = d["grid"].as_array().unwrap();
+    assert!(grid.len() >= 3, "rows: {grid:?}");
+    let mid = grid[grid.len() / 2].as_str().unwrap();
+    let digits: Vec<char> = mid.chars().filter(|c| c.is_ascii_digit()).collect();
+    assert!(digits.len() >= 6, "middle row: {mid}");
+    assert!(
+        digits.last().unwrap() > digits.first().unwrap(),
+        "row must brighten: {mid}"
+    );
+    let dir = d["bright_dir_deg"].as_f64().unwrap();
+    assert!(
+        dir < 15.0 || dir > 345.0,
+        "brightness grows to the right, got {dir}"
+    );
+    assert!(d["contrast"].as_f64().unwrap() > 0.2, "{d}");
+    assert!(d["grad_mean"].as_f64().unwrap() > 1.0, "{d}");
+    let pixels = d["pixels"].as_u64().unwrap() as f64;
+    assert!(
+        (pixels - std::f64::consts::PI * 22.5 * 22.5).abs() < 120.0,
+        "pixels {pixels}"
+    );
+    let mean_all = d["luma_mean"].as_f64().unwrap();
+
+    // Restrict to the right half with pixel_bbox: brighter on average.
+    let r = call(
+        &mut s,
+        "ref_shading",
+        json!({"ref_id": ref_id, "cols": 8, "pixel_bbox": [45, 0, 90, 90]}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let roi = r["data"]["roi_px"].as_array().unwrap();
+    assert_eq!(roi[0].as_u64().unwrap(), 45);
+    let mean_right = r["data"]["luma_mean"].as_f64().unwrap();
+    assert!(
+        mean_right > mean_all + 10.0,
+        "right {mean_right} vs all {mean_all}"
+    );
+
+    // Feature mask for the left half of the disc: darker, and only via `region`.
+    let mut left = Mask::filled(w, h, false);
+    for y in 0..h {
+        for x in 0..45 {
+            if disc.get(x, y) {
+                left.set(x, y, true);
+            }
+        }
+    }
+    let lp = out.join("left.png");
+    write_png(
+        &lp,
+        &sculpt_refs::encode_rgb_png(
+            &{
+                let mut b = vec![255u8; w * h * 3];
+                for y in 0..h {
+                    for x in 0..w {
+                        if left.get(x, y) {
+                            let i = (y * w + x) * 3;
+                            b[i] = rgb[i];
+                            b[i + 1] = rgb[i];
+                            b[i + 2] = rgb[i];
+                        }
+                    }
+                }
+                b
+            },
+            w,
+            h,
+        ),
+    )
+    .unwrap();
+    let r = call(
+        &mut s,
+        "ref_add_mask",
+        json!({"ref_id": ref_id, "region": "left", "image_path": lp.to_string_lossy()}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let r = call(
+        &mut s,
+        "ref_shading",
+        json!({"view": "front", "region": "left", "cols": 8}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    let mean_left = r["data"]["luma_mean"].as_f64().unwrap();
+    assert!(
+        mean_left < mean_all - 10.0,
+        "left {mean_left} vs all {mean_all}"
+    );
+    assert_eq!(r["data"]["region"], "left");
+
+    // Error paths.
+    let r = call(
+        &mut s,
+        "ref_shading",
+        json!({"ref_id": ref_id, "region": "nope"}),
+    );
+    assert_eq!(r["error"]["code"], "NOT_FOUND", "{r}");
+    let r = call(
+        &mut s,
+        "ref_shading",
+        json!({"ref_id": ref_id, "pixel_bbox": [10, 10, 5, 20]}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        "ref_shading",
+        json!({"ref_id": ref_id, "pixel_bbox": [0, 0, 3, 3]}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+
+    let _ = std::fs::remove_dir_all(&out);
+}

@@ -46,7 +46,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 2. `criteria_set` — 2–5 измеримых критериев под задачу (например: `volume.mm3`,
    `symmetry.iou` по осям, `components.count == 1`, `thickness.p05_mm`).
 3. Блок-аут: `add_primitive` (`sphere`, `ellipsoid`, `box`, `capsule`, `torus`,
-   `prism`; `combine`: `union` / `smooth_union` + `blend_mm` / `subtract`
+   `prism`, `cone`; `combine`: `union` / `smooth_union` + `blend_mm` / `subtract`
    (+ `blend_mm` = сглаженное вычитание, скругляет кромку выреза) /
    `intersect`; `region?` — создать регион и пометить им активную геометрию).
    Для деталей с точным 2D-силуэтом (шипы, губы, зубы, пластины) бери `prism`:
@@ -85,6 +85,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `symmetry_error` | read | `axis` (0/1/2) | iou, mean_mm, p95_mm, volume_asym_mm3 |
 | `ref_add` | state | `view, image_path, world_rect_mm:{origin,u_mm,v_mm}` | ref_id, width, height, foreground_frac, bbox_px, pixel_mm, silhouette_png (также сохраняет RGB-пиксели для `render mode:"textured"`) |
 | `ref_add_mask` | state | `ref_id?`/`view?`, `region`, `image_path` (PNG/JPEG/BMP, силуэт на однотонном фоне или alpha; размер строго равен референсу; имя = имя региона документа; ≤16 масок на референс, повторная заменяет) | ref_id, view, region, width, height, foreground_frac, bbox_px, masks, mask_png |
+| `ref_shading` | read | `ref_id?`/`view?`, `region?` (маска фичи из `ref_add_mask`), `pixel_bbox?` [x0,y0,x1,y1], `cols?` (4..32) | cols, rows, roi_px, grid (строки цифр 0–9 = яркость, `.` = вне силуэта), luma_min/max/mean, contrast, grad_mean, grad_p90, bright_dir_deg (куда растёт яркость, °), pixels — подсказки глубины/формы: плавный градиент поперёк луча = конус, ровные ступени = плоские грани |
 | `ref_landmarks` | state | `ref_id, landmarks:[{name, pixel:[px,py], region?, anchor? ("centroid"\|"extreme"), dir? [x,y,z] мм}]` (`region` — существующий регион документа, иначе `NOT_FOUND`; `anchor`/`dir` — только с `region`; для `extreme` нужен ненулевой `dir`) | ref_id, count, items[{name,pixel,world,region?,anchor?,dir?}] |
 | `landmark_error` | read | `ref_id?, names?` | p95_mm, max_mm, count, items[{name,error_mm,target,region?,anchor?}]; для региональных — расстояние от якоря региона до луча (один вид) или до триангулированной цели (два непараллельных вида) |
 | `silhouette` | read | `ref_id?` / `view?`, `px?` | size_px, iou, chamfer_mm, bounds_px, foreground_frac, mask_png |
@@ -93,7 +94,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `render` | read | `views?` (front/back/left/right/top/bottom/iso..iso4/"x,y,z"), `mode?` (clay/curvature/textured/deviation), `size_px?`, `extent_mm?`, `ref_id?`/`view?` | images[{view, path, width, height, coverage}]; у deviation ещё iou, missing_frac, excess_frac, overlap_frac; textured — цвета референса, спроецированные на поверхность с камеры референса (`views` игнорируется) |
 | `criteria_set` | state | `items:[{name, metric, args?, op, value}]` | count, names |
 | `criteria_check` | read | — | pass, passed, total, items[{name,metric,value,target,pass,margin,error?}] |
-| `add_primitive` | edit | `kind` (sphere/ellipsoid/box/capsule/torus/prism), `center?, radius_mm?, radii_mm?, half_extents_mm?, rot_deg?, major_radius_mm?, minor_radius_mm?, axis?, a?, b?, vertices_mm? ([[x,z],...], 3..16 вершин, выпуклый XZ-полигон для prism), half_depth_mm? (>0, полутолщина по Y для prism), combine?, blend_mm?, region?` (создаёт регион, имя 1..40 символов, и метит активную геометрию) | delta |
+| `add_primitive` | edit | `kind` (sphere/ellipsoid/box/capsule/torus/prism/cone), `center?, radius_mm?, radii_mm?, half_extents_mm?, rot_deg?, major_radius_mm?, minor_radius_mm?, axis?, a?, b?, vertices_mm? ([[x,z],...], 3..16 вершин, выпуклый XZ-полигон для prism), half_depth_mm? (>0, полутолщина по Y для prism), base?, apex? ([x,y,z], для cone — правый круговой конус с круглым сечением), combine?, blend_mm?, region?` (создаёт регион, имя 1..40 символов, и метит активную геометрию) | delta |
 | `inflate` | edit | `selector, amount_mm, falloff_mm?` | cells_changed, roi_blocks, delta |
 | `smooth` | edit | `selector, strength?, iterations?, falloff_mm?` | cells_changed, locked_skipped, delta |
 | `stroke` | edit | `kind, path:[Vec3], radius_mm, amount_mm` | cells_changed, delta |
@@ -144,6 +145,9 @@ id референса или имя вида, либо `args.view`), `region.iou
 шипы, уши), проверяй идентичность по цепочке:
 
 1. `ref_add` — зарегистрировать вид (front/side/…).
+   `ref_shading {"ref_id":1,"cols":16}` (или с `region`/`pixel_bbox`) — посмотреть светотень:
+   сетка яркости 0–9 и градиент подсказывают форму (плавный перепад поперёк луча — конус
+   `cone`, ровные ступени — плоские грани `prism`/`box`).
 2. `ref_add_mask {"ref_id":1,"region":"mouth","image_path":"mask_mouth.png"}` —
    маска фичи: тот же размер, что у референса; `region` = имя региона документа.
 3. Регионы: `assign_region` или `region` прямо в `add_primitive` (`union` —
@@ -156,9 +160,9 @@ id референса или имя вида, либо `args.view`), `region.iou
    `landmark.error_max_mm` — затем `criteria_check`. FAIL → локальная правка
    (часто `add_primitive` с `prism`/`ellipsoid` и `region`) или `rollback`.
 
-Ориентиры реального прогона: силуэт с призмами IoU 0.972 (эллипсоиды 0.893),
-`region.iou` рта 0.901, глаз 0.768/0.767, max ошибка лендмарков на шипах/роге/
-глазах 1.13 мм; остаточное расхождение — угол рта справа 7.14 мм.
+Ориентиры реального прогона: силуэт с конусами IoU 0.973 (призмы 0.972, эллипсоиды 0.893),
+`region.iou` рта 0.901, глаз 0.768/0.767, max ошибка лендмарков на лучах/роге/
+глазах 1.34 мм; остаточное расхождение — угол рта справа 7.14 мм.
 
 ## Визуальная проверка (`render`)
 
