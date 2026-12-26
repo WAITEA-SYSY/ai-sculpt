@@ -45,7 +45,7 @@ impl Aabb {
 }
 
 /// Analytic signed distance primitives. Negative inside, millimetres.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Primitive {
     Sphere {
@@ -81,6 +81,50 @@ pub enum Primitive {
         #[serde(default)]
         axis: [f32; 3],
     },
+    /// Convex polygon in the XZ plane (vertices relative to `center`, mm,
+    /// either winding) extruded along Y over `[-half_depth, +half_depth]`.
+    Prism {
+        center: [f32; 3],
+        vertices: Vec<[f32; 2]>,
+        half_depth: f32,
+    },
+}
+
+/// Exact signed distance in the XZ plane to a convex polygon (CCW or CW
+/// winding, at least 3 vertices). Negative inside.
+fn sd_convex_polygon_2d(px: f32, pz: f32, vertices: &[[f32; 2]]) -> f32 {
+    let n = vertices.len();
+    if n < 3 {
+        return f32::INFINITY;
+    }
+    let mut d2 = f32::INFINITY;
+    let mut sign = 0.0f32;
+    let mut inside = true;
+    for i in 0..n {
+        let a = vertices[i];
+        let b = vertices[(i + 1) % n];
+        let ex = b[0] - a[0];
+        let ez = b[1] - a[1];
+        let wx = px - a[0];
+        let wz = pz - a[1];
+        // Squared distance to the edge segment.
+        let t = ((wx * ex + wz * ez) / (ex * ex + ez * ez).max(1e-12)).clamp(0.0, 1.0);
+        let dx = wx - ex * t;
+        let dz = wz - ez * t;
+        d2 = d2.min(dx * dx + dz * dz);
+        // Consistent edge side for a convex polygon = inside.
+        let cr = ex * wz - ez * wx;
+        if cr != 0.0 {
+            let s = cr.signum();
+            if sign == 0.0 {
+                sign = s;
+            } else if s != sign {
+                inside = false;
+            }
+        }
+    }
+    let dist = d2.sqrt();
+    if inside { -dist } else { dist }
 }
 
 /// Rotation matrix of the Euler rotation (degrees, X then Y then Z).
@@ -144,6 +188,15 @@ impl Primitive {
         }
     }
 
+    /// Convex polygon in the XZ plane extruded along Y (see [`Primitive::Prism`]).
+    pub fn prism(center: Vec3, vertices: Vec<[f32; 2]>, half_depth: f32) -> Self {
+        Self::Prism {
+            center: center.to_array(),
+            vertices,
+            half_depth,
+        }
+    }
+
     pub fn torus(center: Vec3, big_r: f32, small_r: f32, axis: Vec3) -> Self {
         let axis = axis.try_normalize().unwrap_or(Vec3::Z);
         Self::Torus {
@@ -156,6 +209,16 @@ impl Primitive {
 
     /// Signed distance in millimetres (negative inside).
     pub fn sdf(&self, p: Vec3) -> f32 {
+        if let Primitive::Prism {
+            center,
+            vertices,
+            half_depth,
+        } = self
+        {
+            let q = p - Vec3::from_array(*center);
+            let d2 = sd_convex_polygon_2d(q.x, q.z, vertices);
+            return d2.max(q.y.abs() - *half_depth);
+        }
         match *self {
             Primitive::Sphere { center, radius } => {
                 (p - Vec3::from_array(center)).length() - radius
@@ -214,6 +277,7 @@ impl Primitive {
                 let dr = rho - big_r;
                 (dr * dr + z * z).sqrt() - small_r
             }
+            Primitive::Prism { .. } => unreachable!("prism is evaluated before the match"),
         }
     }
 
@@ -287,6 +351,25 @@ impl Primitive {
                     big_r * (1.0 - a.z * a.z).max(0.0).sqrt() + small_r,
                 );
                 Aabb::from_center_half(Vec3::from_array(center), half)
+            }
+            Primitive::Prism {
+                ref center,
+                ref vertices,
+                half_depth,
+            } => {
+                let c = Vec3::from_array(*center);
+                let (mut xmin, mut xmax) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut zmin, mut zmax) = (f32::INFINITY, f32::NEG_INFINITY);
+                for v in vertices {
+                    xmin = xmin.min(v[0]);
+                    xmax = xmax.max(v[0]);
+                    zmin = zmin.min(v[1]);
+                    zmax = zmax.max(v[1]);
+                }
+                Aabb {
+                    min: c + Vec3::new(xmin, -half_depth, zmin),
+                    max: c + Vec3::new(xmax, half_depth, zmax),
+                }
             }
         }
     }

@@ -127,6 +127,15 @@ impl Grid {
                 let old_band = this.blocks.get(&key);
                 let old_region = this.solid_region.get(&key).copied().unwrap_or(0);
                 let mut out = BlockOut::new(key, old_region);
+                // Region labels: for union every cell inside the added
+                // primitive carries the region id, for subtract the cells cut
+                // by the primitive (the new cavity surface), for intersect
+                // the cells kept by it. Other cells keep their old labels.
+                let mut labels: Option<Box<[u16; BS3]>> =
+                    old_band.and_then(|b| b.labels.as_ref()).cloned();
+                if region != 0 && labels.is_none() {
+                    labels = Some(Box::new([0u16; BS3]));
+                }
                 for lz in 0..BS {
                     for ly in 0..BS {
                         for lx in 0..BS {
@@ -134,20 +143,29 @@ impl Grid {
                             let idx = local_index(lx, ly, lz);
                             let old = this.sample_cell(c);
                             let d = prim.sdf(c.as_vec3() * h);
-                            out.vals[idx] = match combine {
+                            let new_val = match combine {
                                 Combine::Union => old.min(d),
                                 Combine::SmoothUnion => smin(old, d, k),
                                 Combine::Subtract => old.max(-d),
                                 Combine::Intersect => old.max(d),
                             };
+                            out.vals[idx] = new_val;
+                            if region != 0 && new_val < 0.0 {
+                                let active = match combine {
+                                    // Union: the whole added primitive belongs to the region.
+                                    Combine::Union | Combine::SmoothUnion => d < 0.0,
+                                    Combine::Subtract => -d > old,
+                                    Combine::Intersect => d > old,
+                                };
+                                if active && let Some(l) = labels.as_mut() {
+                                    l[idx] = region;
+                                }
+                            }
                         }
                     }
                 }
-                out.labels = match old_band.and_then(|b| b.labels.as_ref()) {
-                    Some(l) => Some(l.clone()),
-                    None if region != 0 => Some(Box::new([region; BS3])),
-                    None => None,
-                };
+                // Drop an all-zero label map to keep unlabelled blocks thin.
+                out.labels = labels.filter(|l| l.iter().any(|&v| v != 0));
                 out
             })
             .collect();

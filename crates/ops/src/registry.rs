@@ -332,7 +332,7 @@ pub struct CriteriaSetArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AddPrimitiveArgs {
-    /// "sphere", "ellipsoid", "box", "capsule" or "torus".
+    /// "sphere", "ellipsoid", "box", "capsule", "torus" or "prism".
     pub kind: String,
     /// Center [x, y, z] in mm for sphere/ellipsoid/box.
     #[serde(default)]
@@ -364,13 +364,22 @@ pub struct AddPrimitiveArgs {
     /// Capsule end [x, y, z] in mm.
     #[serde(default)]
     pub b: Option<P3>,
+    /// Prism outline: convex polygon vertices [[x, z], ...] in mm relative to
+    /// `center`, in the XZ plane, 3..=16 vertices, either winding.
+    #[serde(default)]
+    pub vertices_mm: Option<Vec<[f32; 2]>>,
+    /// Prism half thickness along Y in mm (> 0).
+    #[serde(default)]
+    pub half_depth_mm: Option<f32>,
     /// "union" (default), "smooth_union", "subtract" or "intersect".
     #[serde(default)]
     pub combine: Option<String>,
     /// Blend width for smooth_union, mm (clamped to the band).
     #[serde(default)]
     pub blend_mm: Option<f32>,
-    /// Existing region name for the newly created geometry.
+    /// Region name for the geometry the primitive contributes (created if
+    /// missing): the added solid for union / smooth_union, the cut cavity
+    /// surface for subtract, the kept part for intersect.
     #[serde(default)]
     pub region: Option<String>,
 }
@@ -1678,11 +1687,80 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                         format!("капсула r={r} мм {}→{}", fmt3(pa), fmt3(pb)),
                     )
                 }
+                "prism" => {
+                    let c = center()?;
+                    let verts = a.vertices_mm.clone().ok_or_else(|| {
+                        ToolError::new("INVALID_ARGS", "нужен vertices_mm [[x, z], ...] для призмы")
+                    })?;
+                    if verts.len() < 3 || verts.len() > 16 {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            format!("vertices_mm: от 3 до 16 вершин, получено {}", verts.len()),
+                        ));
+                    }
+                    if verts.iter().any(|v| !v[0].is_finite() || !v[1].is_finite()) {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "vertices_mm: координаты должны быть конечными числами",
+                        ));
+                    }
+                    let hd = a.half_depth_mm.ok_or_else(|| {
+                        ToolError::new("INVALID_ARGS", "нужен half_depth_mm для призмы")
+                    })?;
+                    if !hd.is_finite() || hd <= 0.0 {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "half_depth_mm должен быть конечным и > 0",
+                        ));
+                    }
+                    // Convexity: consecutive edge turns keep one sign; non-zero area.
+                    let n = verts.len();
+                    let mut sign = 0.0f32;
+                    let mut area2 = 0.0f32;
+                    for i in 0..n {
+                        let p0 = verts[i];
+                        let p1 = verts[(i + 1) % n];
+                        let p2 = verts[(i + 2) % n];
+                        let ex = p1[0] - p0[0];
+                        let ez = p1[1] - p0[1];
+                        let fx = p2[0] - p1[0];
+                        let fz = p2[1] - p1[1];
+                        area2 += p0[0] * p1[1] - p1[0] * p0[1];
+                        let cr = ex * fz - ez * fx;
+                        if cr.abs() < 1e-6 {
+                            continue;
+                        }
+                        let s = cr.signum();
+                        if sign == 0.0 {
+                            sign = s;
+                        } else if s != sign {
+                            return Err(ToolError::new(
+                                "INVALID_ARGS",
+                                "vertices_mm: многоугольник призмы должен быть выпуклым",
+                            ));
+                        }
+                    }
+                    if sign == 0.0 || area2.abs() < 1e-6 {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "vertices_mm: вырожденный многоугольник",
+                        ));
+                    }
+                    (
+                        Primitive::prism(c, verts, hd),
+                        format!(
+                            "призма ({} вершин, глубина {:.1} мм) в {}",
+                            n,
+                            2.0 * hd,
+                            fmt3(c)
+                        ),
+                    )
+                }
                 other => {
                     return Err(ToolError::new(
                         "INVALID_ARGS",
                         format!(
-                            "kind должен быть sphere, ellipsoid, box, capsule или torus, получено «{other}»"
+                            "kind должен быть sphere, ellipsoid, box, capsule, torus или prism, получено «{other}»"
                         ),
                     ));
                 }
@@ -1703,11 +1781,13 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             };
             let region_id: u16 = match &a.region {
                 Some(name) => {
-                    g.region_by_name(name)
-                        .ok_or_else(|| {
-                            ToolError::new("NOT_FOUND", format!("регион «{name}» не найден"))
-                        })?
-                        .id
+                    if name.trim().is_empty() || name.len() > 40 {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "имя региона: 1..40 символов",
+                        ));
+                    }
+                    g.ensure_region(name, None)
                 }
                 None => 0,
             };

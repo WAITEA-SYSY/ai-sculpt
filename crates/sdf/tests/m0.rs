@@ -262,3 +262,56 @@ fn union_of_two_spheres_has_expected_volume_bounds() {
         exact_v
     );
 }
+
+#[test]
+fn prism_triangle_sdf_aabb_and_mesh_volume() {
+    // Triangle in XZ: base 20, height 10 (area 100), half depth 3 along Y.
+    let tri = vec![[-10.0f32, -5.0], [10.0, -5.0], [0.0, 5.0]];
+    let prim = Primitive::prism(Vec3::ZERO, tri.clone(), 3.0);
+    let bb = prim.aabb();
+    assert_eq!(bb.min, Vec3::new(-10.0, -3.0, -5.0));
+    assert_eq!(bb.max, Vec3::new(10.0, 3.0, 5.0));
+
+    // Exact signs and distances: inside the triangle and within the slab.
+    // At (0, y, 0) the nearest side edge is at distance 100/sqrt(200) = 7.071;
+    // depth to the cap is 3 - y.
+    assert!((prim.sdf(Vec3::new(0.0, 0.0, 0.0)) + 3.0).abs() < 1e-4);
+    assert!((prim.sdf(Vec3::new(0.0, 2.0, 0.0)) + 1.0).abs() < 1e-4);
+    // At z=2 the nearest triangle edge is 3/sqrt(2) = 2.1213 from the axis -> edge limited.
+    assert!((prim.sdf(Vec3::new(0.0, 0.0, 2.0)) + 2.12132).abs() < 1e-3);
+    // At z=4.5 the triangle edge is 0.5/sqrt(2) = 0.3536 from the axis -> edge limited.
+    assert!((prim.sdf(Vec3::new(0.0, 0.0, 4.5)) + 0.35355).abs() < 1e-3);
+    assert!((prim.sdf(Vec3::new(0.0, 4.0, 0.0)) - 1.0).abs() < 1e-4);
+    assert!((prim.sdf(Vec3::new(0.0, 0.0, 8.0)) - 3.0).abs() < 1e-3);
+    assert!(prim.sdf(Vec3::new(12.0, 0.0, 0.0)) > 0.0);
+    assert!(prim.sdf(Vec3::new(0.0, 0.0, 6.0)) > 0.0);
+
+    // Winding does not matter: the reversed triangle gives the same field.
+    let rev = Primitive::prism(
+        Vec3::ZERO,
+        vec![[0.0, 5.0], [10.0, -5.0], [-10.0, -5.0]],
+        3.0,
+    );
+    for p in [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(3.0, 2.5, 1.0),
+        Vec3::new(0.0, 0.0, 8.0),
+        Vec3::new(-14.0, 0.0, 0.0),
+    ] {
+        assert!(
+            (prim.sdf(p) - rev.sdf(p)).abs() < 1e-5,
+            "winding mismatch at {p:?}"
+        );
+    }
+
+    // Mesh: watertight and volume = area * depth = 100 * 6 = 600.
+    let mut g = Grid::new(0.25, 4.0);
+    g.add_primitive(&prim);
+    let mesh = g.extract_mesh();
+    assert!(mesh.is_watertight(), "prism mesh is not watertight");
+    let vol = mesh.volume();
+    assert!(
+        (vol - 600.0).abs() / 600.0 < 0.02,
+        "prism volume {vol} vs 600"
+    );
+}

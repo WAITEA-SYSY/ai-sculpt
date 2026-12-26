@@ -987,3 +987,49 @@ fn edit_sequence_keeps_gradient_and_watertight() {
         "volume drifted: {v0} -> {v1}"
     );
 }
+
+#[test]
+fn subtract_with_region_labels_the_cavity_wall() {
+    let h = 0.5f32;
+    let mut g = Grid::new(h, 4.0);
+    g.add_primitive(&Primitive::sphere(Vec3::ZERO, 20.0));
+    let mouth = g.ensure_region("mouth", None);
+    assert_ne!(mouth, 0);
+    // Carve a spherical cavity r=8 centred at z=16: it opens at the top and
+    // its deepest point is z=8. Cells on the cut surface become region "mouth".
+    let cutter = Primitive::sphere(Vec3::new(0.0, 0.0, 16.0), 8.0);
+    g.combine_primitive(&cutter, Combine::Subtract, 0.0, mouth);
+    assert!(g.sample(Vec3::new(0.0, 0.0, 16.0)) > 0.0);
+    // Lattice point (0,0,7.5): inside the solid, 0.5 mm below the cavity bottom.
+    let wall = IVec3::new(0, 0, 15);
+    let phi = g.sample_cell(wall);
+    assert!(phi < 0.0 && phi > -1.5, "cavity wall cell phi {phi}");
+    assert_eq!(
+        g.label_at(wall),
+        mouth,
+        "cavity wall cell must carry the region label"
+    );
+    // An outer surface cell far from the cavity keeps the default region 0.
+    let outer = IVec3::new(0, 0, -39);
+    assert!(g.sample_cell(outer) < 0.0);
+    assert_eq!(g.label_at(outer), 0, "untouched outer surface stays body");
+    // Subtracting without a region name leaves existing labels alone.
+    let plain = Primitive::sphere(Vec3::new(18.0, 0.0, 0.0), 5.0);
+    g.combine_primitive(&plain, Combine::Subtract, 0.0, 0);
+    assert_eq!(g.label_at(wall), mouth);
+
+    // Union with a region name labels the added primitive, not its neighbours:
+    // a bump r=5 at z=30 (separate from the body r=20).
+    let ear = g.ensure_region("ear", None);
+    let bump = Primitive::sphere(Vec3::new(0.0, 0.0, 30.0), 5.0);
+    g.combine_primitive(&bump, Combine::Union, 0.0, ear);
+    assert!(g.sample_cell(IVec3::new(0, 0, 51)) < 0.0);
+    assert_eq!(g.label_at(IVec3::new(0, 0, 51)), ear, "bump surface is ear");
+    assert_eq!(g.label_at(IVec3::new(0, 0, 60)), ear, "bump centre is ear");
+    // A body surface cell next to the bump keeps its old label.
+    assert_eq!(g.label_at(outer), 0);
+    // A union without a region leaves the bump unlabelled.
+    let other = Primitive::sphere(Vec3::new(0.0, 0.0, -30.0), 5.0);
+    g.combine_primitive(&other, Combine::Union, 0.0, 0);
+    assert_eq!(g.label_at(IVec3::new(0, 0, -51)), 0);
+}

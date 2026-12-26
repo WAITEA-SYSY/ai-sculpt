@@ -403,3 +403,57 @@ fn surface_index_finds_closest_points() {
     assert!(idx.is_empty());
     assert!(idx.closest(Vec3::ZERO).is_none());
 }
+
+#[test]
+fn add_primitive_prism_tool_and_validation() {
+    use sculpt_ops::{Session, dispatch};
+    use serde_json::{Value, json};
+
+    let out = std::env::temp_dir().join(format!("ai_sculpt_prism_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::new(0.5, 4.0, &out);
+    let call = |s: &mut Session, args: Value| -> Value {
+        serde_json::to_value(dispatch(s, "add_primitive", args)).unwrap()
+    };
+
+    // A triangle prism spike: base 20, height 10 (area 100), half depth 3.
+    let r = call(
+        &mut s,
+        json!({
+            "kind": "prism", "center": [0, 0, 0],
+            "vertices_mm": [[-10, -5], [10, -5], [0, 5]], "half_depth_mm": 3.0
+        }),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["summary"].as_str().unwrap().contains("призма"), "{r}");
+    let vol = r["data"]["delta"]["volume_mm3"].as_f64().unwrap();
+    assert!((vol - 600.0).abs() < 25.0, "prism volume {vol}");
+
+    // Bad arguments: too few vertices, non-convex outline, zero depth, missing vertices.
+    let r = call(
+        &mut s,
+        json!({"kind": "prism", "center": [0, 0, 0], "vertices_mm": [[0, 0], [1, 0]], "half_depth_mm": 1.0}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        json!({
+            "kind": "prism", "center": [0, 0, 0],
+            "vertices_mm": [[-5, -5], [5, -5], [5, 0], [0, 0], [0, 5], [-5, 5]], "half_depth_mm": 1.0
+        }),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        json!({"kind": "prism", "center": [0, 0, 0], "vertices_mm": [[-10, -5], [10, -5], [0, 5]], "half_depth_mm": 0.0}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+    let r = call(
+        &mut s,
+        json!({"kind": "prism", "center": [0, 0, 0], "half_depth_mm": 1.0}),
+    );
+    assert_eq!(r["error"]["code"], "INVALID_ARGS", "{r}");
+
+    let _ = std::fs::remove_dir_all(&out);
+}
