@@ -122,16 +122,96 @@ fn fill_convex(mask: &mut Mask, pts: &[(f32, f32)]) {
 }
 
 /// Centres of all inside cells (stored code < 0) of the band blocks. Cached
-/// across the many silhouette evaluations of the morph search.
+/// Inside cell centres that can contribute to an orthographic silhouette.
+///
+/// A cell whose six face neighbours are all inside is fully covered by their
+/// projections from any direction: moving a point along the view ray exits the
+/// cell through a face shared with an inside neighbour, which projects onto
+/// the same pixel. Only the boundary layer of inside cells (those with at
+/// least one face neighbour outside) is returned, which is a small fraction
+/// of all inside cells and gives the same silhouette.
 pub fn inside_points(grid: &Grid) -> Vec<Vec3> {
+    use sculpt_sdf::block::{BandBlock, BlockKey};
+
     let mut pts = Vec::new();
     let h = grid.h;
     for (key, block) in grid.blocks.iter() {
         let origin = key.origin_cell();
+        // Face neighbour blocks: band blocks, or solid / empty markers.
+        let mut nbs: [Option<&BandBlock>; 6] = [None; 6];
+        let mut nb_solid = [false; 6];
+        for axis in 0..3 {
+            for sgn in [-1i32, 1i32] {
+                let k = match axis {
+                    0 => BlockKey::new(key.x + sgn, key.y, key.z),
+                    1 => BlockKey::new(key.x, key.y + sgn, key.z),
+                    _ => BlockKey::new(key.x, key.y, key.z + sgn),
+                };
+                let slot = axis * 2 + usize::from(sgn > 0);
+                match grid.blocks.get(&k) {
+                    Some(nb) => nbs[slot] = Some(nb),
+                    None => nb_solid[slot] = grid.solid.get(k),
+                }
+            }
+        }
+        let inside = |axis: usize, sgn: i32, lx: usize, ly: usize, lz: usize| -> bool {
+            let (mut nx, mut ny, mut nz) = (lx as i32, ly as i32, lz as i32);
+            let mut crossed = false;
+            match axis {
+                0 => {
+                    nx += sgn;
+                    if nx < 0 {
+                        nx = BS as i32 - 1;
+                        crossed = true;
+                    } else if nx >= BS as i32 {
+                        nx = 0;
+                        crossed = true;
+                    }
+                }
+                1 => {
+                    ny += sgn;
+                    if ny < 0 {
+                        ny = BS as i32 - 1;
+                        crossed = true;
+                    } else if ny >= BS as i32 {
+                        ny = 0;
+                        crossed = true;
+                    }
+                }
+                _ => {
+                    nz += sgn;
+                    if nz < 0 {
+                        nz = BS as i32 - 1;
+                        crossed = true;
+                    } else if nz >= BS as i32 {
+                        nz = 0;
+                        crossed = true;
+                    }
+                }
+            }
+            let li = local_index(nx as usize, ny as usize, nz as usize);
+            if crossed {
+                let slot = axis * 2 + usize::from(sgn > 0);
+                match nbs[slot] {
+                    Some(nb) => nb.phi[li] < 0,
+                    None => nb_solid[slot],
+                }
+            } else {
+                block.phi[li] < 0
+            }
+        };
         for lz in 0..BS {
             for ly in 0..BS {
                 for lx in 0..BS {
                     if block.phi[local_index(lx, ly, lz)] >= 0 {
+                        continue;
+                    }
+                    let surface = (0..6).any(|slot| {
+                        let axis = slot / 2;
+                        let sgn = if slot % 2 == 0 { -1 } else { 1 };
+                        !inside(axis, sgn, lx, ly, lz)
+                    });
+                    if !surface {
                         continue;
                     }
                     let c = origin + glam::IVec3::new(lx as i32, ly as i32, lz as i32);
@@ -167,12 +247,44 @@ fn projected_mask(grid: &Grid, points: &[Vec3], r: &RefImage, morph: Option<&Mor
     let ay = Vec3::new(av.x * ms.x, av.y * ms.y, av.z * ms.z);
     let ox = mc.dot(au) - r.rect.origin.dot(au);
     let oy = mc.dot(av) - r.rect.origin.dot(av);
-    let (cwf, chf) = (cw as f32, ch as f32);
+    // Each inside cell is a cube of edge `grid.h`. Its projected footprint
+    // spans `±ex, ±ey` around the projected centre (for an affine map the
+    // exact footprint is the convex hull of the eight projected corners, which
+    // is contained in this box). Rasterising pixels whose centre falls in the
+    // box keeps the silhouette closed even when a cell covers several pixels
+    // (coarse grid or a high-resolution reference).
+    let hs = 0.5 * grid.h;
+    let ex = hs * (ax.x.abs() + ax.y.abs() + ax.z.abs());
+    let ey = hs * (ay.x.abs() + ay.y.abs() + ay.z.abs());
+    // Pixel j is covered when its centre j + 0.5 lies in [c - e, c + e].
+    let (lx, hx) = (ex + 0.5, ex - 0.5);
+    let (ly, hy) = (ey + 0.5, ey - 0.5);
+    let (sx, sy, sz) = (ax.x, ax.y, ax.z);
+    let (tx, ty, tz) = (ay.x, ay.y, ay.z);
+    let (wf, hf) = (cw as f32 - 1.0, ch as f32 - 1.0);
     for p in points {
-        let x = p.x * ax.x + p.y * ax.y + p.z * ax.z + ox;
-        let y = p.x * ay.x + p.y * ay.y + p.z * ay.z + oy;
-        if x >= 0.0 && y >= 0.0 && x < cwf && y < chf {
-            mask.data[x as usize + (y as usize) * cw] = true;
+        let cx = p.x * sx + p.y * sy + p.z * sz + ox;
+        let cy = p.x * tx + p.y * ty + p.z * tz + oy;
+        let x0f = (cx - lx).ceil();
+        let x1f = (cx + hx).floor();
+        let y0f = (cy - ly).ceil();
+        let y1f = (cy + hy).floor();
+        if x0f > x1f || y0f > y1f || x1f < 0.0 || y1f < 0.0 || x0f > wf || y0f > hf {
+            continue;
+        }
+        let x0 = x0f.max(0.0) as i32;
+        let x1 = (x1f.min(wf)) as i32;
+        let y0 = y0f.max(0.0) as i32;
+        let y1 = (y1f.min(hf)) as i32;
+        if y0 == y1 && x0 == x1 {
+            mask.data[y0 as usize * cw + x0 as usize] = true;
+        } else {
+            for y in y0..=y1 {
+                let row = y as usize * cw;
+                for x in x0..=x1 {
+                    mask.data[row + x as usize] = true;
+                }
+            }
         }
     }
     let bs = BS as f32 * grid.h;

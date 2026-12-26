@@ -842,9 +842,9 @@ impl Grid {
         sel: &Selector,
         falloff_mm: f32,
         margin: f32,
+        keys: Vec<BlockKey>,
         inv_map: impl Fn(Vec3) -> Vec3 + Sync,
     ) -> Result<EditStats, SdfError> {
-        let keys = self.selector_blocks(sel, margin);
         if keys.is_empty() {
             return Ok(EditStats::default());
         }
@@ -888,6 +888,125 @@ impl Grid {
             roi_blocks: keys.len(),
             changed_blocks: blocks,
         })
+    }
+
+    /// Output blocks of an affine warp. The geometry inside the selector
+    /// moves to its forward image and the geometry outside stays put, so only
+    /// three groups of blocks can change:
+    /// - old band blocks touched by the selector (the old surface is cleared
+    ///   or moved),
+    /// - blocks around the warped images of those band blocks (the new
+    ///   surface can only appear there),
+    /// - old solid blocks within the maximum surface displacement of the old
+    ///   surface (cells that were buried deeper than the displacement stay
+    ///   saturated `-band`).
+    ///
+    /// With a falloff the two fields blend over the falloff zone, so the
+    /// conservative bounding box of the selector and its forward image is
+    /// used instead. `None` for `Selector::Region`, whose block set is not a
+    /// box: the caller keeps the source-expanded ROI.
+    fn warp_roi_blocks(
+        &self,
+        sel: &Selector,
+        falloff_mm: f32,
+        fwd: &(impl Fn(Vec3) -> Vec3 + Sync),
+    ) -> Option<Vec<BlockKey>> {
+        let sel_box = match sel {
+            Selector::All => self.bounds_mm()?,
+            Selector::Aabb { min, max } => crate::Aabb::new(*min, *max),
+            Selector::Sphere { center, radius } => {
+                crate::Aabb::from_center_half(*center, Vec3::splat(*radius))
+            }
+            Selector::Region { .. } => return None,
+        };
+        let mut lo = sel_box.min;
+        let mut hi = sel_box.max;
+        for i in 0..8 {
+            let corner = Vec3::new(
+                if i & 1 == 0 {
+                    sel_box.min.x
+                } else {
+                    sel_box.max.x
+                },
+                if i & 2 == 0 {
+                    sel_box.min.y
+                } else {
+                    sel_box.max.y
+                },
+                if i & 4 == 0 {
+                    sel_box.min.z
+                } else {
+                    sel_box.max.z
+                },
+            );
+            let q = fwd(corner);
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        let pad = self.band_mm() + falloff_mm + 3.0 * self.h;
+        if falloff_mm > 0.0 {
+            let (kmin, kmax) = block_range_for_aabb(crate::Aabb::new(lo, hi).expand(pad), self.h);
+            return Some(keys_in_range(kmin, kmax));
+        }
+        let bs = BS as f32 * self.h;
+        let aabb = crate::Aabb::new(lo, hi).expand(pad + self.h);
+        let inside = |key: BlockKey| -> bool {
+            let o = key.origin_cell().as_vec3() * self.h;
+            let f = o + Vec3::splat(bs);
+            o.x <= aabb.max.x
+                && f.x >= aabb.min.x
+                && o.y <= aabb.max.y
+                && f.y >= aabb.min.y
+                && o.z <= aabb.max.z
+                && f.z >= aabb.min.z
+        };
+        let band_keys: Vec<BlockKey> = self.blocks.keys().copied().filter(|k| inside(*k)).collect();
+        if band_keys.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut warp_set = std::collections::BTreeSet::new();
+        let mut disp = 0.0f32;
+        for &key in &band_keys {
+            warp_set.insert(key);
+            let o = key.origin_cell().as_vec3() * self.h;
+            let (mut flo, mut fhi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for i in 0..8 {
+                let c = o + Vec3::new(
+                    ((i & 1) as f32) * bs,
+                    (((i >> 1) & 1) as f32) * bs,
+                    (((i >> 2) & 1) as f32) * bs,
+                );
+                let q = fwd(c);
+                disp = disp.max((q - c).length());
+                flo = flo.min(q);
+                fhi = fhi.max(q);
+            }
+            let (a, b) = block_range_for_aabb(crate::Aabb::new(flo, fhi).expand(pad), self.h);
+            for z in a.z..=b.z {
+                for y in a.y..=b.y {
+                    for x in a.x..=b.x {
+                        warp_set.insert(BlockKey::new(x, y, z));
+                    }
+                }
+            }
+        }
+        let n = (disp / bs).ceil() as i32 + (pad / bs).ceil() as i32 + 1;
+        let mut near = std::collections::BTreeSet::new();
+        for &key in &band_keys {
+            for dz in -n..=n {
+                for dy in -n..=n {
+                    for dx in -n..=n {
+                        near.insert(BlockKey::new(key.x + dx, key.y + dy, key.z + dz));
+                    }
+                }
+            }
+        }
+        for key in self.solid.iter_set() {
+            if near.contains(&key) && inside(key) {
+                warp_set.insert(key);
+            }
+        }
+        Some(warp_set.into_iter().collect())
     }
 
     /// Axis-wise extents of the selector blocks around `pivot`.
@@ -943,7 +1062,12 @@ impl Grid {
             + self.band_mm()
             + 2.0 * self.h;
         let rot_inv = rot.inverse();
-        self.warp_field(sel, falloff_mm, margin, move |p| {
+        let fwd = move |p: Vec3| rot * ((p - pivot) * scale) + pivot + translate_mm;
+        let keys = match self.warp_roi_blocks(sel, falloff_mm, &fwd) {
+            Some(keys) => keys,
+            None => self.selector_blocks(sel, margin),
+        };
+        self.warp_field(sel, falloff_mm, margin, keys, move |p| {
             rot_inv * ((p - translate_mm) - pivot) / scale + pivot
         })
     }
@@ -975,7 +1099,12 @@ impl Grid {
             + falloff_mm
             + self.band_mm()
             + 2.0 * self.h;
-        self.warp_field(sel, falloff_mm, margin, move |p| {
+        let fwd = move |p: Vec3| pivot + (p - pivot) * s + translate_mm;
+        let keys = match self.warp_roi_blocks(sel, falloff_mm, &fwd) {
+            Some(keys) => keys,
+            None => self.selector_blocks(sel, margin),
+        };
+        self.warp_field(sel, falloff_mm, margin, keys, move |p| {
             pivot + (p - translate_mm - pivot) * inv
         })
     }
