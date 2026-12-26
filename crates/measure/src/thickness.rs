@@ -1,7 +1,7 @@
 //! Wall thickness probes and statistical thickness reports.
 
 use glam::Vec3;
-use sculpt_sdf::{Grid, Selector};
+use sculpt_sdf::{Grid, Mesh, Selector};
 
 use crate::project::project_indexed;
 use crate::ray::{RayMode, raycast};
@@ -116,6 +116,19 @@ pub fn thickness_report(
 ) -> ThicknessReport {
     let mesh = grid.extract_mesh();
     let index = SurfaceIndex::new(&mesh, 4.0 * grid.h);
+    thickness_report_with_mesh(grid, &mesh, &index, selector, min_mm, max_samples)
+}
+
+/// Same as [`thickness_report`], reusing a precomputed mesh and its
+/// [`SurfaceIndex`].
+pub fn thickness_report_with_mesh(
+    grid: &Grid,
+    mesh: &Mesh,
+    index: &SurfaceIndex,
+    selector: Option<&Selector>,
+    min_mm: f32,
+    max_samples: Option<usize>,
+) -> ThicknessReport {
     let limit = max_samples
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_REPORT_SAMPLES);
@@ -136,7 +149,7 @@ pub fn thickness_report(
     let mut vals: Vec<f32> = Vec::new();
     for i in (0..n).step_by(stride) {
         let p = mesh_points[i];
-        if let Some(pr) = project_indexed(grid, &index, p)
+        if let Some(pr) = project_indexed(grid, index, p)
             && let Some(t) = ray_thickness(grid, pr.closest, -pr.normal, 0.0)
         {
             vals.push(t);

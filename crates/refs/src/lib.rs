@@ -10,7 +10,9 @@ pub use fit::{
     MorphParams, SilhouetteMetrics, apply_morph, default_pivot, fit_morphs, fit_silhouette,
     iou_model_ref, iou_morphed, model_mask, silhouette_metrics,
 };
-pub use landmark::{LandmarkError, landmark_errors, landmark_line, landmark_target, p95};
+pub use landmark::{
+    LandmarkError, landmark_errors, landmark_errors_indexed, landmark_line, landmark_target, p95,
+};
 pub use mask::{
     Mask, MaskStats, boundary_pixels, chamfer_mm, decode_png, downsample_mask,
     extract_mask_from_image, iou_masks, load_mask, mask_to_png, mask_to_reference_png, write_png,

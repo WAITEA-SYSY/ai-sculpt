@@ -7,6 +7,7 @@ use glam::{IVec3, Vec3};
 use crate::block::{BS, BlockKey};
 use crate::grid::Grid;
 use crate::primitive::Aabb;
+use crate::view::{GridView, LocalChunk};
 
 /// Indexed triangle mesh in millimetres.
 #[derive(Clone, Debug, Default)]
@@ -107,6 +108,7 @@ impl Grid {
     /// Deterministic: vertices are ordered by cube coordinates, no hash iteration
     /// order leaks into the output.
     pub fn extract_mesh(&self) -> Mesh {
+        let view = GridView::new(self);
         let mut keys: Vec<BlockKey> = self.blocks.keys().copied().collect();
         keys.sort_unstable();
 
@@ -116,6 +118,7 @@ impl Grid {
 
         for key in keys {
             let origin = key.origin_cell();
+            let chunk = view.chunk(key);
             for lz in lo.clone() {
                 for ly in lo.clone() {
                     for lx in lo.clone() {
@@ -126,7 +129,7 @@ impl Grid {
                         let mut vals = [0.0f32; 8];
                         let mut neg = 0u32;
                         for (k, v) in vals.iter_mut().enumerate() {
-                            let phi = self.sample_cell(p + corner_offset(k));
+                            let phi = chunk.sample_cell(p + corner_offset(k));
                             *v = phi;
                             if phi < 0.0 {
                                 neg += 1;
@@ -135,7 +138,7 @@ impl Grid {
                         if neg == 0 || neg == 8 {
                             continue;
                         }
-                        let v = self.place_vertex(p, &vals);
+                        let v = place_vertex(&chunk, p, &vals);
                         verts.insert(arr(p), v);
                     }
                 }
@@ -164,11 +167,12 @@ impl Grid {
             corner: u8,
         }
 
-        let h = self.h;
+        let h = view.h();
         let mut arc_ids: HashMap<FaceArc, u32> = HashMap::new();
         let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(cube_count * 2);
 
-        let emit_edge = |p: IVec3,
+        let emit_edge = |chunk: &LocalChunk,
+                         p: IVec3,
                          dir: usize,
                          inside_a: bool,
                          positions: &mut Vec<Vec3>,
@@ -240,10 +244,10 @@ impl Grid {
                     base + o
                 };
                 let (f00, f10, f01, f11) = (
-                    self.sample_cell(corner(0, 0)),
-                    self.sample_cell(corner(1, 0)),
-                    self.sample_cell(corner(0, 1)),
-                    self.sample_cell(corner(1, 1)),
+                    chunk.sample_cell(corner(0, 0)),
+                    chunk.sample_cell(corner(1, 0)),
+                    chunk.sample_cell(corner(0, 1)),
+                    chunk.sample_cell(corner(1, 1)),
                 );
                 let (s00, s10, s01, s11) = (f00 < 0.0, f10 < 0.0, f01 < 0.0, f11 < 0.0);
                 let checker = s00 == s11 && s10 == s01 && s00 != s10;
@@ -288,9 +292,9 @@ impl Grid {
                     nu[u] += if iu == 0 { 1 } else { -1 };
                     let mut nv = g;
                     nv[v] += if iv == 0 { 1 } else { -1 };
-                    let phi_g = self.sample_cell(g);
-                    let phi_u = self.sample_cell(nu);
-                    let phi_v = self.sample_cell(nv);
+                    let phi_g = chunk.sample_cell(g);
+                    let phi_u = chunk.sample_cell(nu);
+                    let phi_v = chunk.sample_cell(nv);
                     let tu = (phi_g / (phi_g - phi_u)).clamp(0.0, 1.0);
                     let tv = (phi_g / (phi_g - phi_v)).clamp(0.0, 1.0);
                     let a = g.as_vec3() * h;
@@ -323,15 +327,20 @@ impl Grid {
             }
         };
 
+        let mut chunks: crate::view::FastMap<BlockKey, LocalChunk> =
+            crate::view::FastMap::default();
         for &p_arr in verts.keys() {
             let p = IVec3::from_array(p_arr);
-            let phi0 = self.sample_cell(p);
+            let ck = crate::block::cell_to_block(p);
+            let chunk = chunks.entry(ck).or_insert_with(|| view.chunk(ck));
+            let phi0 = chunk.sample_cell(p);
             let inside_a = phi0 < 0.0;
 
             for (dir, step) in [(0usize, IVec3::X), (1, IVec3::Y), (2, IVec3::Z)] {
-                let pn = self.sample_cell(p + step);
+                let pn = chunk.sample_cell(p + step);
                 if inside_a != (pn < 0.0) {
                     emit_edge(
+                        chunk,
                         p,
                         dir,
                         inside_a,
@@ -348,76 +357,76 @@ impl Grid {
             triangles,
         }
     }
+}
 
-    /// QEF vertex placement inside the cube whose minimum corner is `p` (cell coords).
-    fn place_vertex(&self, p: IVec3, vals: &[f32; 8]) -> Vec3 {
-        let h = self.h;
-        let min_w = p.as_vec3() * h;
-        let max_w = min_w + Vec3::splat(h);
+/// QEF vertex placement inside the cube whose minimum corner is `p` (cell coords).
+fn place_vertex(chunk: &LocalChunk, p: IVec3, vals: &[f32; 8]) -> Vec3 {
+    let h = chunk.h();
+    let min_w = p.as_vec3() * h;
+    let max_w = min_w + Vec3::splat(h);
 
-        let mut centroid = Vec3::ZERO;
-        let mut planes: Vec<(Vec3, Vec3)> = Vec::with_capacity(12);
+    let mut centroid = Vec3::ZERO;
+    let mut planes: Vec<(Vec3, Vec3)> = Vec::with_capacity(12);
 
-        for &(a, b) in EDGES.iter() {
-            let pa = vals[a];
-            let pb = vals[b];
-            if (pa < 0.0) == (pb < 0.0) {
-                continue;
-            }
-            let ca = (p + corner_offset(a)).as_vec3() * h;
-            let cb = (p + corner_offset(b)).as_vec3() * h;
-            let denom = pa - pb;
-            let t = if denom.abs() > 1e-12 {
-                (pa / denom).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let e = ca + (cb - ca) * t;
-            let mut n = self.gradient(e);
-            if n.length_squared() < 1e-16 {
-                let d = (cb - ca).normalize_or_zero();
-                n = if pa < 0.0 { d } else { -d };
-            }
-            let n = n.normalize_or_zero();
-            centroid += e;
-            planes.push((e, n));
+    for &(a, b) in EDGES.iter() {
+        let pa = vals[a];
+        let pb = vals[b];
+        if (pa < 0.0) == (pb < 0.0) {
+            continue;
         }
-
-        if planes.is_empty() {
-            return (min_w + max_w) * 0.5;
+        let ca = (p + corner_offset(a)).as_vec3() * h;
+        let cb = (p + corner_offset(b)).as_vec3() * h;
+        let denom = pa - pb;
+        let t = if denom.abs() > 1e-12 {
+            (pa / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let e = ca + (cb - ca) * t;
+        let mut n = chunk.gradient(e);
+        if n.length_squared() < 1e-16 {
+            let d = (cb - ca).normalize_or_zero();
+            n = if pa < 0.0 { d } else { -d };
         }
-        centroid /= planes.len() as f32;
-
-        // Minimise sum (n_i · (x - e_i))² around the centroid with Tikhonov regularisation.
-        let mut a = [[0.0f64; 3]; 3];
-        let mut rhs = [0.0f64; 3];
-        for &(e, n) in &planes {
-            let n = n.as_dvec3();
-            let d = (e - centroid).as_dvec3();
-            let nd = n.dot(d);
-            for i in 0..3 {
-                rhs[i] += n[i] * nd;
-                for j in 0..3 {
-                    a[i][j] += n[i] * n[j];
-                }
-            }
-        }
-        let trace = (a[0][0] + a[1][1] + a[2][2]) / 3.0;
-        let lambda = 1e-2 * trace.max(1.0);
-        a[0][0] += lambda;
-        a[1][1] += lambda;
-        a[2][2] += lambda;
-
-        let x = solve3(a, rhs)
-            .map(|d| centroid + Vec3::new(d[0] as f32, d[1] as f32, d[2] as f32))
-            .unwrap_or(centroid);
-
-        Vec3::new(
-            x.x.clamp(min_w.x, max_w.x),
-            x.y.clamp(min_w.y, max_w.y),
-            x.z.clamp(min_w.z, max_w.z),
-        )
+        let n = n.normalize_or_zero();
+        centroid += e;
+        planes.push((e, n));
     }
+
+    if planes.is_empty() {
+        return (min_w + max_w) * 0.5;
+    }
+    centroid /= planes.len() as f32;
+
+    // Minimise sum (n_i · (x - e_i))² around the centroid with Tikhonov regularisation.
+    let mut a = [[0.0f64; 3]; 3];
+    let mut rhs = [0.0f64; 3];
+    for &(e, n) in &planes {
+        let n = n.as_dvec3();
+        let d = (e - centroid).as_dvec3();
+        let nd = n.dot(d);
+        for i in 0..3 {
+            rhs[i] += n[i] * nd;
+            for j in 0..3 {
+                a[i][j] += n[i] * n[j];
+            }
+        }
+    }
+    let trace = (a[0][0] + a[1][1] + a[2][2]) / 3.0;
+    let lambda = 1e-2 * trace.max(1.0);
+    a[0][0] += lambda;
+    a[1][1] += lambda;
+    a[2][2] += lambda;
+
+    let x = solve3(a, rhs)
+        .map(|d| centroid + Vec3::new(d[0] as f32, d[1] as f32, d[2] as f32))
+        .unwrap_or(centroid);
+
+    Vec3::new(
+        x.x.clamp(min_w.x, max_w.x),
+        x.y.clamp(min_w.y, max_w.y),
+        x.z.clamp(min_w.z, max_w.z),
+    )
 }
 
 fn det3(m: [[f64; 3]; 3]) -> f64 {

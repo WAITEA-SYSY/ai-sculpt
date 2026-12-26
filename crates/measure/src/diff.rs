@@ -1,13 +1,12 @@
-﻿//! Grid and revision diffing: IoU, volume changes, surface distances and the
+//! Grid and revision diffing: IoU, volume changes, surface distances and the
 //! bounds of the blocks that actually changed.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use glam::{IVec3, Vec3};
-use sculpt_sdf::{Aabb, BS, BS3, BlockKey, Grid};
+use sculpt_sdf::{Aabb, BS, BS3, BlockKey, Grid, GridView, Mesh};
 
-use crate::mass::cell_occupancy;
 use crate::surface::SurfaceIndex;
 
 /// Metrics change of a revision relative to its parent (stored in history).
@@ -76,6 +75,8 @@ fn volume_parts(a: &Grid, b: &Grid) -> VolumeParts {
     for k in b.occupied_keys() {
         keys.insert(k);
     }
+    let gva = GridView::new(a);
+    let gvb = GridView::new(b);
     let mut acc = [0.0f64; 4]; // A, B, intersection, union in cell units
     for key in keys {
         let ab = a.blocks.get(&key);
@@ -94,17 +95,40 @@ fn volume_parts(a: &Grid, b: &Grid) -> VolumeParts {
             continue;
         }
         let o = key.origin_cell();
+        let ka = ab.map(|_| gva.chunk(key));
+        // Fast path: both revisions share the same band block object, so the
+        // four sums are all equal to the block's cell-integral volume.
+        if let (Some(ba), Some(bbk)) = (ab, bb)
+            && Arc::ptr_eq(ba, bbk)
+        {
+            let ka = ka.as_ref().expect("band block chunk");
+            let mut s = 0.0f64;
+            for lz in 0..BS {
+                for ly in 0..BS {
+                    for lx in 0..BS {
+                        let c = o + IVec3::new(lx as i32, ly as i32, lz as i32);
+                        s += ka.cell_occupancy(c) as f64;
+                    }
+                }
+            }
+            acc[0] += s;
+            acc[1] += s;
+            acc[2] += s;
+            acc[3] += s;
+            continue;
+        }
+        let kb = bb.map(|_| gvb.chunk(key));
         for lz in 0..BS {
             for ly in 0..BS {
                 for lx in 0..BS {
                     let c = o + IVec3::new(lx as i32, ly as i32, lz as i32);
-                    let ca = match ab {
-                        Some(_) => cell_occupancy(a, c),
+                    let ca = match &ka {
+                        Some(k) => k.cell_occupancy(c),
                         None if a_solid => 1.0,
                         None => 0.0,
                     };
-                    let cb = match bb {
-                        Some(_) => cell_occupancy(b, c),
+                    let cb = match &kb {
+                        Some(k) => k.cell_occupancy(c),
                         None if b_solid => 1.0,
                         None => 0.0,
                     };
@@ -187,19 +211,25 @@ fn surface_stats(mut d: Vec<f32>) -> (f32, f32, f32) {
     (mean as f32, p95, d[n - 1])
 }
 
-/// Compares two grids: IoU, volumes, surface distances A в†’ B, changed blocks.
+/// Compares two grids: IoU, volumes, surface distances A → B, changed blocks.
 pub fn diff_grids(a: &Grid, b: &Grid) -> DiffSummary {
-    let parts = volume_parts(a, b);
-    let (changed_blocks, changed_bounds_mm) = changed_region(a, b);
     let mesh_a = a.extract_mesh();
     let mesh_b = b.extract_mesh();
+    let index_b = SurfaceIndex::new(&mesh_b, 4.0 * b.h);
+    diff_grids_with(a, b, &mesh_a, &index_b)
+}
+
+/// Same as [`diff_grids`], reusing a precomputed mesh of `a` and a
+/// [`SurfaceIndex`] of `b`'s mesh.
+pub fn diff_grids_with(a: &Grid, b: &Grid, mesh_a: &Mesh, index_b: &SurfaceIndex) -> DiffSummary {
+    let parts = volume_parts(a, b);
+    let (changed_blocks, changed_bounds_mm) = changed_region(a, b);
     let mut dists: Vec<f32> = Vec::new();
-    if !mesh_a.positions.is_empty() && !mesh_b.triangles.is_empty() {
-        let index = SurfaceIndex::new(&mesh_b, 4.0 * b.h);
+    if !mesh_a.positions.is_empty() && !index_b.is_empty() {
         dists = mesh_a
             .positions
             .iter()
-            .map(|&p| index.nearest_distance(p))
+            .map(|&p| index_b.nearest_distance(p))
             .collect();
     }
     let surface_samples = dists.len();

@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use glam::{IVec3, Vec3};
 use sculpt_sdf::block::{BS, cell_to_block, local_coords, local_index};
-use sculpt_sdf::{Aabb, BlockKey, Grid};
+use sculpt_sdf::{Aabb, BlockKey, FastMap, Grid, GridView, LocalChunk, Mesh};
 
 /// Volume fraction of one cell, evaluated at the cell centre:
 /// `clamp(0.5 - phi(center) / h, 0, 1)`.
@@ -41,8 +41,16 @@ pub struct MassProps {
 
 /// Computes mass properties of the whole grid.
 pub fn mass_props(grid: &Grid) -> MassProps {
+    let mesh = grid.extract_mesh();
+    mass_props_with_mesh(grid, &mesh)
+}
+
+/// Same as [`mass_props`], reusing an already extracted mesh for surface
+/// area, bounds and triangle count. Cell integrals still come from `grid`.
+pub fn mass_props_with_mesh(grid: &Grid, mesh: &Mesh) -> MassProps {
     let h = grid.h;
     let h3 = (h as f64).powi(3);
+    let gv = GridView::new(grid);
 
     let mut vol = 0.0f64;
     let mut sx = 0.0f64;
@@ -53,11 +61,12 @@ pub fn mass_props(grid: &Grid) -> MassProps {
     for key in &keys {
         if grid.blocks.contains_key(key) {
             let origin = key.origin_cell();
+            let chunk = gv.chunk(*key);
             for lz in 0..BS {
                 for ly in 0..BS {
                     for lx in 0..BS {
                         let c = origin + IVec3::new(lx as i32, ly as i32, lz as i32);
-                        let w = cell_occupancy(grid, c) as f64;
+                        let w = chunk.cell_occupancy(c) as f64;
                         if w <= 0.0 {
                             continue;
                         }
@@ -108,11 +117,12 @@ pub fn mass_props(grid: &Grid) -> MassProps {
     for key in &keys {
         if grid.blocks.contains_key(key) {
             let origin = key.origin_cell();
+            let chunk = gv.chunk(*key);
             for lz in 0..BS {
                 for ly in 0..BS {
                     for lx in 0..BS {
                         let c = origin + IVec3::new(lx as i32, ly as i32, lz as i32);
-                        let w = cell_occupancy(grid, c) as f64;
+                        let w = chunk.cell_occupancy(c) as f64;
                         if w <= 0.0 {
                             continue;
                         }
@@ -151,7 +161,6 @@ pub fn mass_props(grid: &Grid) -> MassProps {
         }
     }
 
-    let mesh = grid.extract_mesh();
     let surface_area_mm2 = mesh.surface_area();
     let bounds = mesh.bounds();
     MassProps {
@@ -183,7 +192,7 @@ pub struct Component {
 type BlockBits = [u64; 64]; // 4096 bits = one block
 
 #[inline]
-fn bit_get(map: &HashMap<BlockKey, BlockBits>, c: IVec3) -> bool {
+fn bit_get(map: &FastMap<BlockKey, BlockBits>, c: IVec3) -> bool {
     let key = cell_to_block(c);
     let Some(bits) = map.get(&key) else {
         return false;
@@ -194,7 +203,7 @@ fn bit_get(map: &HashMap<BlockKey, BlockBits>, c: IVec3) -> bool {
 }
 
 #[inline]
-fn bit_set(map: &mut HashMap<BlockKey, BlockBits>, c: IVec3) {
+fn bit_set(map: &mut FastMap<BlockKey, BlockBits>, c: IVec3) {
     let key = cell_to_block(c);
     let bits = map.entry(key).or_insert([0u64; 64]);
     let [lx, ly, lz] = local_coords(c);
@@ -220,7 +229,7 @@ enum BlockComp {
 }
 
 #[inline]
-fn comp_at(map: &HashMap<BlockKey, BlockComp>, c: IVec3) -> Option<u32> {
+fn comp_at(map: &FastMap<BlockKey, BlockComp>, c: IVec3) -> Option<u32> {
     let key = cell_to_block(c);
     match map.get(&key)? {
         BlockComp::Whole(id) => Some(*id),
@@ -232,9 +241,9 @@ fn comp_at(map: &HashMap<BlockKey, BlockComp>, c: IVec3) -> Option<u32> {
     }
 }
 
-fn set_comp(map: &mut HashMap<BlockKey, BlockComp>, grid: &Grid, c: IVec3, comp: u32) {
+fn set_comp(map: &mut FastMap<BlockKey, BlockComp>, gv: &GridView, c: IVec3, comp: u32) {
     let key = cell_to_block(c);
-    if !grid.blocks.contains_key(&key) {
+    if !gv.is_band_block(key) {
         map.insert(key, BlockComp::Whole(comp));
         return;
     }
@@ -258,8 +267,10 @@ pub fn components(grid: &Grid) -> Vec<Component> {
     let h = grid.h;
     let h3 = (h as f64).powi(3);
     let keys = grid.occupied_keys(); // sorted
-    let mut visited: HashMap<BlockKey, BlockBits> = HashMap::new();
-    let mut assigned: HashMap<BlockKey, BlockComp> = HashMap::new();
+    let gv = GridView::new(grid);
+    let mut visited: FastMap<BlockKey, BlockBits> = FastMap::default();
+    let mut assigned: FastMap<BlockKey, BlockComp> = FastMap::default();
+    let mut chunks: FastMap<BlockKey, LocalChunk> = FastMap::default();
 
     struct Acc {
         vol: f64,
@@ -275,11 +286,12 @@ pub fn components(grid: &Grid) -> Vec<Component> {
 
     for key in &keys {
         let origin = key.origin_cell();
+        let outer = gv.chunk(*key);
         for lz in 0..BS {
             for ly in 0..BS {
                 for lx in 0..BS {
                     let c = origin + IVec3::new(lx as i32, ly as i32, lz as i32);
-                    if grid.sample_cell(c) >= 0.0 || bit_get(&visited, c) {
+                    if outer.sample_cell(c) >= 0.0 || bit_get(&visited, c) {
                         continue;
                     }
                     // Flood fill.
@@ -299,23 +311,25 @@ pub fn components(grid: &Grid) -> Vec<Component> {
                     };
 
                     while let Some(cc) = queue.pop_front() {
-                        set_comp(&mut assigned, grid, cc, comp);
+                        let ck = cell_to_block(cc);
+                        let chunk = chunks.entry(ck).or_insert_with(|| gv.chunk(ck));
+                        set_comp(&mut assigned, &gv, cc, comp);
                         acc.cells += 1;
-                        let w = cell_occupancy(grid, cc) as f64;
+                        let w = chunk.cell_occupancy(cc) as f64;
                         let p = (cc.as_vec3() + Vec3::splat(0.5)) * h;
                         let m = w * h3;
                         acc.vol += m;
                         acc.mx += m * p.x as f64;
                         acc.my += m * p.y as f64;
                         acc.mz += m * p.z as f64;
-                        *acc.labels.entry(grid.label_at(cc)).or_insert(0) += 1;
+                        *acc.labels.entry(chunk.label_at(cc)).or_insert(0) += 1;
                         let cmin = cc.as_vec3() * h;
                         acc.lo = acc.lo.min(cmin);
                         acc.hi = acc.hi.max(cmin + Vec3::splat(h));
 
                         for d in DIRS {
                             let n = cc + d;
-                            if grid.sample_cell(n) < 0.0 && !bit_get(&visited, n) {
+                            if chunk.sample_cell(n) < 0.0 && !bit_get(&visited, n) {
                                 bit_set(&mut visited, n);
                                 queue.push_back(n);
                             }
@@ -345,14 +359,15 @@ pub fn components(grid: &Grid) -> Vec<Component> {
     block_keys.sort_unstable();
     for key in block_keys {
         let origin = key.origin_cell();
+        let chunk = gv.chunk(key);
         for lz in 0..BS {
             for ly in 0..BS {
                 for lx in 0..BS {
                     let c = origin + IVec3::new(lx as i32, ly as i32, lz as i32);
-                    if grid.sample_cell(c) < 0.0 {
+                    if chunk.sample_cell(c) < 0.0 {
                         continue; // inside cells were handled by the flood fill
                     }
-                    let w = cell_occupancy(grid, c) as f64;
+                    let w = chunk.cell_occupancy(c) as f64;
                     if w <= 0.0 {
                         continue;
                     }
@@ -360,7 +375,7 @@ pub fn components(grid: &Grid) -> Vec<Component> {
                     let mut best: Option<(f32, u32)> = None;
                     for d in &ring {
                         let n = c + *d;
-                        let nphi = grid.sample_cell(n);
+                        let nphi = chunk.sample_cell(n);
                         if nphi >= 0.0 {
                             continue;
                         }

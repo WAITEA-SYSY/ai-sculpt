@@ -94,6 +94,21 @@ pub fn landmark_errors(
     grid: &Grid,
     names: Option<&[String]>,
 ) -> Vec<LandmarkError> {
+    let mesh = grid.extract_mesh();
+    if mesh.triangles.is_empty() {
+        return Vec::new();
+    }
+    let index = m::SurfaceIndex::new(&mesh, 4.0 * grid.h);
+    landmark_errors_indexed(refs, grid, &index, names)
+}
+
+/// Same as [`landmark_errors`], reusing a prebuilt [`sculpt_measure::SurfaceIndex`].
+pub fn landmark_errors_indexed(
+    refs: &RefStore,
+    grid: &Grid,
+    index: &m::SurfaceIndex,
+    names: Option<&[String]>,
+) -> Vec<LandmarkError> {
     let mut selected: Vec<String> = match names {
         Some(ns) => ns.to_vec(),
         None => {
@@ -109,17 +124,12 @@ pub fn landmark_errors(
         }
     };
     selected.truncate(50);
-    let mesh = grid.extract_mesh();
-    if mesh.triangles.is_empty() {
-        return Vec::new();
-    }
-    let index = m::SurfaceIndex::new(&mesh, 4.0 * grid.h);
     let mut out = Vec::new();
     for name in &selected {
         let Some(target) = landmark_target(refs, grid, name) else {
             continue;
         };
-        let Some(pr) = m::project_indexed(grid, &index, target) else {
+        let Some(pr) = m::project_indexed(grid, index, target) else {
             continue;
         };
         out.push(LandmarkError {

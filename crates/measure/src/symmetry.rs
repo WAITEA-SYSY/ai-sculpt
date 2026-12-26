@@ -4,9 +4,7 @@ use std::collections::BTreeSet;
 
 use glam::IVec3;
 use sculpt_sdf::block::BS;
-use sculpt_sdf::{BlockKey, Grid};
-
-use crate::mass::cell_occupancy;
+use sculpt_sdf::{BlockKey, Grid, GridView};
 
 /// Mirror-symmetry report across the plane `coord[axis] = 0`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +53,7 @@ pub fn symmetry_error(grid: &Grid, axis: usize) -> SymmetryReport {
     let h = grid.h;
     let h3 = (h as f64).powi(3);
     let band_mm = grid.band_mm();
+    let gv = GridView::new(grid);
 
     // Occupancy comparison over occupied blocks and their mirror blocks.
     let mut keys: BTreeSet<BlockKey> = BTreeSet::new();
@@ -67,12 +66,14 @@ pub fn symmetry_error(grid: &Grid, axis: usize) -> SymmetryReport {
     let mut sum_abs = 0.0f64;
     for key in &keys {
         let origin = key.origin_cell();
+        let ka = gv.chunk(*key);
+        let kb = gv.chunk(mirror_block_key(*key, axis));
         for lz in 0..BS {
             for ly in 0..BS {
                 for lx in 0..BS {
                     let c = origin + IVec3::new(lx as i32, ly as i32, lz as i32);
-                    let ca = cell_occupancy(grid, c) as f64;
-                    let cb = cell_occupancy(grid, mirror_cell(c, axis)) as f64;
+                    let ca = ka.cell_occupancy(c) as f64;
+                    let cb = kb.cell_occupancy(mirror_cell(c, axis)) as f64;
                     sum_min += ca.min(cb);
                     sum_max += ca.max(cb);
                     sum_abs += (ca - cb).abs();
@@ -94,13 +95,14 @@ pub fn symmetry_error(grid: &Grid, axis: usize) -> SymmetryReport {
     block_keys.sort_unstable();
     for key in block_keys {
         let origin = key.origin_cell();
+        let chunk = gv.chunk(key);
         for lz in 0..BS {
             for ly in 0..BS {
                 for lx in 0..BS {
                     let c = origin + IVec3::new(lx as i32, ly as i32, lz as i32);
-                    let phi_c = grid.sample_cell(c);
+                    let phi_c = chunk.sample_cell(c);
                     let m = mirror_lattice(c, axis);
-                    let phi_m = grid.sample_cell(m);
+                    let phi_m = gv.sample_cell(m);
                     if phi_c.abs() <= lim || phi_m.abs() <= lim {
                         diffs.push((phi_c - phi_m).abs());
                     }
