@@ -1,5 +1,5 @@
 //! `sculpt-render` — offscreen CPU rendering of the SDF model: orthographic
-//! views in clay shading or mean-curvature colours. Silhouette masks and the
+//! views in clay shading, mean-curvature colours or per-region style colours. Silhouette masks and the
 //! deviation overlay against references live in `sculpt-refs` / `sculpt-measure`.
 
 use glam::Vec3;
@@ -50,20 +50,23 @@ const BG: [u8; 3] = [26, 28, 32];
 const CLAY: [f32; 3] = [206.0, 196.0, 180.0];
 
 /// Camera direction (from the subject towards the camera) of a named or
-/// custom view: `front` (+Z), `back`, `left`, `right`, `top` (+Y), `bottom`,
-/// `iso`, `iso2`, `iso3`, `iso4`, or `"x,y,z"` in world space.
+/// custom view in the sculpt world (+Z up, the face looks towards −Y):
+/// `front` (camera at −Y), `back` (+Y), `right` (+X), `left` (−X),
+/// `top` (+Z), `bottom` (−Z), `iso`..`iso4` (three-quarter views: `iso` is
+/// front-right-top like the studio's «Изо», the rest are its mirror/back
+/// variants), or `"x,y,z"` in world space.
 pub fn parse_view(name: &str) -> Option<Vec3> {
     let v = match name.trim() {
-        "front" => Vec3::Z,
-        "back" => -Vec3::Z,
+        "front" => Vec3::new(0.0, -1.0, 0.0),
+        "back" => Vec3::new(0.0, 1.0, 0.0),
         "right" => Vec3::X,
         "left" => -Vec3::X,
-        "top" => Vec3::Y,
-        "bottom" => -Vec3::Y,
-        "iso" => Vec3::new(1.0, 1.0, 1.0),
-        "iso2" => Vec3::new(1.0, 1.0, -1.0),
-        "iso3" => Vec3::new(-1.0, 1.0, 1.0),
-        "iso4" => Vec3::new(-1.0, 1.0, -1.0),
+        "top" => Vec3::Z,
+        "bottom" => -Vec3::Z,
+        "iso" => Vec3::new(0.62, -0.95, 0.42),
+        "iso2" => Vec3::new(-0.62, -0.95, 0.42),
+        "iso3" => Vec3::new(0.62, 0.95, 0.42),
+        "iso4" => Vec3::new(-0.62, 0.95, 0.42),
         other => {
             let parts: Vec<f32> = other
                 .split(',')
@@ -80,12 +83,15 @@ pub fn parse_view(name: &str) -> Option<Vec3> {
 }
 
 /// Screen right and up axes for a camera at `camera_dir` looking at the origin.
+/// The sculpt world is Z-up with the front towards −Y, so world +Z is the
+/// screen up for every non-vertical view; looking straight down or up keeps
+/// the front (−Y) at the bottom of the frame.
 fn camera_frame(camera_dir: Vec3) -> (Vec3, Vec3) {
     let forward = -camera_dir;
-    let up_hint = if camera_dir.y.abs() > 0.9 {
-        Vec3::Z
-    } else {
+    let up_hint = if camera_dir.z.abs() > 0.9 {
         Vec3::Y
+    } else {
+        Vec3::Z
     };
     let right = forward.cross(up_hint).try_normalize().unwrap_or(Vec3::X);
     let up = right.cross(forward).try_normalize().unwrap_or(Vec3::Y);
@@ -224,6 +230,35 @@ pub fn render_view_textured(
         opts,
         move |_grid, p, n, light, half_vec| {
             sample(p, n).unwrap_or_else(|| clay_colour(n, light, half_vec))
+        },
+    )
+}
+
+/// Orthographic render with each region's own style colour ([`Grid::style`]):
+/// the hit point is looked up just inside the surface, so per-region colours
+/// and region boundaries read directly. Shading is Lambert plus a soft
+/// specular scaled by the style's roughness and metalness.
+pub fn render_view_styled(grid: &Grid, camera_dir: Vec3, opts: &RenderOptions) -> RenderedImage {
+    let h = grid.h;
+    render_trace(
+        grid,
+        camera_dir,
+        opts,
+        move |grid, p, n, light, half_vec| {
+            // The hit lies on the zero level set: look one cell inside along
+            // the normal, at the deepest of the surrounding lattice corners,
+            // so the label is the surface's own region and not 0 (body).
+            let st = grid.style(grid.surface_region(p, n, h));
+            let diff = n.dot(light).max(0.0);
+            let spec = n.dot(half_vec).max(0.0).powf(24.0)
+                * (0.30 * (1.0 - st.roughness) + 0.05 * st.metalness);
+            let inten = 0.32 + 0.68 * diff;
+            let mut out = [0u8; 3];
+            for i in 0..3 {
+                let base = st.color[i] as f32 * (1.0 - 0.30 * st.metalness) + 45.0 * st.metalness;
+                out[i] = (base * inten + 255.0 * spec).clamp(0.0, 255.0) as u8;
+            }
+            out
         },
     )
 }

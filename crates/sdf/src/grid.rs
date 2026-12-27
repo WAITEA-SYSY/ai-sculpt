@@ -130,6 +130,31 @@ impl Grid {
         0
     }
 
+    /// Region id just below a surface point `p` (on the zero level set, with
+    /// outward unit normal `n`). Looks at the eight lattice cells around
+    /// `p - n * depth_mm` and returns the region of the deepest one: the cell
+    /// holding the rounded point itself can lie just outside the surface
+    /// (label 0 = body) where the surface crosses the grid diagonally.
+    pub fn surface_region(&self, p: Vec3, n: Vec3, depth_mm: f32) -> u16 {
+        let q = (p - n * depth_mm) / self.h;
+        let base = q.floor().as_ivec3();
+        let mut best = base;
+        let mut best_phi = f32::INFINITY;
+        for dz in 0..=1 {
+            for dy in 0..=1 {
+                for dx in 0..=1 {
+                    let cell = base + IVec3::new(dx, dy, dz);
+                    let phi = self.sample_cell(cell);
+                    if phi < best_phi {
+                        best_phi = phi;
+                        best = cell;
+                    }
+                }
+            }
+        }
+        self.label_at(best)
+    }
+
     /// True if the region `id` or any of its ancestors is locked.
     pub fn region_is_locked(&self, id: u16) -> bool {
         crate::region::region_locked(&self.regions, id)

@@ -61,12 +61,19 @@ impl VolumeParts {
 /// 0 for empty ones, and the fractional occupancy in band blocks (same
 /// integral as `sculpt_measure::mass_props`).
 fn volume_parts(a: &Grid, b: &Grid) -> VolumeParts {
-    assert!(
-        (a.h - b.h).abs() < 1e-6,
-        "diff requires both grids to use the same cell size ({} vs {})",
-        a.h,
-        b.h
-    );
+    if (a.h - b.h).abs() >= 1e-6 {
+        // Different cell sizes (e.g. a saved model of another resolution was
+        // loaded as a revision): occupancies are not comparable cell by cell,
+        // so report both volumes and an undefined IoU (0) instead of panicking.
+        let va = grid_volume_mm3(a);
+        let vb = grid_volume_mm3(b);
+        return VolumeParts {
+            va,
+            vb,
+            vi: 0.0,
+            vu: va + vb,
+        };
+    }
     let h3 = (a.h as f64).powi(3);
     let mut keys: BTreeSet<BlockKey> = BTreeSet::new();
     for k in a.occupied_keys() {
@@ -148,7 +155,34 @@ fn volume_parts(a: &Grid, b: &Grid) -> VolumeParts {
     }
 }
 
+/// Cell-integral volume (mm³) of one grid: a cell contributes
+/// `clamp(0.5 - phi(center)/h, 0, 1)`.
+fn grid_volume_mm3(g: &Grid) -> f64 {
+    let h3 = (g.h as f64).powi(3);
+    let gv = GridView::new(g);
+    let mut sum = 0.0f64;
+    for key in g.occupied_keys() {
+        if g.blocks.contains_key(&key) {
+            let k = gv.chunk(key);
+            let o = key.origin_cell();
+            for lz in 0..BS {
+                for ly in 0..BS {
+                    for lx in 0..BS {
+                        let c = o + IVec3::new(lx as i32, ly as i32, lz as i32);
+                        sum += k.cell_occupancy(c) as f64;
+                    }
+                }
+            }
+        } else if g.solid.get(key) {
+            sum += BS3 as f64;
+        }
+    }
+    sum * h3
+}
+
 /// Lightweight delta (volume, volume change, IoU vs `a`), used on every commit.
+/// Grids of different cell sizes are supported: both volumes are reported and
+/// `iou_prev` is 0 (cells are not comparable across resolutions).
 pub fn delta_summary(a: &Grid, b: &Grid) -> DeltaSummary {
     let parts = volume_parts(a, b);
     DeltaSummary {

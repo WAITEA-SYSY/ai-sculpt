@@ -276,6 +276,47 @@ fn raycast_capsule_reports_region() {
 }
 
 #[test]
+fn raycast_keeps_region_on_oblique_labeled_surfaces() {
+    // A labeled ellipsoid hit from many directions: every entry lands on the
+    // ellipsoid, so every hit must report its region even where the surface
+    // crosses the grid diagonally and the rounded cell lies outside.
+    let mut g = Grid::new(0.5, 4.0);
+    let cap = g.ensure_region("cap", None);
+    g.combine_primitive(
+        &Primitive::ellipsoid_rotated(
+            Vec3::ZERO,
+            Vec3::new(30.0, 36.0, 28.0),
+            Vec3::new(15.0, 0.0, 0.0),
+        ),
+        Combine::Union,
+        0.0,
+        cap,
+    );
+    let mut checked = 0;
+    for iz in -8..=8 {
+        for iy in -8..=8 {
+            for ix in -8..=8 {
+                if ix == 0 && iy == 0 && iz == 0 {
+                    continue;
+                }
+                let dir = Vec3::new(ix as f32, iy as f32, iz as f32).normalize();
+                let hits = raycast(&g, dir * 80.0, -dir, 0.0, RayMode::First);
+                let Some(h) = hits.first() else {
+                    panic!("ray from {dir:?} missed the ellipsoid");
+                };
+                assert_eq!(
+                    h.region, cap,
+                    "entry from direction {dir:?} reported region {}, not cap",
+                    h.region
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 4000, "expected many hits, got {checked}");
+}
+
+#[test]
 fn project_lands_on_surface_with_normal_and_region() {
     // Sphere r=10.
     let g = sphere(10.0);

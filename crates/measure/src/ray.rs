@@ -132,8 +132,10 @@ pub fn raycast(grid: &Grid, origin: Vec3, dir: Vec3, max_mm: f32, mode: RayMode)
             if (entering && along > 0.0) || (!entering && along < 0.0) {
                 normal = -normal;
             }
-            let solid_cell = ((point - normal * (0.5 * h)) / h).floor().as_ivec3();
-            let region = grid.label_at(solid_cell);
+            // Look half a cell inside the surface, at the deepest lattice
+            // corner around that point: the rounded cell itself can be an
+            // outside cell (label 0 = body) on diagonal surfaces.
+            let region = grid.surface_region(point, normal, 0.5 * h);
             hits.push(Hit {
                 t_mm: t_hit,
                 point,

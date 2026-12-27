@@ -510,3 +510,46 @@ fn add_primitive_cone_tool_and_validation() {
 
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn diff_supports_revisions_with_different_cell_sizes() {
+    // A saved model of another resolution loaded as a revision (load_model)
+    // must not panic the diff: report both volumes and IoU 0 instead.
+    let mut doc = Document::new(0.5, 4.0);
+    let r1 = signed_sphere(&mut doc);
+    let mut g2 = Grid::new(1.0, 4.0);
+    g2.add_primitive(&Primitive::sphere(Vec3::ZERO, 20.0));
+    let r2 = doc.commit("load_model", "модель другого шага", g2);
+    let d = doc.revision(r2).unwrap().op.delta.unwrap();
+    assert!(
+        d.volume_mm3 > 30_000.0 && d.volume_mm3 < 37_000.0,
+        "sphere r=20 at h=1: {d:?}"
+    );
+    assert!(d.volume_delta_mm3 > 25_000.0, "{d:?}");
+    assert_eq!(
+        d.iou_prev, 0.0,
+        "different cell sizes have no cell-wise IoU"
+    );
+    let df = diff_revs(&doc, r1, r2).unwrap();
+    assert!(df.iou.is_finite(), "{df:?}");
+    assert!(
+        df.volume_a_mm3 > 3_000.0 && df.volume_b_mm3 > 30_000.0,
+        "{df:?}"
+    );
+    assert!(
+        df.mean_surface_mm.is_finite()
+            && df.p95_surface_mm.is_finite()
+            && df.max_surface_mm.is_finite(),
+        "{df:?}"
+    );
+    // Rolling back to the other-resolution revision is fine too.
+    let r3 = doc.rollback(r1).unwrap();
+    let d3 = doc.revision(r3).unwrap().op.delta.unwrap();
+    assert!(d3.volume_mm3 > 3_000.0 && d3.volume_mm3 < 5_000.0, "{d3:?}");
+    // Same-size revisions still get a real IoU.
+    let mut g4 = doc.grid().clone();
+    g4.add_primitive(&Primitive::sphere(Vec3::new(30.0, 0.0, 0.0), 10.0));
+    let r4 = doc.commit("add_primitive", "вторая сфера", g4);
+    let d4 = doc.revision(r4).unwrap().op.delta.unwrap();
+    assert!(d4.iou_prev > 0.3 && d4.iou_prev < 0.9, "{d4:?}");
+}

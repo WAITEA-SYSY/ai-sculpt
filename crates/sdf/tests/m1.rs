@@ -1140,3 +1140,235 @@ fn brush_selector_edits_painted_patches() {
     let st4 = g4.inflate(&empty, 1.0, 0.0).unwrap();
     assert_eq!(st4.cells_changed, 0);
 }
+
+#[test]
+fn overlapping_labeled_primitives_keep_their_regions() {
+    let mut g = Grid::new(1.0, 4.0);
+    let coat = g.ensure_region("coat", None);
+    let pants = g.ensure_region("pants", None);
+    let glove = g.ensure_region("glove", None);
+    g.combine_primitive(
+        &Primitive::sphere(Vec3::new(0.0, 0.0, 0.0), 40.0),
+        Combine::Union,
+        0.0,
+        coat,
+    );
+    // A leg capsule overlapping the bottom of the coat: the overlap sits in
+    // blocks that were solid coat before.
+    let leg = Primitive::capsule(Vec3::new(0.0, 0.0, -20.0), Vec3::new(0.0, 0.0, -45.0), 15.0);
+    g.combine_primitive(&leg, Combine::Union, 0.0, pants);
+    assert_eq!(
+        g.label_at(IVec3::new(0, 0, 0)),
+        coat,
+        "coat cells outside the leg keep the coat region"
+    );
+    assert_eq!(
+        g.label_at(IVec3::new(0, 0, -45)),
+        pants,
+        "leg centre is pants"
+    );
+    assert_eq!(
+        g.label_at(IVec3::new(0, 0, -35)),
+        pants,
+        "leg overlap is pants"
+    );
+
+    // A small bump inside a solid pants block must not flip the block to body.
+    let bump = Primitive::boxy(Vec3::new(0.0, 0.0, -45.0), Vec3::new(4.0, 4.0, 4.0));
+    g.combine_primitive(&bump, Combine::SmoothUnion, 3.0, glove);
+    assert_eq!(
+        g.label_at(IVec3::new(0, 0, -45)),
+        glove,
+        "bump centre is glove"
+    );
+    let around = IVec3::new(8, 0, -45);
+    assert!(g.sample_cell(around) < 0.0);
+    assert_eq!(
+        g.label_at(around),
+        pants,
+        "pants around the bump keep their region"
+    );
+
+    // Smooth union of a labeled sleeve into coat also preserves both labels.
+    for key in g.occupied_keys() {
+        let o = key.origin_cell();
+        for lz in 0..16 {
+            for ly in 0..16 {
+                for lx in 0..16 {
+                    let c = o + IVec3::new(lx, ly, lz);
+                    if g.sample_cell(c) < 0.0 {
+                        assert_ne!(
+                            g.label_at(c),
+                            0,
+                            "no cell inside the labeled body falls back to body: {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn subtract_from_a_labeled_region_keeps_labels_outside_the_cut() {
+    let mut g = Grid::new(0.5, 4.0);
+    let coat = g.ensure_region("coat", None);
+    let mouth = g.ensure_region("mouth", None);
+    g.combine_primitive(
+        &Primitive::sphere(Vec3::ZERO, 20.0),
+        Combine::Union,
+        0.0,
+        coat,
+    );
+    // Plain subtract across the middle: the cut exposes cells that were deep
+    // inside solid coat blocks.
+    let cutter = Primitive::boxy(Vec3::new(0.0, 0.0, 18.0), Vec3::new(6.0, 30.0, 6.0));
+    g.combine_primitive(&cutter, Combine::Subtract, 0.0, 0);
+    let below = IVec3::new(0, 0, 20); // z = 10 mm, just below the cut
+    assert!(g.sample_cell(below) < 0.0);
+    assert_eq!(
+        g.label_at(below),
+        coat,
+        "cells under a plain cut keep the region they had as solid"
+    );
+    // The same cut with a region labels only the cavity wall as mouth.
+    let cutter2 = Primitive::boxy(Vec3::new(0.0, 0.0, -18.0), Vec3::new(6.0, 30.0, 6.0));
+    g.combine_primitive(&cutter2, Combine::Subtract, 0.0, mouth);
+    let above = IVec3::new(0, 0, -21); // z = -10.5 mm, just above the cut
+    assert!(g.sample_cell(above) < 0.0);
+    assert_eq!(
+        g.label_at(above),
+        mouth,
+        "cavity wall carries the new region"
+    );
+    assert_eq!(g.label_at(IVec3::new(0, 0, 0)), coat, "the core stays coat");
+    for key in g.occupied_keys() {
+        let o = key.origin_cell();
+        for lz in 0..16 {
+            for ly in 0..16 {
+                for lx in 0..16 {
+                    let c = o + IVec3::new(lx, ly, lz);
+                    if g.sample_cell(c) < 0.0 {
+                        assert_ne!(
+                            g.label_at(c),
+                            0,
+                            "cutting must not leave unlabelled solid cells: {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn grab_keeps_region_labels_when_solid_blocks_turn_into_band() {
+    let mut g = Grid::new(0.5, 4.0);
+    let coat = g.ensure_region("coat", None);
+    g.combine_primitive(
+        &Primitive::sphere(Vec3::ZERO, 20.0),
+        Combine::Union,
+        0.0,
+        coat,
+    );
+    // Push the top surface down by 6 mm (more than the 2 mm band): blocks that
+    // were completely solid under the dent now straddle the new surface.
+    g.grab(
+        &Selector::All,
+        Vec3::new(0.0, 0.0, 20.0),
+        Vec3::new(0.0, 0.0, 14.0),
+        10.0,
+    )
+    .unwrap();
+    let mut inside = 0;
+    for key in g.occupied_keys() {
+        let o = key.origin_cell();
+        for lz in 0..16 {
+            for ly in 0..16 {
+                for lx in 0..16 {
+                    let c = o + IVec3::new(lx, ly, lz);
+                    if g.sample_cell(c) < 0.0 {
+                        inside += 1;
+                        assert_eq!(
+                            g.label_at(c),
+                            coat,
+                            "cell {c:?} lost its region when a solid block became band"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        inside > 10_000,
+        "expected the solid sphere, got {inside} cells"
+    );
+}
+
+#[test]
+fn smooth_union_fillets_take_the_added_region() {
+    let mut g = Grid::new(0.5, 4.0);
+    let a = g.ensure_region("a", None);
+    let b = g.ensure_region("b", None);
+    g.combine_primitive(&Primitive::sphere(Vec3::ZERO, 12.0), Combine::Union, 0.0, a);
+    // Two r=12 spheres 22 mm apart overlap at the waist; a 2 mm smooth union
+    // fills the crease with material that lies outside both spheres.
+    g.combine_primitive(
+        &Primitive::sphere(Vec3::new(22.0, 0.0, 0.0), 12.0),
+        Combine::SmoothUnion,
+        2.0,
+        b,
+    );
+    let waist = IVec3::new(22, 0, 11); // (11, 0, 5.5) mm: 0.3 mm outside both spheres
+    let old_twin = {
+        let mut plain = Grid::new(0.5, 4.0);
+        let pa = plain.ensure_region("a", None);
+        let pb = plain.ensure_region("b", None);
+        plain.combine_primitive(
+            &Primitive::sphere(Vec3::ZERO, 12.0),
+            Combine::Union,
+            0.0,
+            pa,
+        );
+        plain.combine_primitive(
+            &Primitive::sphere(Vec3::new(22.0, 0.0, 0.0), 12.0),
+            Combine::Union,
+            0.0,
+            pb,
+        );
+        plain.sample_cell(waist)
+    };
+    assert!(
+        old_twin > 0.0,
+        "the waist cell must be outside a plain union, got {old_twin}"
+    );
+    assert!(
+        g.sample_cell(waist) < 0.0,
+        "smooth union must fill the waist with fillet material, got {}",
+        g.sample_cell(waist)
+    );
+    assert_eq!(
+        g.label_at(waist),
+        b,
+        "fillet material takes the added region, not body"
+    );
+    assert_eq!(g.label_at(IVec3::new(0, 0, 0)), a, "first core keeps a");
+    assert_eq!(g.label_at(IVec3::new(44, 0, 0)), b, "second core is b");
+    for key in g.occupied_keys() {
+        let o = key.origin_cell();
+        for lz in 0..16 {
+            for ly in 0..16 {
+                for lx in 0..16 {
+                    let c = o + IVec3::new(lx, ly, lz);
+                    if g.sample_cell(c) < 0.0 {
+                        assert_ne!(
+                            g.label_at(c),
+                            0,
+                            "inside cell {c:?} fell back to body after a smooth union"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

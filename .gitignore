@@ -1,4 +1,5 @@
 /target
+/target-drifter
 /sessions
 /out
 **/*.rs.bk

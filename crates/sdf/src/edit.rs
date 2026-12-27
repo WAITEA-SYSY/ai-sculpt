@@ -519,6 +519,17 @@ impl Grid {
         for r in results.iter_mut() {
             if let Some(b) = self.blocks.get(&r.key) {
                 r.labels = b.labels.clone();
+            } else if r.region != 0 && self.solid.get(r.key) {
+                // A solid block has no per-cell labels, only one region.
+                // Seed the map so cells that turn into band cells (shrink,
+                // grab, warp) keep that region instead of falling back to 0.
+                let mut labels = Box::new([0u16; BS3]);
+                for (i, v) in r.vals.iter().enumerate() {
+                    if *v < 0.0 {
+                        labels[i] = r.region;
+                    }
+                }
+                r.labels = Some(labels);
             }
         }
     }

@@ -129,14 +129,18 @@ impl Grid {
                 let old_region = this.solid_region.get(&key).copied().unwrap_or(0);
                 let mut out = BlockOut::new(key, old_region);
                 // Region labels: for union every cell inside the added
-                // primitive carries the region id, for subtract the cells cut
-                // by the primitive (the new cavity surface), for intersect
-                // the cells kept by it. Other cells keep their old labels.
+                // primitive carries the region id, for smooth union also the
+                // fillet material the blend creates between the operands, for
+                // subtract the cells cut by the primitive (the new cavity
+                // surface), for intersect the cells kept by it. Other inside
+                // cells keep their old labels, outside cells are cleared.
+                // Solid blocks have no per-cell map: all their cells belong to
+                // `old_region`, so that region is seeded for cells that stay
+                // inside (otherwise a union into a solid block would relabel it
+                // as body 0 by majority vote).
+                let solid_before = old_band.is_none();
                 let mut labels: Option<Box<[u16; BS3]>> =
                     old_band.and_then(|b| b.labels.as_ref()).cloned();
-                if region != 0 && labels.is_none() {
-                    labels = Some(Box::new([0u16; BS3]));
-                }
                 for lz in 0..BS {
                     for ly in 0..BS {
                         for lx in 0..BS {
@@ -157,16 +161,41 @@ impl Grid {
                                 Combine::Intersect => old.max(d),
                             };
                             out.vals[idx] = new_val;
-                            if region != 0 && new_val < 0.0 {
-                                let active = match combine {
-                                    // Union: the whole added primitive belongs to the region.
-                                    Combine::Union | Combine::SmoothUnion => d < 0.0,
-                                    Combine::Subtract => -d > old - k,
-                                    Combine::Intersect => d > old,
-                                };
-                                if active && let Some(l) = labels.as_mut() {
-                                    l[idx] = region;
+                            if new_val < 0.0 {
+                                let mut label = labels.as_ref().map(|l| l[idx]).unwrap_or(0);
+                                if label == 0 && solid_before && old < 0.0 {
+                                    label = old_region;
                                 }
+                                let active = region != 0
+                                    && match combine {
+                                        // Union: the whole added primitive belongs to the region.
+                                        Combine::Union => d < 0.0,
+                                        // SmoothUnion: the added primitive and the fillet
+                                        // material the blend creates outside both operands
+                                        // (and cells where the new primitive dominates).
+                                        Combine::SmoothUnion => {
+                                            d < 0.0
+                                                || (k > 0.0
+                                                    && d - old < k
+                                                    && (old >= 0.0 || d <= old))
+                                        }
+                                        Combine::Subtract => -d > old - k,
+                                        Combine::Intersect => d > old,
+                                    };
+                                if active {
+                                    label = region;
+                                }
+                                if label != 0 {
+                                    labels.get_or_insert_with(|| Box::new([0u16; BS3]))[idx] =
+                                        label;
+                                } else if let Some(l) = labels.as_mut() {
+                                    // A cell that used to be inside keeps a stale
+                                    // label in the cloned map: clear it.
+                                    l[idx] = 0;
+                                }
+                            } else if let Some(l) = labels.as_mut() {
+                                // Outside cells have no region.
+                                l[idx] = 0;
                             }
                         }
                     }

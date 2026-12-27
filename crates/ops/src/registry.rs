@@ -786,11 +786,13 @@ pub struct SilhouetteArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RenderArgs {
-    /// Views: "front" (+Z), "back", "left", "right", "top" (+Y), "bottom", "iso", "iso2", "iso3", "iso4" or "x,y,z".
-    /// Default: ["front", "iso"]. Ignored for mode "deviation".
+    /// Camera positions in the sculpt world (+Z up, face towards −Y): "front" (−Y), "back" (+Y),
+    /// "right" (+X), "left" (−X), "top" (+Z), "bottom" (−Z), "iso".."iso4" (three-quarter views,
+    /// "iso" = front-right-top) or "x,y,z". Default: ["front", "iso"]. Ignored for mode "deviation".
     #[serde(default)]
     pub views: Option<Vec<String>>,
-    /// "clay" (default), "curvature" (mean curvature colours), "textured"
+    /// "clay" (default), "curvature" (mean curvature colours), "styled" (each
+    /// region painted with its own region_style colour), "textured"
     /// (reference image colours projected onto the surface; needs ref_id/view,
     /// views is ignored) or "deviation" (silhouette difference against a reference).
     #[serde(default)]
@@ -999,7 +1001,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "render",
-            description: "Render orthographic PNG views of the model: clay shading, curvature colours, textured (reference colours projected onto the surface, needs a reference), or a deviation overlay against a reference view.",
+            description: "Render orthographic PNG views of the model: clay shading, curvature colours, styled (each region painted with its region_style colour), textured (reference colours projected onto the surface, needs a reference), or a deviation overlay against a reference view.",
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<RenderArgs>,
@@ -2974,11 +2976,11 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 ));
             }
             match mode {
-                "clay" | "curvature" => {
-                    let rmode = if mode == "clay" {
-                        render::RenderMode::Clay
-                    } else {
+                "clay" | "curvature" | "styled" => {
+                    let rmode = if mode == "curvature" {
                         render::RenderMode::Curvature
+                    } else {
+                        render::RenderMode::Clay
                     };
                     let views = a
                         .views
@@ -3004,7 +3006,11 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     };
                     let mut images: Vec<Value> = Vec::new();
                     for (v, d) in views.iter().zip(dirs) {
-                        let img = render::render_view(session.doc.grid(), d, &opts);
+                        let img = if mode == "styled" {
+                            render::render_view_styled(session.doc.grid(), d, &opts)
+                        } else {
+                            render::render_view(session.doc.grid(), d, &opts)
+                        };
                         let path = session.save_artifact("png", &img.png)?;
                         images.push(json!({
                             "view": v,
@@ -3111,7 +3117,9 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 }
                 other => Err(ToolError::new(
                     "INVALID_ARGS",
-                    format!("mode должен быть clay, curvature или deviation, получено «{other}»"),
+                    format!(
+                        "mode должен быть clay, curvature, styled, textured или deviation, получено «{other}»"
+                    ),
                 )),
             }
         }
