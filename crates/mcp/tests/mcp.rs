@@ -1694,4 +1694,248 @@ mod ui_http {
         sculpt_ops::ui::reset(&out);
         let _ = std::fs::remove_dir_all(&out);
     }
+
+    /// Minimal HTTP server for availability probes: `/ok` answers 200 on both
+    /// `/models` and `/chat/completions`, `/err` answers 200 on `/models` but
+    /// 402 on the chat ping, `/nomodels` has no `/models` (404, falls back to
+    /// the chat ping). Returns the port, request count and `path auth=…` log.
+    fn fake_probe_server() -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::BufRead;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (h2, s2) = (hits.clone(), seen.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut len = 0usize;
+                let mut head = first.clone();
+                loop {
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = l.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&l);
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                h2.fetch_add(1, Ordering::SeqCst);
+                s2.lock().unwrap().push(format!(
+                    "{path} auth={}",
+                    head.to_ascii_lowercase()
+                        .contains("authorization: bearer secret-key-123")
+                ));
+                let (code, payload) = match path.as_str() {
+                    "/ok/v1/models" => (200, json!({"data": [{"id": "good-model"}]}).to_string()),
+                    "/ok/v1/chat/completions" => (
+                        200,
+                        json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": "p"}}]})
+                            .to_string(),
+                    ),
+                    "/err/v1/models" => (200, json!({"data": [{"id": "bad-model"}]}).to_string()),
+                    "/err/v1/chat/completions" => (
+                        402,
+                        json!({"error": {"message": "quota exhausted"}}).to_string(),
+                    ),
+                    "/nomodels/v1/models" => (
+                        404,
+                        json!({"error": {"message": "not found"}}).to_string(),
+                    ),
+                    "/nomodels/v1/chat/completions" => {
+                        (200, json!({"choices": [{"message": {"content": "p"}}]}).to_string())
+                    }
+                    _ => (404, json!({"error": {"message": "unknown path"}}).to_string()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let mut w = stream;
+                let _ = w.write_all(resp.as_bytes());
+                let _ = w.flush();
+            }
+        });
+        (port, hits, seen)
+    }
+
+    #[test]
+    fn ui_agent_probe_and_worker_heartbeat() {
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        sculpt_ops::ui::reset(&out);
+        let (port, hits, seen) = fake_probe_server();
+        std::fs::write(
+            out.join("agents.json"),
+            json!({"agents": [
+                {"id": "ok", "name": "OK LLM", "base_url": format!("http://127.0.0.1:{port}/ok/v1"), "model": "good-model", "api_key": "secret-key-123", "timeout_s": 15},
+                {"id": "err", "name": "Err LLM", "base_url": format!("http://127.0.0.1:{port}/err/v1"), "model": "bad-model", "api_key": "secret-key-123", "timeout_s": 15},
+                {"id": "nomodels", "name": "NoModels LLM", "base_url": format!("http://127.0.0.1:{port}/nomodels/v1"), "model": "fallback-model", "api_key": "secret-key-123", "timeout_s": 15},
+                {"id": "down", "name": "Down LLM", "base_url": "http://127.0.0.1:9/v1", "model": "x", "timeout_s": 15}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let shared = Arc::new(Mutex::new(Session::new(0.5, 4.0, &out)));
+        let handle = sculpt_mcp::ui::start(shared.clone(), 0).unwrap();
+        let addr = handle.addr;
+        let agents = || -> Value {
+            let (status, body) = http(addr, "GET", "/api/agents", None);
+            assert_eq!(status, 200);
+            let text = String::from_utf8_lossy(&body).to_string();
+            assert!(!text.contains("secret-key-123"), "api key leaked: {text}");
+            assert!(!text.contains("api_key"), "api_key field leaked: {text}");
+            serde_json::from_str(&text).unwrap()
+        };
+        let health_status = |a: &Value, id: &str| -> String {
+            a["health"][id]["status"]
+                .as_str()
+                .unwrap_or("missing")
+                .to_string()
+        };
+
+        // No MCP worker is running: the external agent is unavailable.
+        let a = agents();
+        assert_eq!(health_status(&a, "external"), "unavailable", "{a}");
+        assert_eq!(a["current"], "external", "{a}");
+        assert_eq!(a["current_health"]["status"], "unavailable", "{a}");
+        assert!(a["health"]["ok"].is_null(), "{a}");
+
+        // Unknown ids are ignored; the batch is accepted and probes start.
+        let body =
+            json!({"ids": ["nope", "ok", "err", "nomodels", "down"], "force": true}).to_string();
+        let (status, body) = http(addr, "POST", "/api/agents/probe", Some(&body));
+        assert_eq!(status, 200);
+        let mut a: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(a["ok"], true, "{a}");
+        assert!(a["health"]["nope"].is_null(), "{a}");
+
+        // Wait for the background probes to finish.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        loop {
+            let done = ["ok", "err", "nomodels", "down"]
+                .iter()
+                .all(|id| matches!(health_status(&a, id).as_str(), "available" | "unavailable"));
+            if done || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            a = agents();
+        }
+        assert_eq!(health_status(&a, "ok"), "available", "{a}");
+        assert_eq!(health_status(&a, "nomodels"), "available", "{a}");
+        assert_eq!(health_status(&a, "err"), "unavailable", "{a}");
+        let err_detail = a["health"]["err"]["detail"].as_str().unwrap();
+        assert!(
+            err_detail.contains("402") && err_detail.contains("quota exhausted"),
+            "{err_detail}"
+        );
+        assert_eq!(health_status(&a, "down"), "unavailable", "{a}");
+        // Every probe carried the bearer token; /nomodels fell back to chat.
+        let log = seen.lock().unwrap().clone();
+        assert!(log.iter().all(|s| s.ends_with("auth=true")), "{log:?}");
+        for want in [
+            "/ok/v1/models",
+            "/ok/v1/chat/completions",
+            "/nomodels/v1/models",
+            "/nomodels/v1/chat/completions",
+            "/err/v1/chat/completions",
+        ] {
+            assert!(
+                log.iter().any(|s| s == &format!("{want} auth=true")),
+                "missing {want}: {log:?}"
+            );
+        }
+
+        // Fresh results are reused without touching the network again...
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let body = json!({"ids": ["ok"]}).to_string();
+        let (_, body) = http(addr, "POST", "/api/agents/probe", Some(&body));
+        let cached: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health_status(&cached, "ok"), "available", "{cached}");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "cached probe must not hit the network"
+        );
+        // ...while force re-probes.
+        let old_ms = cached["health"]["nomodels"]["checked_ms"].as_u64().unwrap();
+        let body = json!({"ids": ["nomodels"], "force": true}).to_string();
+        let (_, _) = http(addr, "POST", "/api/agents/probe", Some(&body));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let cur = agents();
+            let ms = cur["health"]["nomodels"]["checked_ms"]
+                .as_u64()
+                .unwrap_or(0);
+            if ms != old_ms && health_status(&cur, "nomodels") != "checking" {
+                assert_eq!(health_status(&cur, "nomodels"), "available", "{cur}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "forced re-probe timed out: {cur}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        // Worker heartbeat: an external MCP worker makes the external agent available.
+        let hb = sculpt_mcp::agent::touch_worker_heartbeat(&out).unwrap();
+        assert!(hb.exists());
+        let a = agents();
+        assert_eq!(health_status(&a, "external"), "available", "{a}");
+        let pid = std::process::id().to_string();
+        assert!(
+            a["health"]["external"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&pid),
+            "{a}"
+        );
+        // A stale heartbeat file of a dead worker is ignored.
+        std::fs::write(
+            out.join("ui_workers").join("999999.json"),
+            json!({"pid": 999999, "touched_ms": 1}).to_string(),
+        )
+        .unwrap();
+        let a = agents();
+        let workers = a["health"]["external"]["workers"].as_array().unwrap();
+        assert_eq!(workers.len(), 1, "{a}");
+        assert_eq!(workers[0], std::process::id());
+
+        // Switching to a built-in agent: current_health follows the choice.
+        sculpt_mcp::agent::init_runner(&handle);
+        let body = json!({"id": "ok"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/agent", Some(&body));
+        let sel: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sel["ok"], true, "{sel}");
+        assert_eq!(sel["current"], "ok", "{sel}");
+        assert_eq!(sel["current_health"]["status"], "available", "{sel}");
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["agent"]["id"], "ok", "{meta}");
+
+        sculpt_ops::ui::reset(&out);
+        let _ = std::fs::remove_dir_all(&out);
+    }
 }

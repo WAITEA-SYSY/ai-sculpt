@@ -5,10 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ai-sculpt — студия 3D</title>
 <style>
-  :root {
+:root {
     --bg:#121418; --panel:#181b21; --panel2:#1e222a; --line:#29303b; --line2:#353d4a;
     --text:#e9e7e2; --muted:#8b93a1; --accent:#ff9a3c; --accent-ink:#1c1206;
     --user:#27384f; --bot:#21262e; --ok:#4caf6e; --err:#ff7d6e; --blue:#6fa8ff;
+    --head:#1a1e26;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
@@ -29,22 +30,56 @@
   header .spacer { flex: 1; }
   .ghost { background: transparent; border: 1px solid var(--line2); border-radius: 8px; padding: 4px 10px; font-size: 12px; color: var(--text); cursor: pointer; white-space: nowrap; }
   .ghost:hover { border-color: #566072; background: #1d222b; }
+  .ghost.on { border-color: rgba(255,154,60,.6); color: #ffcf9e; background: rgba(255,154,60,.10); }
   .ghost:disabled { opacity: .45; cursor: default; }
   .primary { background: var(--accent); color: var(--accent-ink); font-weight: 650; border: 0; border-radius: 8px; padding: 6px 13px; font-size: 13px; cursor: pointer; white-space: nowrap; }
   .primary:hover { filter: brightness(1.06); }
   .primary:disabled { opacity: .5; cursor: default; }
 
-  #main { display: flex; flex: 1; min-height: 0; }
-  #left { width: 286px; flex: none; border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
-  #right { width: 346px; flex: none; border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
-  #view { position: relative; flex: 1; min-width: 0; background: #17191e; overflow: hidden; }
-  #view canvas { display: block; width: 100%; height: 100%; outline: none; }
+  /* ---- Blender-like areas: columns of stacked editors with draggable splitters ---- */
+  #main { display: flex; flex: 1; min-height: 0; min-width: 0; }
+  .col { display: flex; flex-direction: column; min-height: 0; min-width: 0; flex: none; background: var(--panel); }
+  .col.center { flex: 1 1 0; }
+  .ed { display: flex; flex-direction: column; min-height: 0; min-width: 0; flex: 1 1 0; overflow: hidden; background: var(--panel); }
+  .ed.collapsed { flex: 0 0 29px !important; }
+  .ed.max { position: fixed; left: 0; right: 0; top: 46px; bottom: 0; z-index: 30; background: var(--panel); box-shadow: 0 0 0 1px var(--line2); }
+  .edhead { display: flex; align-items: center; gap: 4px; height: 29px; flex: none; padding: 0 3px; background: var(--head); border-bottom: 1px solid var(--line); user-select: none; }
+  .edtype { display: inline-flex; align-items: center; gap: 5px; min-width: 0; background: transparent; border: 0; border-radius: 6px; padding: 3px 6px; font-size: 10.5px; font-weight: 700; letter-spacing: .55px; text-transform: uppercase; color: #aeb7c5; cursor: pointer; white-space: nowrap; flex: 0 1 auto; }
+  .edtype:hover { background: #262d38; color: var(--text); }
+  .edtype svg { width: 13px; height: 13px; flex: none; }
+  .edtype span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .edacts { margin-left: auto; display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; flex: 0 1 auto; }
+  .edacts .muted { font-size: 11px; white-space: nowrap; }
+  .edacts .ghost { padding: 1px 7px; font-size: 11px; border-radius: 6px; flex: none; }
+  .edacts select { padding: 1px 4px; font-size: 11px; border-radius: 6px; flex: none; }
+  .edcol { flex: none; background: transparent; border: 0; color: var(--muted); cursor: pointer; font-size: 11px; line-height: 1; padding: 5px; border-radius: 5px; }
+  .edcol:hover { color: var(--text); background: #262d38; }
+  .edbody { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .ed.collapsed .edbody { display: none; }
+  .edcontent { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px 10px; }
+  .edhint { padding: 6px 10px 3px; font-size: 11px; color: var(--muted); flex: none; }
+  .vsplit { flex: none; width: 5px; cursor: col-resize; position: relative; background: transparent; z-index: 5; }
+  .vsplit::after { content: ''; position: absolute; top: 0; bottom: 0; left: 2px; width: 1px; background: var(--line); }
+  .vsplit:hover::after, .vsplit.drag::after { left: 1px; width: 3px; background: var(--accent); }
+  .hsplit { flex: none; height: 5px; cursor: row-resize; position: relative; background: transparent; z-index: 5; }
+  .hsplit::after { content: ''; position: absolute; left: 0; right: 0; top: 2px; height: 1px; background: var(--line); }
+  .hsplit:hover::after, .hsplit.drag::after { top: 1px; height: 3px; background: var(--accent); }
+  body.dragging-v, body.dragging-v * { cursor: col-resize !important; user-select: none !important; }
+  body.dragging-h, body.dragging-h * { cursor: row-resize !important; user-select: none !important; }
 
-  .card { padding: 11px 12px 12px; border-bottom: 1px solid var(--line); flex: none; }
-  .card.grow { flex: 1; min-height: 0; display: flex; flex-direction: column; border-bottom: 0; padding-bottom: 0; }
-  .cardhead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-  .card h2 { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); font-weight: 650; }
-  .cardhead h2 { margin: 0; }
+  /* popup menus (editor type menu, agent picker) */
+  .popmenu, .agentpop { position: fixed; z-index: 60; background: #1b1f27; border: 1px solid var(--line2); border-radius: 10px; box-shadow: 0 14px 40px rgba(0,0,0,.55); }
+  .popmenu { padding: 4px; min-width: 226px; max-height: calc(100vh - 12px); overflow-y: auto; }
+  .popmenu[hidden], .agentpop[hidden] { display: none; }
+  .popmenu .pitem { display: flex; align-items: center; gap: 7px; width: 100%; text-align: left; background: transparent; border: 0; border-radius: 7px; padding: 6px 8px; font-size: 12px; color: var(--text); cursor: pointer; }
+  .popmenu .pitem:hover { background: #28303c; }
+  .popmenu .pitem.cur { color: var(--accent); }
+  .popmenu .pitem svg { width: 14px; height: 14px; flex: none; }
+  .popmenu .pitem > span:not(.pcheck) { font-weight: 650; letter-spacing: .4px; text-transform: uppercase; font-size: 11px; }
+  .popmenu .pitem.plain { font-size: 12px; padding-left: 30px; }
+  .popmenu .pitem .pcheck { margin-left: auto; color: var(--accent); }
+  .popmenu .psep { height: 1px; background: var(--line); margin: 4px 2px; }
+
   .muted { color: var(--muted); font-size: 12px; }
   .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); }
   .val { width: 30px; text-align: right; font-size: 12px; color: var(--muted); }
@@ -58,7 +93,7 @@
   select { background: #101317; border: 1px solid var(--line); border-radius: 7px; padding: 4px 7px; font-size: 12px; }
 
   /* model library */
-  .modellist { display: flex; flex-direction: column; gap: 6px; max-height: 252px; overflow-y: auto; padding-right: 2px; }
+  .modellist { display: flex; flex-direction: column; gap: 6px; }
   .mcard { display: flex; gap: 8px; padding: 5px; border: 1px solid var(--line); border-radius: 9px; background: #14171c; cursor: pointer; align-items: center; }
   .mcard:hover { border-color: #4a5568; background: #171b22; }
   .mcard.current { border-color: rgba(255,154,60,.7); box-shadow: 0 0 0 1px rgba(255,154,60,.25) inset; }
@@ -76,7 +111,7 @@
   .row2 .ghost { flex: 1; }
 
   /* regions */
-  .regionlist { flex: 1; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding-right: 2px; }
+  .regionlist { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 6px 6px 6px 8px; }
   .rrow { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 7px; cursor: pointer; border: 1px solid transparent; }
   .rrow:hover { background: #1d222b; }
   .rrow.sel { background: rgba(255,154,60,.12); border-color: rgba(255,154,60,.45); }
@@ -84,7 +119,7 @@
   .rrow .rname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
   .rrow .rtag { font-size: 10.5px; color: var(--muted); flex: none; }
   .rrow .lock { font-size: 11px; }
-  .styleeditor { flex: none; border-top: 1px solid var(--line); margin: 8px -12px 0; padding: 9px 12px 10px; background: #151920; cursor: default; }
+  .styleeditor { flex: none; border-top: 1px solid var(--line); padding: 9px 12px 10px; background: #151920; cursor: default; }
   .sehead { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .sehead b { color: var(--text); }
   input[type=color] { width: 34px; height: 26px; padding: 0; border: 1px solid var(--line2); border-radius: 6px; background: transparent; cursor: pointer; }
@@ -92,7 +127,9 @@
   .swatch { height: 20px; border-radius: 5px; border: 1px solid rgba(255,255,255,.18); cursor: pointer; padding: 0; }
   .swatch:hover { transform: translateY(-1px); box-shadow: 0 0 0 2px rgba(255,255,255,.25); }
 
-  /* viewport overlays */
+  /* viewport */
+  #view { position: relative; flex: 1; min-height: 0; min-width: 0; background: #17191e; overflow: hidden; }
+  #view canvas { display: block; width: 100%; height: 100%; outline: none; }
   #overlay { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); color: var(--muted); font-size: 14px; pointer-events: none; text-align: center; max-width: 70%; }
   #hint { position: absolute; left: 12px; bottom: 10px; font-size: 11.5px; color: var(--muted); background: rgba(16,18,22,.72); padding: 4px 9px; border-radius: 8px; pointer-events: none; backdrop-filter: blur(4px); }
   #toolbar { position: absolute; left: 12px; top: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; max-width: calc(100% - 24px); }
@@ -105,7 +142,7 @@
   #viewBtns { position: absolute; right: 12px; top: 12px; }
   #viewBtns button { background: transparent; border: 0; border-radius: 7px; padding: 4px 8px; font-size: 12px; cursor: pointer; color: var(--muted); }
   #viewBtns button:hover { color: var(--text); background: #232a35; }
-  #toast { position: absolute; left: 50%; bottom: 44px; transform: translateX(-50%) translateY(8px); background: rgba(22,26,33,.95); border: 1px solid var(--line2); border-radius: 10px; padding: 8px 14px; font-size: 12.5px; opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; max-width: 86%; text-align: center; word-break: break-word; }
+  #toast { position: fixed; left: 50%; bottom: 40px; transform: translateX(-50%) translateY(8px); background: rgba(22,26,33,.95); border: 1px solid var(--line2); border-radius: 10px; padding: 8px 14px; font-size: 12.5px; opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; max-width: 86%; text-align: center; word-break: break-word; z-index: 80; }
   #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   #toast.err { border-color: rgba(255,125,110,.55); color: #ffc4bd; }
 
@@ -117,7 +154,7 @@
   #send:disabled { opacity: .45; cursor: default; }
   #err { color: var(--err); font-size: 12px; min-height: 0; margin-top: 4px; }
   #brushErase.on { background: rgba(255,110,96,.18); border-color: rgba(255,110,96,.65); color: #ffc4bd; }
-  #chat { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+  #chat { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 9px; min-height: 0; }
   .msg { max-width: 94%; padding: 7px 10px; border-radius: 10px; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
   .msg.user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 3px; }
   .msg.assistant { align-self: flex-start; background: var(--bot); border-bottom-left-radius: 3px; border: 1px solid var(--line); }
@@ -127,9 +164,12 @@
   #status { flex: none; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
   #status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; margin-right: 4px; }
   #status .dot.wait { background: var(--accent); }
+
   /* photo references */
-  .reflist { display: flex; flex-direction: column; gap: 5px; margin-top: 7px; max-height: 158px; overflow-y: auto; padding-right: 2px; }
-  .refitem { display: flex; align-items: center; gap: 7px; padding: 4px 5px; border: 1px solid var(--line); border-radius: 8px; background: #14171c; cursor: pointer; }
+  .refrow { display: flex; gap: 6px; align-items: center; padding: 7px 9px 0; flex: none; }
+  .refrow .ghost { padding: 2px 8px; font-size: 11.5px; border-radius: 7px; }
+  .reflist { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; padding: 6px 9px 8px; }
+  .refitem { display: flex; align-items: center; gap: 7px; padding: 4px 5px; border: 1px solid var(--line); border-radius: 8px; background: #14171c; cursor: pointer; flex: none; }
   .refitem:hover { border-color: #4a5568; background: #171b22; }
   .refitem.active { border-color: rgba(255,154,60,.7); box-shadow: 0 0 0 1px rgba(255,154,60,.25) inset; }
   .refitem img { width: 40px; height: 40px; object-fit: contain; border-radius: 5px; background: #1d222a; flex: none; }
@@ -140,11 +180,8 @@
   #dropHint { position: absolute; inset: 12px; border: 2px dashed var(--accent); border-radius: 14px; background: rgba(255,154,60,.10); color: var(--text); display: none; align-items: center; justify-content: center; font-size: 16px; pointer-events: none; z-index: 5; }
   #dropHint.on { display: flex; }
 
-  /* history panel */
-  .panel { position: absolute; top: 52px; right: 12px; width: 336px; max-height: calc(100% - 76px); overflow-y: auto; background: rgba(20,23,28,.97); border: 1px solid var(--line2); border-radius: 12px; padding: 10px 11px; z-index: 6; box-shadow: 0 12px 34px rgba(0,0,0,.45); backdrop-filter: blur(6px); }
-  .panelhead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
-  .panelhead b { font-size: 13px; }
-  .panelhead .ghost { padding: 1px 8px; font-size: 14px; line-height: 1.2; }
+  /* history editor */
+  .histlist { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 8px 8px; }
   .hrow { display: flex; gap: 7px; padding: 6px 7px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; align-items: flex-start; }
   .hrow + .hrow { margin-top: 2px; }
   .hrow:hover { background: #1d222b; border-color: var(--line2); }
@@ -160,13 +197,48 @@
   .hrow .hrestore { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line2); border-radius: 6px; padding: 0 5px; margin-left: 5px; white-space: nowrap; }
   .hrow:hover .hrestore { color: var(--text); border-color: #566072; }
 
-  /* chat agent picker */
-  .agentbar { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border-bottom: 1px solid var(--line); flex: none; }
-  .agentbar label { color: var(--muted); font-size: 12px; white-space: nowrap; }
-  .agentbar select { flex: 1; min-width: 0; }
+  /* chat agent picker: trigger, availability badge, search popover */
+  .agentbar { display: flex; align-items: center; gap: 6px; padding: 6px 9px; border-bottom: 1px solid var(--line); flex: none; }
+  .agentbar label { color: var(--muted); font-size: 12px; white-space: nowrap; flex: none; }
+  .agentbtn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; background: #101317; border: 1px solid var(--line); border-radius: 8px; padding: 4px 7px; font-size: 12px; cursor: pointer; text-align: left; }
+  .agentbtn:hover { border-color: var(--line2); background: #13171c; }
+  .agentbtn.open { border-color: var(--accent); }
+  .agentbtn .alabel { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .agentbtn .acaret { color: var(--muted); font-size: 10px; flex: none; }
+  .avail { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 2px 7px; border-radius: 9px; border: 1px solid var(--line2); white-space: nowrap; flex: none; color: var(--muted); }
+  .avail i { width: 7px; height: 7px; border-radius: 50%; background: #5b6474; display: inline-block; flex: none; }
+  .avail.ok { color: #9be3b4; border-color: rgba(76,175,110,.45); }
+  .avail.ok i { background: var(--ok); }
+  .avail.bad { color: #ffb0a6; border-color: rgba(255,125,110,.5); }
+  .avail.bad i { background: var(--err); }
+  .avail.chk { color: #ffcf9e; border-color: rgba(255,154,60,.45); }
+  .avail.chk i { background: var(--accent); animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  .agentpop { display: flex; flex-direction: column; overflow: hidden; }
+  .agentpop .asearch { display: flex; gap: 5px; padding: 8px 8px 6px; align-items: center; flex: none; }
+  .agentpop .asearch input { flex: 1; background: #101317; border: 1px solid var(--line2); border-radius: 7px; padding: 6px 9px; font-size: 12.5px; }
+  .agentpop .asearch input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  .agentpop .asearch .ghost { padding: 3px 8px; font-size: 13px; }
+  .agentpop .ameta { display: flex; align-items: center; gap: 8px; padding: 0 10px 6px; font-size: 11px; color: var(--muted); flex: none; }
+  .agentpop .ameta .ghost { margin-left: auto; padding: 1px 7px; font-size: 11px; border-radius: 6px; }
+  .agentlist { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 6px; }
+  .agroup { padding: 6px 8px 3px; font-size: 10px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); font-weight: 700; display: flex; gap: 6px; align-items: baseline; }
+  .agroup .acount { font-weight: 400; letter-spacing: 0; opacity: .8; }
+  .aitem { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 7px; cursor: pointer; font-size: 12.5px; }
+  .aitem:hover, .aitem.hi { background: #28303c; }
+  .aitem.cur { background: rgba(255,154,60,.10); }
+  .aitem.cur.hi { background: rgba(255,154,60,.18); }
+  .aitem .aname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .aitem .aname mark { background: rgba(255,154,60,.30); color: var(--text); border-radius: 3px; padding: 0 1px; }
+  .aitem .asub { color: var(--muted); font-size: 11px; flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .aitem .acur { color: var(--accent); flex: none; font-size: 11px; }
+  .adot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: #4a5262; }
+  .adot.ok { background: var(--ok); }
+  .adot.bad { background: var(--err); }
+  .adot.chk { background: var(--accent); animation: pulse 1s infinite; }
+  .aempty { padding: 10px 8px; }
   #statusText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   #status > span { min-width: 0; display: flex; align-items: center; }
-  @media (max-width: 1180px) { #left { width: 240px; } #right { width: 300px; } }
 </style>
 <script type="importmap">
 {
@@ -188,133 +260,199 @@
     <span class="spacer"></span>
     <button id="undoBtn" class="ghost" title="Отменить последний шаг (Ctrl+Z)" disabled>↶ Отменить</button>
     <button id="redoBtn" class="ghost" title="Вернуть отменённый шаг (Ctrl+Y)" disabled>↷</button>
-    <button id="histBtn" class="ghost" title="История изменений — вернуться к любому шагу">История</button>
+    <button id="histBtn" class="ghost" title="Показать/скрыть панель истории изменений">История</button>
     <button id="shotBtn" class="ghost" title="Сохранить снимок текущего вида (PNG, 1920 px)">Снимок</button>
     <button id="saveBtn" class="primary" title="Сохранить модель в библиотеку (Ctrl+S)">Сохранить</button>
     <span class="badge" id="connBadge">подключение…</span>
   </header>
   <div id="main">
-    <aside id="left">
-      <section class="card">
-        <div class="cardhead"><h2>Модели</h2><button class="ghost" id="modelsRefresh" title="Обновить список">Обновить</button></div>
-        <div class="modellist" id="modelList"><div class="muted">загрузка…</div></div>
-        <div class="saverow">
-          <input id="saveName" type="text" placeholder="имя модели" maxlength="64" spellcheck="false" autocomplete="off">
-          <button id="saveAsBtn" class="ghost" title="Сохранить копию в models/">Сохранить как</button>
+    <div class="col" data-col="0">
+      <section class="ed" data-ed="models">
+        <div class="edhead">
+          <button class="edtype" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2 14 5 8 8 2 5 8 2Z"/><path d="m2 8 6 3 6-3M2 11l6 3 6-3"/></svg><span>Библиотека</span></button>
+          <div class="edacts"><button class="ghost" id="modelsRefresh" title="Обновить список">Обновить</button></div>
+          <button class="edcol" type="button" title="Свернуть область">▾</button>
         </div>
-        <div class="row2">
-          <button id="newBtn" class="ghost" title="Пустая модель">＋ Новая</button>
-          <button id="openPathToggle" class="ghost" title="Открыть .field по пути">Открыть путь…</button>
-        </div>
-        <div class="saverow" id="openPathRow" style="display:none">
-          <input id="openPath" type="text" placeholder="путь к файлу .field" spellcheck="false" autocomplete="off">
-          <button id="openPathBtn" class="ghost">Открыть</button>
-        </div>
-      </section>
-      <section class="card" id="refsCard">
-        <div class="cardhead"><h2>Референсы (фото)</h2><span class="muted" id="refCount"></span></div>
-        <div class="row" style="margin-top:0">
-          <select id="refView" title="Вид, с которого сделано фото (откуда смотрит камера)">
-            <option value="front">Спереди</option>
-            <option value="right">Справа</option>
-            <option value="back">Сзади</option>
-            <option value="left">Слева</option>
-            <option value="top">Сверху</option>
-          </select>
-          <button id="refAddBtn" class="ghost" title="Загрузить фото (PNG/JPEG/BMP) как референс — или перетащите файл в окно">＋ Фото</button>
-          <input id="refFile" type="file" accept="image/png,image/jpeg,image/bmp,.png,.jpg,.jpeg,.bmp" style="display:none">
-        </div>
-        <div id="refList" class="reflist"><div class="muted">Фото-референсов пока нет. Перетащите картинку в окно или нажмите «＋ Фото».</div></div>
-      </section>
-      <section class="card grow">
-        <div class="cardhead"><h2>Регионы и цвета</h2><span class="muted" id="regionCount"></span></div>
-        <div class="regionlist" id="regionList"></div>
-        <div class="styleeditor" id="styleEditor" style="display:none">
-          <div class="sehead">Стиль региона <b id="stName"></b></div>
-          <div class="row">
-            <input id="stColor" type="color" title="Цвет региона">
-            <span id="stHex" class="mono"></span>
-            <button id="stReset" class="ghost right" title="Вернуть цвет и материал по умолчанию">Сбросить</button>
+        <div class="edbody">
+          <div class="edcontent">
+            <div class="modellist" id="modelList"><div class="muted">загрузка…</div></div>
+            <div class="saverow">
+              <input id="saveName" type="text" placeholder="имя модели" maxlength="64" spellcheck="false" autocomplete="off">
+              <button id="saveAsBtn" class="ghost" title="Сохранить копию в models/">Сохранить как</button>
+            </div>
+            <div class="row2">
+              <button id="newBtn" class="ghost" title="Пустая модель">＋ Новая</button>
+              <button id="openPathToggle" class="ghost" title="Открыть .field по пути">Открыть путь…</button>
+            </div>
+            <div class="saverow" id="openPathRow" style="display:none">
+              <input id="openPath" type="text" placeholder="путь к файлу .field" spellcheck="false" autocomplete="off">
+              <button id="openPathBtn" class="ghost">Открыть</button>
+            </div>
           </div>
-          <div id="swatches" class="swatches"></div>
-          <div class="row"><label>Шероховатость</label><input id="stRough" type="range" min="0" max="1" step="0.01"><span id="stRoughVal" class="val"></span></div>
-          <div class="row"><label>Металличность</label><input id="stMetal" type="range" min="0" max="1" step="0.01"><span id="stMetalVal" class="val"></span></div>
         </div>
       </section>
-    </aside>
-    <div id="view">
-      <div id="overlay">Загрузка модели…</div>
-      <div id="toolbar">
-        <div class="floating seg" id="surfaceSeg">
-          <button data-surface="clay" title="Однотонная глина">Глина</button>
-          <button data-surface="colors" title="Цвета регионов">Цвета</button>
-          <button data-surface="texture" title="Текстура референса (проекция)">Текстура</button>
+      <section class="ed" data-ed="refs">
+        <div class="edhead">
+          <button class="edtype" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="2"/><circle cx="5.7" cy="6.3" r="1.1"/><path d="m2.6 11.6 3.2-3 2.6 2.4 1.8-1.6 3.2 3"/></svg><span>Референсы</span></button>
+          <div class="edacts"><span class="muted" id="refCount"></span></div>
+          <button class="edcol" type="button" title="Свернуть область">▾</button>
         </div>
-        <div class="floating"><select id="matSel" title="Материал">
-          <option value="clay">Материал: глина</option>
-          <option value="plastic">Материал: пластик</option>
-          <option value="metal">Материал: металл</option>
-          <option value="wax">Материал: воск</option>
-          <option value="matte">Материал: матовый</option>
-        </select></div>
-        <div class="floating"><select id="lightSel" title="Освещение">
-          <option value="studio">Свет: студия</option>
-          <option value="sunset">Свет: закат</option>
-          <option value="night">Свет: ночь</option>
-          <option value="dramatic">Свет: драма</option>
-        </select></div>
-      </div>
-      <div class="floating" id="viewBtns">
-        <button data-view="front">Спереди</button>
-        <button data-view="right">Справа</button>
-        <button data-view="back">Сзади</button>
-        <button data-view="top">Сверху</button>
-        <button data-view="iso">Изо</button>
-      </div>
-      <div id="hint">ЛКМ — вращение · колесо — масштаб · ПКМ — сдвиг · клик по детали — выделить</div>
-      <div id="dropHint">Отпустите фото — оно станет референсом</div>
-      <div id="histPanel" class="panel" style="display:none">
-        <div class="panelhead"><b>История изменений</b><button class="ghost" id="histClose" title="Закрыть">×</button></div>
-        <div class="muted" style="margin-bottom:6px">Нажмите на шаг, чтобы вернуть модель к этому состоянию. Откат сохраняет историю — его тоже можно отменить.</div>
-        <div id="histList"></div>
-      </div>
-      <div id="toast"></div>
+        <div class="edbody">
+          <div class="refrow">
+            <select id="refView" title="Вид, с которого сделано фото (откуда смотрит камера)">
+              <option value="front">Спереди</option>
+              <option value="right">Справа</option>
+              <option value="back">Сзади</option>
+              <option value="left">Слева</option>
+              <option value="top">Сверху</option>
+            </select>
+            <button id="refAddBtn" class="ghost" title="Загрузить фото (PNG/JPEG/BMP) как референс — или перетащите файл в окно">＋ Фото</button>
+            <input id="refFile" type="file" accept="image/png,image/jpeg,image/bmp,.png,.jpg,.jpeg,.bmp" style="display:none">
+          </div>
+          <div id="refList" class="reflist"><div class="muted">Фото-референсов пока нет. Перетащите картинку в окно или нажмите «＋ Фото».</div></div>
+        </div>
+      </section>
+      <section class="ed" data-ed="regions">
+        <div class="edhead">
+          <button class="edtype" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8.5V3.5a1 1 0 0 1 1-1h5l5 5-6.5 6.5-4.5-4.5Z"/><circle cx="5.5" cy="5.5" r=".9"/></svg><span>Регионы и цвета</span></button>
+          <div class="edacts"><span class="muted" id="regionCount"></span></div>
+          <button class="edcol" type="button" title="Свернуть область">▾</button>
+        </div>
+        <div class="edbody">
+          <div class="regionlist" id="regionList"></div>
+          <div class="styleeditor" id="styleEditor" style="display:none">
+            <div class="sehead">Стиль региона <b id="stName"></b></div>
+            <div class="row">
+              <input id="stColor" type="color" title="Цвет региона">
+              <span id="stHex" class="mono"></span>
+              <button id="stReset" class="ghost right" title="Вернуть цвет и материал по умолчанию">Сбросить</button>
+            </div>
+            <div id="swatches" class="swatches"></div>
+            <div class="row"><label>Шероховатость</label><input id="stRough" type="range" min="0" max="1" step="0.01"><span id="stRoughVal" class="val"></span></div>
+            <div class="row"><label>Металличность</label><input id="stMetal" type="range" min="0" max="1" step="0.01"><span id="stMetalVal" class="val"></span></div>
+          </div>
+        </div>
+      </section>
     </div>
-    <aside id="right">
-      <div class="card">
-        <h2>Выделение и комментарий для агента</h2>
-        <div class="row" style="margin-top:0">
-          <div class="seg floating" id="selModeSeg" style="flex:1;background:#111418">
-            <button data-mode="click" class="on" style="flex:1" title="Клик по детали — выбрать регион или сферу">Клик</button>
-            <button data-mode="brush" style="flex:1" title="Кисть — закрасьте место правки на модели">Кисть</button>
+    <div class="col center" data-col="1">
+      <section class="ed" data-ed="viewport">
+        <div class="edhead">
+          <button class="edtype" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8 13.6 4.8v6.4L8 14.2 2.4 11.2V4.8L8 1.8Z"/><path d="M2.6 5 8 8l5.4-3M8 8v6.2"/></svg><span>3D-вьюпорт</span></button>
+          <div class="edacts"></div>
+          <button class="edcol" type="button" title="Свернуть область">▾</button>
+        </div>
+        <div class="edbody">
+          <div id="view">
+            <div id="overlay">Загрузка модели…</div>
+            <div id="toolbar">
+              <div class="floating seg" id="surfaceSeg">
+                <button data-surface="clay" title="Однотонная глина">Глина</button>
+                <button data-surface="colors" title="Цвета регионов">Цвета</button>
+                <button data-surface="texture" title="Текстура референса (проекция)">Текстура</button>
+              </div>
+              <div class="floating"><select id="matSel" title="Материал">
+                <option value="clay">Материал: глина</option>
+                <option value="plastic">Материал: пластик</option>
+                <option value="metal">Материал: металл</option>
+                <option value="wax">Материал: воск</option>
+                <option value="matte">Материал: матовый</option>
+              </select></div>
+              <div class="floating"><select id="lightSel" title="Освещение">
+                <option value="studio">Свет: студия</option>
+                <option value="sunset">Свет: закат</option>
+                <option value="night">Свет: ночь</option>
+                <option value="dramatic">Свет: драма</option>
+              </select></div>
+            </div>
+            <div class="floating" id="viewBtns">
+              <button data-view="front">Спереди</button>
+              <button data-view="right">Справа</button>
+              <button data-view="back">Сзади</button>
+              <button data-view="top">Сверху</button>
+              <button data-view="iso">Изо</button>
+            </div>
+            <div id="hint">ЛКМ — вращение · колесо — масштаб · ПКМ — сдвиг · клик по детали — выделить</div>
+            <div id="dropHint">Отпустите фото — оно станет референсом</div>
           </div>
         </div>
-        <div class="row" id="brushRow" style="display:none">
-          <label for="brushRadius">Кисть, мм</label>
-          <input id="brushRadius" type="range" min="1" max="30" step="1" value="6">
-          <span id="brushRadiusVal" class="val">6</span>
-          <button id="brushErase" class="ghost" title="Ластик: стирать выделение (или удерживайте Alt)">Ластик</button>
-          <button id="brushClear" class="ghost" title="Очистить выделение кистью">Очистить</button>
+      </section>
+      <section class="ed" data-ed="history">
+        <div class="edhead">
+          <button class="edtype" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.9 8a5.2 5.2 0 1 0 1.5-3.7"/><path d="M2.5 2.8v2.6h2.6"/><path d="M8 5.2V8l2 1.2"/></svg><span>История</span></button>
+          <div class="edacts"><span class="muted" id="histCount"></span></div>
+          <button class="edcol" type="button" title="Свернуть область">▾</button>
         </div>
-        <div class="row" id="sphereRow">
-          <label for="radius">Радиус сферы, мм</label>
-          <input id="radius" type="range" min="2" max="40" step="1" value="10">
-          <span id="radiusVal" class="val">10</span>
+        <div class="edbody">
+          <div class="edhint">Нажмите на шаг, чтобы вернуть модель к этому состоянию. Откат сохраняет историю — его тоже можно отменить.</div>
+          <div id="histList" class="histlist"></div>
         </div>
-        <div id="selinfo">Ничего не выбрано — кликните по детали или выберите регион слева.</div>
-        <textarea id="text" placeholder="Что изменить? Например: «сделай зубы крупнее», «покрась рога в золото»…"></textarea>
-        <button id="send">Отправить агенту</button>
-        <div id="err"></div>
-      </div>
-      <div class="agentbar">
-        <label for="agentSel">Агент</label>
-        <select id="agentSel" title="Кто отвечает в чате: внешний агент (OpenCode / MCP через инбокс) или встроенный агент студии"></select>
-        <span class="muted" id="agentHint" style="font-size:11px"></span>
-      </div>
-      <div id="chat"><div class="empty" id="chatEmpty">Здесь появится переписка с агентом.<br>Он читает ваши комментарии через MCP-инструмент <b>ui_messages</b>.</div></div>
-      <div id="status"><span><i class="dot" id="statusDot"></i><span id="statusText">агент: ожидание</span></span></div>
-    </aside>
+      </section>
+    </div>
+    <div class="col" data-col="2">
+      <section class="ed" data-ed="comment">
+        <div class="edhead">
+          <button class="edtype" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13l.7-3.2L10.8 2.7a1.4 1.4 0 0 1 2 0l.5.5a1.4 1.4 0 0 1 0 2L6.2 12.3 3 13Z"/><path d="m9.8 3.7 2.5 2.5"/></svg><span>Комментарий</span></button>
+          <div class="edacts"></div>
+          <button class="edcol" type="button" title="Свернуть область">▾</button>
+        </div>
+        <div class="edbody">
+          <div class="edcontent">
+            <div class="row" style="margin-top:0">
+              <div class="seg floating" id="selModeSeg" style="flex:1;background:#111418">
+                <button data-mode="click" class="on" style="flex:1" title="Клик по детали — выбрать регион или сферу">Клик</button>
+                <button data-mode="brush" style="flex:1" title="Кисть — закрасьте место правки на модели">Кисть</button>
+              </div>
+            </div>
+            <div class="row" id="brushRow" style="display:none">
+              <label for="brushRadius">Кисть, мм</label>
+              <input id="brushRadius" type="range" min="1" max="30" step="1" value="6">
+              <span id="brushRadiusVal" class="val">6</span>
+              <button id="brushErase" class="ghost" title="Ластик: стирать выделение (или удерживайте Alt)">Ластик</button>
+              <button id="brushClear" class="ghost" title="Очистить выделение кистью">Очистить</button>
+            </div>
+            <div class="row" id="sphereRow">
+              <label for="radius">Радиус сферы, мм</label>
+              <input id="radius" type="range" min="2" max="40" step="1" value="10">
+              <span id="radiusVal" class="val">10</span>
+            </div>
+            <div id="selinfo">Ничего не выбрано — кликните по детали или выберите регион слева.</div>
+            <textarea id="text" placeholder="Что изменить? Например: «сделай зубы крупнее», «покрась рога в золото»…"></textarea>
+            <button id="send">Отправить агенту</button>
+            <div id="err"></div>
+          </div>
+        </div>
+      </section>
+      <section class="ed" data-ed="chat">
+        <div class="edhead">
+          <button class="edtype" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 3h7.6a1.7 1.7 0 0 1 1.7 1.7v4.6a1.7 1.7 0 0 1-1.7 1.7H7.4L4.5 13.4v-2.4h-.3a1.7 1.7 0 0 1-1.7-1.7V4.7A1.7 1.7 0 0 1 4.2 3Z"/></svg><span>Чат</span></button>
+          <div class="edacts"></div>
+          <button class="edcol" type="button" title="Свернуть область">▾</button>
+        </div>
+        <div class="edbody">
+          <div class="agentbar">
+            <label>Агент</label>
+            <button id="agentBtn" class="agentbtn" type="button" title="Выбрать агента"><span id="agentBtnLabel" class="alabel">внешний (OpenCode / MCP)</span><span class="acaret">▾</span></button>
+            <span id="agentAvail" class="avail" title="Доступность агента"><i></i><span id="agentAvailText">не проверен</span></span>
+          </div>
+          <div id="chat"><div class="empty" id="chatEmpty">Здесь появится переписка с агентом.<br>Он читает ваши комментарии через MCP-инструмент <b>ui_messages</b>.</div></div>
+          <div id="status"><span><i class="dot" id="statusDot"></i><span id="statusText">агент: ожидание</span></span></div>
+        </div>
+      </section>
+    </div>
   </div>
+</div>
+<div id="toast"></div>
+<div id="edMenu" class="popmenu" hidden></div>
+<div id="agentPop" class="agentpop" hidden>
+  <div class="asearch">
+    <input id="agentSearch" type="text" placeholder="Поиск: провайдер, модель…" spellcheck="false" autocomplete="off" aria-label="Поиск агента">
+    <button id="agentSearchClear" class="ghost" type="button" title="Очистить поиск">×</button>
+  </div>
+  <div class="ameta">
+    <span id="agentFound"></span>
+    <button id="agentRecheck" class="ghost" type="button" title="Перепроверить доступность видимых агентов">Проверить</button>
+  </div>
+  <div id="agentList" class="agentlist" role="listbox" aria-label="Агенты"></div>
 </div>
 <script type="module">
 import * as THREE from 'three';
@@ -371,8 +509,10 @@ const state = {
   brushMask: null, brushCount: 0, brushDirty: false, vgrid: null, brushPoints: [],
   // photo references, undo history, chat agent
   refs: [], texRefId: null, refsKey: '',
-  history: null, histOpen: false,
-  agents: null, agentId: 'external', agentSig: '',
+  history: null, histOpen: true,
+  agents: null, agentId: 'external', agentSig: '', agentOpen: false, agentQuery: '', agentHi: 0, agentRows: [], agentTried: {},
+  // Blender-like area layout: editor DOM elements, saved layout, open popups
+  edEls: {}, layout: null, edMenuFor: null, maxEd: null,
 };
 
 // ---------- three.js scene ----------
@@ -474,6 +614,8 @@ function resize() {
   camera.updateProjectionMatrix();
 }
 window.addEventListener('resize', resize);
+// The viewport area is resized by splitters/maximize, not only by the window.
+new ResizeObserver(() => resize()).observe(viewEl);
 
 function frameDir(dir, zoom = 1.0) {
   if (!state.lastBounds) return;
@@ -1696,6 +1838,8 @@ function renderHistory() {
   $('redoBtn').disabled = !h.can_redo || histBusy;
   $('undoBtn').title = h.can_undo ? 'Отменить последний шаг (Ctrl+Z)' : 'Отменять нечего (Ctrl+Z)';
   $('redoBtn').title = h.can_redo ? 'Вернуть отменённый шаг (Ctrl+Y)' : 'Возвращать нечего (Ctrl+Y)';
+  const cnt = $('histCount');
+  if (cnt) cnt.textContent = `${h.entries.length} ${plural(h.entries.length, ['шаг', 'шага', 'шагов'])}`;
   if (!state.histOpen) return;
   const list = $('histList');
   list.innerHTML = '';
@@ -1776,15 +1920,11 @@ function historyStep(delta) {
 $('undoBtn').addEventListener('click', () => historyStep(-1));
 $('redoBtn').addEventListener('click', () => historyStep(1));
 $('histBtn').addEventListener('click', async () => {
-  state.histOpen = !state.histOpen;
-  $('histPanel').style.display = state.histOpen ? '' : 'none';
-  $('histBtn').classList.toggle('on', state.histOpen);
-  if (state.histOpen) { await refreshHistory(); renderHistory(); }
-});
-$('histClose').addEventListener('click', () => {
-  state.histOpen = false;
-  $('histPanel').style.display = 'none';
-  $('histBtn').classList.remove('on');
+  const a = areaOf('history');
+  if (!a) return;
+  const expand = !!a.ent.c;
+  setAreaCollapsed('history', !expand);
+  if (expand) { renderHistory(); await refreshHistory(); renderHistory(); }
 });
 window.addEventListener('keydown', (e) => {
   const t = e.target;
@@ -1795,68 +1935,300 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); historyStep(1); }
 });
 
-// ---------- chat agent picker ----------
+// ---------- chat agent picker: search + availability ----------
 let agentSwitching = false;
+const AGENT_STALE_MS = 180000;
+let agentProbeTimer = 0;
+
+function plural(n, forms) {
+  const n10 = n % 10, n100 = n % 100;
+  if (n10 === 1 && n100 !== 11) return forms[0];
+  if (n10 >= 2 && n10 <= 4 && (n100 < 10 || n100 >= 20)) return forms[1];
+  return forms[2];
+}
+function agentHealth(id) {
+  const a = state.agents;
+  return (a && a.health && a.health[id]) || null;
+}
 async function refreshAgents() {
   try {
     const r = await (await fetch('/api/agents', { cache: 'no-store' })).json();
     if (!r.ok) return;
     state.agents = r;
     state.agentId = r.current || 'external';
-    renderAgents();
+    renderAgentButton();
+    if (state.agentOpen) renderAgentList();
     updateStatus();
   } catch (e) { /* server restarted; next tick */ }
 }
-function renderAgents() {
-  const sel = $('agentSel'), a = state.agents;
-  if (!a) return;
-  sel.innerHTML = '';
-  const ext = document.createElement('option');
-  ext.value = 'external';
-  ext.textContent = 'Внешний агент (OpenCode / MCP)';
-  sel.appendChild(ext);
-  const groups = new Map();
-  for (const ag of a.agents || []) {
-    const gk = (ag.source === 'opencode' ? 'oc|' : 'cu|') + (ag.provider || 'другие');
-    let og = groups.get(gk);
-    if (!og) {
-      og = document.createElement('optgroup');
-      og.label = ag.source === 'opencode' ? `${ag.provider} (OpenCode)` : (ag.provider || 'Свои агенты');
-      groups.set(gk, og);
-      sel.appendChild(og);
-    }
-    const o = document.createElement('option');
-    o.value = ag.id;
-    o.textContent = ag.source === 'custom' ? ag.label : (ag.model || ag.label);
-    o.title = ag.label || ag.id;
-    og.appendChild(o);
-  }
-  sel.value = a.current || 'external';
-  if (sel.value !== (a.current || 'external')) sel.value = 'external';
-  const hint = $('agentHint');
-  if (!a.builtin_available) {
-    hint.textContent = 'встроенные — в окне студии';
-    hint.title = 'Встроенные агенты работают в окне ai-sculpt-gui; здесь доступен только внешний агент через инбокс';
+function renderAgentButton() {
+  const a = state.agents; if (!a) return;
+  const label = a.selected_label || 'внешний (OpenCode / MCP)';
+  $('agentBtnLabel').textContent = label;
+  $('agentBtn').title = label + ' — нажмите, чтобы найти и выбрать другого агента';
+  renderAgentAvail();
+}
+function renderAgentAvail() {
+  const a = state.agents; if (!a) return;
+  const id = a.current || 'external';
+  const h = agentHealth(id);
+  const el = $('agentAvail'), txt = $('agentAvailText');
+  el.classList.remove('ok', 'bad', 'chk');
+  if (!h || h.status === 'unknown') {
+    txt.textContent = 'не проверен';
+    el.title = 'Доступность агента ещё не проверена';
+  } else if (h.status === 'checking') {
+    el.classList.add('chk'); txt.textContent = 'проверка…';
+    el.title = 'Проверяю доступность агента…';
+  } else if (h.status === 'available') {
+    el.classList.add('ok'); txt.textContent = 'доступен';
+    el.title = 'Агент доступен' + (h.detail ? ': ' + h.detail : '') + (h.checked_ms ? ' · проверено ' + fmtTime(h.checked_ms) : '');
   } else {
-    hint.textContent = `${(a.agents || []).length} встроен.`;
-    hint.title = 'Встроенные агенты: <out>/agents.json и провайдеры из opencode.json';
+    el.classList.add('bad'); txt.textContent = 'недоступен';
+    el.title = 'Агент недоступен' + (h.detail ? ': ' + h.detail : '');
   }
 }
-$('agentSel').addEventListener('change', async () => {
-  const id = $('agentSel').value;
+function agentTokens() {
+  return state.agentQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+}
+function filteredAgents() {
+  const a = state.agents; if (!a) return [];
+  const toks = agentTokens();
+  return (a.agents || []).filter((ag) => {
+    if (!toks.length) return true;
+    const hay = `${ag.label || ''} ${ag.model || ''} ${ag.provider || ''} ${ag.id || ''}`.toLowerCase();
+    return toks.every((t) => hay.includes(t));
+  });
+}
+function markMatch(text, toks) {
+  const s = String(text ?? '');
+  if (!toks.length) return document.createTextNode(s);
+  const low = s.toLowerCase();
+  const on = new Array(s.length).fill(false);
+  for (const t of toks) {
+    let from = 0;
+    for (;;) {
+      const i = low.indexOf(t, from);
+      if (i < 0) break;
+      for (let k = i; k < i + t.length && k < s.length; k++) on[k] = true;
+      from = i + Math.max(1, t.length);
+    }
+  }
+  const frag = document.createDocumentFragment();
+  let i = 0;
+  while (i < s.length) {
+    let j = i;
+    while (j < s.length && on[j] === on[i]) j++;
+    const part = s.slice(i, j);
+    if (on[i]) {
+      const m = document.createElement('mark'); m.textContent = part; frag.appendChild(m);
+    } else frag.appendChild(document.createTextNode(part));
+    i = j;
+  }
+  return frag;
+}
+function agentDot(h) {
+  const d = document.createElement('i');
+  const st = !h ? 'unk' : (h.status || 'unk');
+  d.className = 'adot ' + (st === 'available' ? 'ok' : st === 'unavailable' ? 'bad' : st === 'checking' ? 'chk' : 'unk');
+  d.title = !h || st === 'unknown' ? 'не проверен'
+    : st === 'checking' ? 'проверка…'
+    : (st === 'available' ? 'доступен' : 'недоступен') + (h.detail ? ': ' + h.detail : '');
+  return d;
+}
+function renderAgentList() {
+  const a = state.agents; if (!a) return;
+  const list = $('agentList');
+  const toks = agentTokens();
+  const items = filteredAgents();
+  const cur = a.current || 'external';
+  const hsig = Object.entries(a.health || {}).map(([k, v]) => k === 'external'
+    ? `external:${v.status}:${(v.workers || []).join(',')}`
+    : `${k}:${v.status}:${v.detail || ''}:${v.checked_ms || 0}`).join(';');
+  const sig = [state.agentQuery, cur, a.builtin_available, (a.agents || []).length, hsig].join('|');
+  if (sig === state.agentSig) return;
+  state.agentSig = sig;
+  const prevScroll = list.scrollTop;
+  list.innerHTML = '';
+  state.agentRows = [];
+  const addRow = (ag, opts) => {
+    const row = document.createElement('div');
+    row.className = 'aitem' + (ag.id === cur ? ' cur' : '');
+    row.dataset.id = ag.id;
+    row.setAttribute('role', 'option');
+    row.appendChild(agentDot(agentHealth(ag.id)));
+    const name = document.createElement('span'); name.className = 'aname';
+    if (opts.external) name.textContent = 'Внешний агент (OpenCode / MCP)';
+    else name.appendChild(markMatch(opts.name, toks));
+    row.appendChild(name);
+    if (opts.sub) { const s = document.createElement('span'); s.className = 'asub'; s.textContent = opts.sub; row.appendChild(s); }
+    if (ag.id === cur) { const c = document.createElement('span'); c.className = 'acur'; c.textContent = '✓'; row.appendChild(c); }
+    const idx = state.agentRows.length;
+    state.agentRows.push(ag.id);
+    row.addEventListener('click', () => chooseAgent(ag.id));
+    row.addEventListener('pointermove', () => { if (state.agentHi !== idx) { state.agentHi = idx; paintAgentHi(false); } });
+    list.appendChild(row);
+  };
+  const extHay = 'внешний внеш агент opencode mcp инбокс external inbox';
+  const showExternal = !toks.length || toks.every((t) => extHay.includes(t));
+  if (showExternal) addRow({ id: 'external' }, { external: true, sub: 'инбокс' });
+  let lastGroup = null;
+  for (const ag of items) {
+    const gk = ag.source === 'opencode' ? 'oc|' + (ag.provider || '') : 'cu';
+    if (gk !== lastGroup) {
+      lastGroup = gk;
+      const g = document.createElement('div'); g.className = 'agroup';
+      const label = document.createElement('span');
+      label.textContent = ag.source === 'opencode' ? `${ag.provider} (OpenCode)` : 'Свои агенты';
+      const cnt = document.createElement('span'); cnt.className = 'acount';
+      const n = items.filter((x) => (x.source === 'opencode' ? 'oc|' + (x.provider || '') : 'cu') === gk).length;
+      cnt.textContent = String(n);
+      g.append(label, cnt);
+      list.appendChild(g);
+    }
+    addRow(ag, { name: ag.source === 'custom' ? ag.label : ag.model, sub: ag.source === 'custom' ? ag.model : '' });
+  }
+  if (!items.length && toks.length && !showExternal) {
+    const empty = document.createElement('div'); empty.className = 'muted aempty';
+    empty.textContent = 'Ничего не найдено — попробуйте другой запрос';
+    list.appendChild(empty);
+  }
+  state.agentHi = Math.max(0, Math.min(state.agentHi, Math.max(0, state.agentRows.length - 1)));
+  paintAgentHi(false);
+  let avail = 0;
+  for (const ag of items) { const h = agentHealth(ag.id); if (h && h.status === 'available') avail++; }
+  const total = (a.agents || []).length;
+  $('agentFound').textContent = (toks.length ? `Найдено: ${items.length} из ${total}` : `Всего: ${total}`) + (avail ? ` · доступно ${avail}` : '');
+  list.scrollTop = prevScroll;
+}
+function paintAgentHi(scroll = true) {
+  const rows = [...document.querySelectorAll('#agentList .aitem')];
+  rows.forEach((r, i) => r.classList.toggle('hi', i === state.agentHi));
+  if (scroll) { const row = rows[state.agentHi]; if (row) row.scrollIntoView({ block: 'nearest' }); }
+}
+function visibleAgentIds() {
+  const list = $('agentList');
+  const lr = list.getBoundingClientRect();
+  const out = [];
+  for (const row of list.querySelectorAll('.aitem')) {
+    const r = row.getBoundingClientRect();
+    if (r.bottom < lr.top - 120 || r.top > lr.bottom + 120) continue;
+    out.push(row.dataset.id);
+  }
+  return out;
+}
+async function probeIds(ids, force) {
+  if (!ids || !ids.length) return;
+  try {
+    const r = await api('/api/agents/probe', { ids, force: !!force });
+    if (r && r.ok) {
+      state.agents = r; state.agentId = r.current;
+      renderAgentButton();
+      if (state.agentOpen) renderAgentList();
+    }
+  } catch (e) { /* next tick */ }
+}
+async function probeVisible(force = false) {
+  const a = state.agents; if (!a || !state.agentOpen) return;
+  const now = Date.now();
+  const ids = [];
+  for (const id of visibleAgentIds()) {
+    if (ids.length >= 12) break;
+    if (id === 'external') continue;
+    const h = agentHealth(id);
+    if (h && h.status === 'checking') continue;
+    if (!force && h && h.checked_ms && now - h.checked_ms < AGENT_STALE_MS) continue;
+    if (!force && state.agentTried[id] && now - state.agentTried[id] < 8000) continue;
+    ids.push(id);
+  }
+  if (!ids.length) return;
+  for (const id of ids) state.agentTried[id] = now;
+  await probeIds(ids, force);
+}
+function scheduleProbeVisible(force = false) {
+  clearTimeout(agentProbeTimer);
+  agentProbeTimer = setTimeout(() => { if (state.agentOpen) probeVisible(force); }, 320);
+}
+function positionAgentPop() {
+  const btn = $('agentBtn'), pop = $('agentPop');
+  const r = btn.getBoundingClientRect();
+  const w = Math.min(Math.max(370, r.width), window.innerWidth - 16);
+  pop.style.width = w + 'px';
+  pop.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left - (w - r.width) / 2)) + 'px';
+  const below = window.innerHeight - r.bottom - 8, above = r.top - 8;
+  if (below >= 260 || below >= above) {
+    pop.style.top = (r.bottom + 4) + 'px'; pop.style.bottom = '';
+    pop.style.maxHeight = Math.max(160, Math.min(480, below - 4)) + 'px';
+  } else {
+    pop.style.top = ''; pop.style.bottom = (window.innerHeight - r.top + 4) + 'px';
+    pop.style.maxHeight = Math.max(160, Math.min(480, above - 4)) + 'px';
+  }
+}
+function openAgentPick() {
+  const a = state.agents; if (!a) return;
+  state.agentOpen = true; state.agentQuery = ''; state.agentHi = 0; state.agentSig = '';
+  $('agentSearch').value = '';
+  $('agentBtn').classList.add('open');
+  const pop = $('agentPop'); pop.hidden = false;
+  renderAgentList();
+  positionAgentPop();
+  $('agentList').scrollTop = 0;
+  $('agentSearch').focus();
+  const cur = a.current || 'external';
+  if (cur !== 'external') {
+    const h = agentHealth(cur);
+    if (!h || !h.checked_ms) probeIds([cur], false);
+  }
+  probeVisible();
+}
+function closeAgentPick() {
+  if (!state.agentOpen) return;
+  state.agentOpen = false;
+  $('agentPop').hidden = true;
+  $('agentBtn').classList.remove('open');
+}
+async function chooseAgent(id) {
+  if (agentSwitching) return;
+  closeAgentPick();
+  if (id === (state.agents && state.agents.current)) return;
   agentSwitching = true;
   try {
     const r = await api('/api/agent', { id });
     if (!r.ok) { toast('Не удалось сменить агента: ' + (r.error || '?'), true); await refreshAgents(); return; }
-    state.agents = r;
-    state.agentId = r.current;
-    renderAgents();
+    state.agents = r; state.agentId = r.current; state.agentSig = '';
+    renderAgentButton();
     toast('Агент: ' + (r.selected_label || id));
     await refreshMeta();
+    if (id !== 'external') probeIds([id], true);
   } finally {
     agentSwitching = false;
   }
+}
+$('agentBtn').addEventListener('click', () => { if (state.agentOpen) closeAgentPick(); else openAgentPick(); });
+$('agentSearch').addEventListener('input', () => {
+  state.agentQuery = $('agentSearch').value;
+  state.agentHi = 0;
+  renderAgentList();
+  $('agentList').scrollTop = 0;
+  scheduleProbeVisible();
 });
+$('agentSearch').addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown') { e.preventDefault(); state.agentHi = Math.min(Math.max(0, state.agentRows.length - 1), state.agentHi + 1); paintAgentHi(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); state.agentHi = Math.max(0, state.agentHi - 1); paintAgentHi(); }
+  else if (e.key === 'Enter') { e.preventDefault(); const id = state.agentRows[state.agentHi]; if (id) chooseAgent(id); }
+  else if (e.key === 'Escape') { e.preventDefault(); closeAgentPick(); }
+});
+$('agentSearchClear').addEventListener('click', () => {
+  $('agentSearch').value = ''; state.agentQuery = ''; state.agentHi = 0;
+  renderAgentList(); $('agentList').scrollTop = 0; $('agentSearch').focus(); scheduleProbeVisible();
+});
+$('agentRecheck').addEventListener('click', () => {
+  const ids = state.agentOpen ? visibleAgentIds().filter((x) => x !== 'external').slice(0, 12) : [];
+  for (const k of Object.keys(state.agentTried)) delete state.agentTried[k];
+  if (ids.length) { state.agentSig = ''; probeIds(ids, true); }
+  refreshAgents();
+});
+$('agentList').addEventListener('scroll', () => scheduleProbeVisible(), { passive: true });
 
 // ---------- chat ----------
 function fmtTime(ms) {
@@ -1942,8 +2314,268 @@ $('text').addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') $('send').click();
 });
 
+// ---------- Blender-like area layout: splitters, collapse, maximize, editor swap ----------
+const LAYOUT_KEY = 'ai-sculpt.layout.v2';
+const EDITOR_IDS = ['models', 'refs', 'regions', 'viewport', 'history', 'comment', 'chat'];
+const mouseXY = { x: 0, y: 0 };
+window.addEventListener('pointermove', (e) => { mouseXY.x = e.clientX; mouseXY.y = e.clientY; }, { passive: true });
+
+function defaultLayout() {
+  return { cols: [
+    { w: 292, eds: [{ id: 'models', h: 29 }, { id: 'refs', h: 15 }, { id: 'regions', h: 56 }] },
+    { w: 0, eds: [{ id: 'viewport', h: 72 }, { id: 'history', h: 28 }] },
+    { w: 354, eds: [{ id: 'comment', h: 27 }, { id: 'chat', h: 73 }] },
+  ] };
+}
+function validLayout(L) {
+  if (!L || !Array.isArray(L.cols) || L.cols.length !== 3) return false;
+  const seen = new Set();
+  for (const [ci, col] of L.cols.entries()) {
+    if (!col || !Array.isArray(col.eds) || !col.eds.length) return false;
+    if (typeof col.w !== 'number' || !isFinite(col.w) || col.w < 0) return false;
+    if ((ci === 1 && col.w !== 0) || (ci !== 1 && (col.w < 120 || col.w > 900))) return false;
+    for (const e of col.eds) {
+      if (!e || !EDITOR_IDS.includes(e.id) || seen.has(e.id)) return false;
+      if (typeof e.h !== 'number' || !isFinite(e.h) || e.h <= 0 || e.h > 10000) return false;
+      e.c = !!e.c;
+      seen.add(e.id);
+    }
+  }
+  return seen.size === EDITOR_IDS.length;
+}
+function loadLayout() {
+  try {
+    const L = JSON.parse(localStorage.getItem(LAYOUT_KEY) || 'null');
+    if (validLayout(L)) return L;
+  } catch (e) { /* ignore broken storage */ }
+  return defaultLayout();
+}
+function saveLayout() {
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(state.layout)); } catch (e) { /* ignore */ }
+}
+function areaOf(id) {
+  for (const [ci, col] of state.layout.cols.entries()) {
+    const ai = col.eds.findIndex((e) => e.id === id);
+    if (ai >= 0) return { ci, ai, col, ent: col.eds[ai] };
+  }
+  return null;
+}
+function editorTitle(id) {
+  const s = state.edEls[id] && state.edEls[id].querySelector('.edtype span');
+  return s ? s.textContent : id;
+}
+function renderLayout() {
+  const main = $('main');
+  main.innerHTML = '';
+  state.layout.cols.forEach((col, ci) => {
+    const colEl = document.createElement('div');
+    colEl.className = 'col' + (col.w ? '' : ' center');
+    if (col.w) colEl.style.width = col.w + 'px';
+    col.eds.forEach((ent, ai) => {
+      if (ai > 0) {
+        const hs = document.createElement('div');
+        hs.className = 'hsplit';
+        hs.title = 'Потяните — изменить высоту · двойной клик — свернуть/развернуть область';
+        hs.addEventListener('pointerdown', (e) => startHDrag(e, ci, ai - 1));
+        hs.addEventListener('dblclick', () => dblclickSplit(ci, ai - 1));
+        colEl.appendChild(hs);
+      }
+      const el = state.edEls[ent.id];
+      el.style.flexGrow = String(ent.h);
+      el.classList.toggle('collapsed', !!ent.c);
+      const btn = el.querySelector('.edcol');
+      if (btn) { btn.textContent = ent.c ? '▸' : '▾'; btn.title = ent.c ? 'Развернуть область' : 'Свернуть область'; }
+      colEl.appendChild(el);
+    });
+    main.appendChild(colEl);
+    if (ci < state.layout.cols.length - 1) {
+      const vs = document.createElement('div');
+      vs.className = 'vsplit';
+      vs.title = 'Потяните — изменить ширину';
+      vs.addEventListener('pointerdown', (e) => startVDrag(e, ci));
+      main.appendChild(vs);
+    }
+  });
+  syncHistoryArea();
+  requestAnimationFrame(() => resize());
+}
+function initLayout() {
+  document.querySelectorAll('#main .ed').forEach((el) => {
+    const id = el.dataset.ed;
+    state.edEls[id] = el;
+    const typeBtn = el.querySelector('.edtype');
+    if (typeBtn) {
+      typeBtn.title = 'Сменить редактор области';
+      typeBtn.addEventListener('click', (e) => { e.stopPropagation(); if (state.edMenuFor === id) closeEdMenu(); else openEdMenu(typeBtn, id); });
+    }
+    const colBtn = el.querySelector('.edcol');
+    if (colBtn) colBtn.addEventListener('click', (e) => { e.stopPropagation(); const a = areaOf(id); if (a) setAreaCollapsed(id, !a.ent.c); });
+    const head = el.querySelector('.edhead');
+    head.addEventListener('click', (e) => {
+      if (e.target.closest('button,select,input')) return;
+      if (el.classList.contains('collapsed')) setAreaCollapsed(id, false);
+    });
+    head.addEventListener('dblclick', (e) => {
+      if (e.target.closest('button,select,input')) return;
+      toggleMaximize(id);
+    });
+  });
+  state.layout = loadLayout();
+  renderLayout();
+}
+function syncHistoryArea() {
+  const a = areaOf('history');
+  state.histOpen = !!(a && !a.ent.c);
+  $('histBtn').classList.toggle('on', state.histOpen);
+  if (state.histOpen) renderHistory();
+}
+function setAreaCollapsed(id, collapsed) {
+  const a = areaOf(id); if (!a) return;
+  a.ent.c = collapsed;
+  const el = state.edEls[id];
+  el.classList.toggle('collapsed', collapsed);
+  const btn = el.querySelector('.edcol');
+  if (btn) { btn.textContent = collapsed ? '▸' : '▾'; btn.title = collapsed ? 'Развернуть область' : 'Свернуть область'; }
+  saveLayout();
+  if (id === 'history') syncHistoryArea();
+  requestAnimationFrame(() => resize());
+}
+function dblclickSplit(ci, after) {
+  const col = state.layout.cols[ci];
+  const b = col.eds[after + 1];
+  if (!b) return;
+  if (!b.c) {
+    if (col.eds.some((e) => e.id !== b.id && !e.c)) setAreaCollapsed(b.id, true);
+  } else setAreaCollapsed(b.id, false);
+}
+function startVDrag(e, ci) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  const L = state.layout, cols = [...$('main').querySelectorAll('.col')];
+  const fixedIdx = ci === 0 ? 0 : 2;
+  const startW = L.cols[fixedIdx].w, startX = e.clientX;
+  const mainW = $('main').clientWidth;
+  const otherFixed = L.cols.reduce((s, c, i) => s + (i !== fixedIdx && c.w ? c.w : 0), 0);
+  const maxW = Math.max(180, mainW - otherFixed - 270 - 10);
+  const el = e.currentTarget; el.classList.add('drag');
+  document.body.classList.add('dragging-v');
+  let cur = startW;
+  const move = (ev) => {
+    const dx = ev.clientX - startX;
+    const w = Math.round(Math.max(170, Math.min(maxW, fixedIdx === 0 ? startW + dx : startW - dx)));
+    cur = w; L.cols[fixedIdx].w = w; cols[fixedIdx].style.width = w + 'px'; resize();
+  };
+  const up = () => {
+    el.classList.remove('drag'); document.body.classList.remove('dragging-v');
+    window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
+    if (cur !== startW) saveLayout();
+    resize();
+  };
+  window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+}
+function startHDrag(e, ci, after) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  const col = state.layout.cols[ci];
+  const a = col.eds[after], b = col.eds[after + 1];
+  if (!a || !b || a.c || b.c) return;
+  const aEl = state.edEls[a.id], bEl = state.edEls[b.id];
+  const aH = aEl.getBoundingClientRect().height, bH = bEl.getBoundingClientRect().height;
+  const total = aH + bH, sumH = a.h + b.h, startY = e.clientY;
+  const minPx = 29 + 24;
+  if (total < minPx * 2) return;
+  const el = e.currentTarget; el.classList.add('drag');
+  document.body.classList.add('dragging-h');
+  const orig = a.h;
+  const move = (ev) => {
+    const dy = ev.clientY - startY;
+    const na = Math.max(minPx, Math.min(total - minPx, aH + dy));
+    a.h = Math.max(0.1, (na / total) * sumH); b.h = Math.max(0.1, sumH - a.h);
+    aEl.style.flexGrow = String(a.h); bEl.style.flexGrow = String(b.h);
+    resize();
+  };
+  const up = () => {
+    el.classList.remove('drag'); document.body.classList.remove('dragging-h');
+    window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
+    if (a.h !== orig) { saveLayout(); resize(); }
+  };
+  window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+}
+function openEdMenu(btn, id) {
+  const menu = $('edMenu');
+  state.edMenuFor = id;
+  menu.innerHTML = '';
+  for (const eid of EDITOR_IDS) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'pitem' + (eid === id ? ' cur' : '');
+    const src = state.edEls[eid].querySelector('.edtype');
+    item.innerHTML = src ? src.innerHTML : `<span>${eid}</span>`;
+    if (eid === id) { const c = document.createElement('span'); c.className = 'pcheck'; c.textContent = '✓'; item.appendChild(c); }
+    item.addEventListener('click', () => { closeEdMenu(); if (eid !== id) swapEditors(id, eid); });
+    menu.appendChild(item);
+  }
+  const sep = document.createElement('div'); sep.className = 'psep'; menu.appendChild(sep);
+  const a = areaOf(id);
+  const mk = (label, fn) => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'pitem plain'; b.textContent = label;
+    b.addEventListener('click', () => { closeEdMenu(); fn(); });
+    menu.appendChild(b);
+  };
+  mk(a && a.ent.c ? 'Развернуть область' : 'Свернуть область', () => setAreaCollapsed(id, !(a && a.ent.c)));
+  mk('Развернуть на весь экран (Ctrl+Space)', () => toggleMaximize(id));
+  const sep2 = document.createElement('div'); sep2.className = 'psep'; menu.appendChild(sep2);
+  mk('Сбросить раскладку', resetLayout);
+  menu.hidden = false;
+  const r = btn.getBoundingClientRect(), mw = menu.offsetWidth, mh = menu.offsetHeight;
+  menu.style.left = Math.max(6, Math.min(window.innerWidth - mw - 6, r.left)) + 'px';
+  menu.style.top = Math.max(6, Math.min(window.innerHeight - mh - 6, r.bottom + 4)) + 'px';
+}
+function closeEdMenu() {
+  const m = $('edMenu'); m.hidden = true; m.innerHTML = ''; state.edMenuFor = null;
+}
+function swapEditors(a, b) {
+  const A = areaOf(a), B = areaOf(b);
+  if (!A || !B || a === b) return;
+  A.ent.id = b; B.ent.id = a;
+  saveLayout(); renderLayout();
+  toast(`Области: «${editorTitle(a)}» ↔ «${editorTitle(b)}»`);
+}
+function resetLayout() {
+  if (state.maxEd) { state.edEls[state.maxEd].classList.remove('max'); state.maxEd = null; }
+  state.layout = defaultLayout();
+  saveLayout(); renderLayout();
+  toast('Раскладка сброшена');
+}
+function toggleMaximize(id) {
+  if (state.maxEd === id) { state.edEls[id].classList.remove('max'); state.maxEd = null; resize(); return; }
+  if (state.maxEd) state.edEls[state.maxEd].classList.remove('max');
+  state.maxEd = id; state.edEls[id].classList.add('max'); resize();
+}
+document.addEventListener('pointerdown', (e) => {
+  if (state.edMenuFor && !e.target.closest('#edMenu') && !e.target.closest('.edtype')) closeEdMenu();
+  if (state.agentOpen && !e.target.closest('#agentPop') && !e.target.closest('#agentBtn')) closeAgentPick();
+}, true);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (state.edMenuFor) { closeEdMenu(); return; }
+    if (state.agentOpen) { closeAgentPick(); return; }
+    if (state.maxEd) { toggleMaximize(state.maxEd); return; }
+  }
+  if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
+    const t = e.target;
+    if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.tagName === 'SELECT')) return;
+    const hovered = document.elementFromPoint(mouseXY.x, mouseXY.y);
+    const area = hovered && hovered.closest ? hovered.closest('.ed') : null;
+    const id = state.maxEd || (area && area.dataset.ed);
+    if (id) { e.preventDefault(); toggleMaximize(id); }
+  }
+});
+window.addEventListener('resize', () => { if (state.agentOpen) positionAgentPop(); });
+
 // ---------- boot ----------
 (async function boot() {
+  initLayout();
   resize();
   animate();
   window.__uiState = state; // diagnostics
@@ -1960,6 +2592,21 @@ $('text').addEventListener('keydown', (e) => {
   setInterval(refreshMeta, 1500);
   setInterval(pollMessages, 1200);
   setInterval(refreshModels, 12000);
+  // While probes are running (or the picker is open) refresh health and probe
+  // the agents that are actually visible in the list.
+  setInterval(async () => {
+    if (!state.agents) return;
+    const h = state.agents.health || {};
+    const checking = Object.values(h).some((x) => x && x.status === 'checking');
+    if (!checking && !state.agentOpen) return;
+    await refreshAgents();
+    if (state.agentOpen) probeVisible();
+  }, 900);
+  // Probe the built-in agent selected at startup (external uses the live worker heartbeat).
+  if (state.agents && state.agents.current && state.agents.current !== 'external') {
+    const h = agentHealth(state.agents.current);
+    if (!h || !h.checked_ms) probeIds([state.agents.current], false);
+  }
 })();
 </script>
 </body>

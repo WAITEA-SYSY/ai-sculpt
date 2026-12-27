@@ -22,13 +22,21 @@
 //! profile id). HTTP requests are made with the system `curl` binary (config
 //! and body passed through stdin / a temp file, so the API key never appears
 //! on the command line), which keeps the crate free of TLS dependencies.
+//!
+//! Availability: `POST /api/agents/probe` checks profiles in background
+//! threads (`GET {base_url}/models`, then a minimal `/chat/completions` ping
+//! so quota and model errors show up too) and caches the result in
+//! [`HealthCache`]. The external agent is considered available while at least
+//! one pooled MCP worker is alive: workers refresh `<out>/ui_workers/<pid>.json`
+//! every few seconds via [`start_worker_heartbeat`].
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sculpt_ops::{dispatch, list_tools, ui};
 use serde_json::{Value, json};
@@ -73,6 +81,38 @@ pub(crate) struct AgentCache {
     pub(crate) loaded: bool,
     pub(crate) profiles: Vec<AgentProfile>,
 }
+
+/// Result of the last availability probe of one profile.
+#[derive(Clone, Debug)]
+pub struct HealthEntry {
+    /// `available` or `unavailable`.
+    pub status: String,
+    /// Short human-readable reason (error text, latency note).
+    pub detail: String,
+    /// How long the probe took, ms.
+    pub latency_ms: u64,
+    /// Wall-clock ms when the probe finished.
+    pub checked_ms: u64,
+}
+
+/// Shared availability state of the UI server: cached probe results and the
+/// ids currently being probed (background threads update it).
+#[derive(Default)]
+pub(crate) struct HealthCache {
+    pub(crate) entries: HashMap<String, HealthEntry>,
+    pub(crate) checking: HashSet<String>,
+}
+
+/// Probes are reused for this long unless forced.
+const HEALTH_TTL_MS: u64 = 180_000;
+/// At most this many ids are probed per `POST /api/agents/probe` call.
+const PROBE_BATCH_MAX: usize = 24;
+/// Parallel probes inside one batch.
+const PROBE_CONCURRENCY: usize = 3;
+/// A worker heartbeat file is trusted for this long.
+const WORKER_FRESH_MS: u64 = 10_000;
+/// Heartbeat refresh period of a pooled MCP worker.
+const WORKER_BEAT_MS: u64 = 3_000;
 
 // ---------------------------------------------------------------------------
 // Profiles and the saved choice
@@ -370,7 +410,8 @@ pub(crate) fn meta_json(state: &UiState) -> Value {
     })
 }
 
-/// `GET /api/agents`: selectable agents (no keys) and the current choice.
+/// `GET /api/agents`: selectable agents (no keys), the current choice and the
+/// cached availability of every known agent (`health` / `current_health`).
 pub(crate) fn agents_json(state: &UiState) -> Value {
     let profiles = refresh_profiles(state);
     let available = state.builtin_agent.load(Ordering::Relaxed);
@@ -387,6 +428,11 @@ pub(crate) fn agents_json(state: &UiState) -> Value {
             })
         })
         .collect();
+    let health = health_snapshot(state);
+    let current_health = health
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| json!({"status": "unknown"}));
     json!({
         "ok": true,
         "builtin_available": available,
@@ -394,6 +440,8 @@ pub(crate) fn agents_json(state: &UiState) -> Value {
         "current": id,
         "selected_label": profile.map(|p| p.label).unwrap_or_else(|| EXTERNAL_LABEL.to_string()),
         "agents": items,
+        "health": health,
+        "current_health": current_health,
     })
 }
 
@@ -411,6 +459,285 @@ pub(crate) fn select_agent(state: &UiState, id: &str) -> Result<Value, String> {
     }
     save_agent_choice(&state.out_dir, id)?;
     Ok(agents_json(state))
+}
+
+// ---------------------------------------------------------------------------
+// Availability: probes of built-in profiles and the external worker heartbeat
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn health_entry_json(e: &HealthEntry) -> Value {
+    json!({
+        "status": e.status,
+        "detail": e.detail,
+        "latency_ms": e.latency_ms,
+        "checked_ms": e.checked_ms,
+    })
+}
+
+/// Every known availability: `external` (live worker heartbeat) plus cached
+/// and in-flight probe results of built-in profiles.
+fn health_snapshot(state: &UiState) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(EXTERNAL.to_string(), external_health(&state.out_dir));
+    let h = state.agent_health.lock().unwrap_or_else(|p| p.into_inner());
+    for (id, e) in &h.entries {
+        map.insert(id.clone(), health_entry_json(e));
+    }
+    for id in &h.checking {
+        map.insert(id.clone(), json!({"status": "checking"}));
+    }
+    Value::Object(map)
+}
+
+/// Starts background probes for the given profile ids (unknown ids and
+/// `external` are ignored). Results newer than the TTL are reused unless
+/// `force` is set; an id that is already being probed is not queued twice.
+/// Returns the `GET /api/agents` snapshot immediately, so new probes show up
+/// as `checking` and finished ones replace them in `health`.
+pub(crate) fn probe_agents(state: &UiState, ids: &[String], force: bool) -> Value {
+    let profiles = agent_profiles(state);
+    let now = now_ms();
+    let mut to_probe: Vec<AgentProfile> = Vec::new();
+    {
+        let mut h = state.agent_health.lock().unwrap_or_else(|p| p.into_inner());
+        for id in ids.iter().take(PROBE_BATCH_MAX) {
+            if id == EXTERNAL || to_probe.iter().any(|p| &p.id == id) {
+                continue;
+            }
+            let Some(p) = profiles.iter().find(|p| &p.id == id) else {
+                continue;
+            };
+            if h.checking.contains(id) {
+                continue;
+            }
+            if !force
+                && let Some(e) = h.entries.get(id)
+                && now.saturating_sub(e.checked_ms) < HEALTH_TTL_MS
+            {
+                continue;
+            }
+            h.checking.insert(id.clone());
+            to_probe.push(p.clone());
+        }
+    }
+    if !to_probe.is_empty() {
+        let cache = state.agent_health.clone();
+        std::thread::spawn(move || {
+            for chunk in to_probe.chunks(PROBE_CONCURRENCY) {
+                let mut handles = Vec::new();
+                for p in chunk {
+                    let p = p.clone();
+                    let cache = cache.clone();
+                    handles.push(std::thread::spawn(move || {
+                        let entry = probe_profile(&p);
+                        let mut guard = cache.lock().unwrap_or_else(|x| x.into_inner());
+                        guard.checking.remove(&p.id);
+                        guard.entries.insert(p.id.clone(), entry);
+                    }));
+                }
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            }
+        });
+    }
+    agents_json(state)
+}
+
+fn http_error_text(code: u16, body: &[u8]) -> String {
+    let msg = api_error_message(body)
+        .unwrap_or_else(|| snippet(&String::from_utf8_lossy(body)))
+        .trim()
+        .to_string();
+    if msg.is_empty() {
+        format!("HTTP {code}")
+    } else {
+        format!("HTTP {code}: {msg}")
+    }
+}
+
+/// Probes one profile: `GET /models` first (fast; quota/auth errors already
+/// show up on some providers), then a one-token `/chat/completions` ping so
+/// that model-level and quota failures (402/429/5xx) are caught as well.
+fn probe_profile(profile: &AgentProfile) -> HealthEntry {
+    let t0 = Instant::now();
+    let finish = |status: &str, detail: String| HealthEntry {
+        status: status.to_string(),
+        detail: truncate_chars(detail.trim(), 200),
+        latency_ms: t0.elapsed().as_millis() as u64,
+        checked_ms: now_ms(),
+    };
+    let base = profile.base_url.trim_end_matches('/');
+    let models_url = format!("{base}/models");
+    match curl_probe("GET", &models_url, &profile.api_key, None, 8) {
+        Err(e) => return finish("unavailable", e),
+        Ok((code, body)) => {
+            if (200..300).contains(&code) {
+                if let Some(err) = body_error_message(&body) {
+                    return finish("unavailable", err);
+                }
+            } else if !matches!(code, 404 | 405 | 501) {
+                return finish("unavailable", http_error_text(code, &body));
+            }
+        }
+    }
+    let ping = json!({
+        "model": profile.model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "stream": false,
+    });
+    let bytes = match serde_json::to_vec(&ping) {
+        Ok(b) => b,
+        Err(e) => return finish("unavailable", e.to_string()),
+    };
+    let url = format!("{base}/chat/completions");
+    let timeout = profile.timeout_s.clamp(10, 20);
+    match curl_probe("POST", &url, &profile.api_key, Some(&bytes), timeout) {
+        Err(e) => finish("unavailable", e),
+        Ok((code, body)) => {
+            if !(200..300).contains(&code) {
+                return finish("unavailable", http_error_text(code, &body));
+            }
+            if let Some(err) = body_error_message(&body) {
+                return finish("unavailable", err);
+            }
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(v) => {
+                    let has_choices = v
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if has_choices {
+                        finish("available", "модель отвечает".into())
+                    } else {
+                        finish(
+                            "unavailable",
+                            format!("в ответе нет choices: {}", snippet(&v.to_string())),
+                        )
+                    }
+                }
+                Err(_) => finish(
+                    "unavailable",
+                    format!(
+                        "ответ не JSON: {}",
+                        snippet(&String::from_utf8_lossy(&body))
+                    ),
+                ),
+            }
+        }
+    }
+}
+
+fn workers_dir(out_dir: &Path) -> PathBuf {
+    out_dir.join("ui_workers")
+}
+
+/// Writes/refreshes the heartbeat file of this process as a pooled MCP worker
+/// (`<out>/ui_workers/<pid>.json`).
+pub fn touch_worker_heartbeat(out_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = workers_dir(out_dir);
+    fs::create_dir_all(&dir)?;
+    let pid = std::process::id();
+    let path = dir.join(format!("{pid}.json"));
+    let tmp = dir.join(format!("{pid}.tmp.json"));
+    fs::write(
+        &tmp,
+        json!({"pid": pid, "touched_ms": now_ms(), "version": 1}).to_string(),
+    )?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Keeps this MCP worker's heartbeat fresh while the process lives (called for
+/// `sculpt mcp --ui-port`), so the studio can show whether the external agent
+/// (OpenCode / MCP) is connected right now. Stale files of dead workers are
+/// removed along the way.
+pub fn start_worker_heartbeat(out_dir: &Path) {
+    let out_dir = out_dir.to_path_buf();
+    std::thread::spawn(move || {
+        loop {
+            let _ = touch_worker_heartbeat(&out_dir);
+            let now = now_ms();
+            if let Ok(rd) = fs::read_dir(workers_dir(&out_dir)) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let touched = fs::read_to_string(&p)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                        .and_then(|v| v.get("touched_ms").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    if now.saturating_sub(touched) > 4 * WORKER_FRESH_MS {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(WORKER_BEAT_MS));
+        }
+    });
+}
+
+/// Health of the external agent: available while at least one pooled MCP
+/// worker refreshes its heartbeat file.
+pub(crate) fn external_health(out_dir: &Path) -> Value {
+    let now = now_ms();
+    let mut pids: Vec<u64> = Vec::new();
+    let mut stale: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(workers_dir(out_dir)) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(v) = fs::read_to_string(&p)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            else {
+                continue;
+            };
+            let touched = v.get("touched_ms").and_then(Value::as_u64).unwrap_or(0);
+            let age = now.saturating_sub(touched);
+            if age <= WORKER_FRESH_MS {
+                if let Some(pid) = v.get("pid").and_then(Value::as_u64) {
+                    pids.push(pid);
+                }
+            } else if age > 6 * WORKER_FRESH_MS {
+                stale.push(p); // long-dead worker: clean the file up
+            }
+        }
+    }
+    for p in stale {
+        let _ = fs::remove_file(p);
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        json!({
+            "status": "unavailable",
+            "detail": "MCP-воркер не запущен: откройте OpenCode с ai-sculpt (sculpt mcp --ui-port 8765)",
+            "latency_ms": 0,
+            "checked_ms": now,
+        })
+    } else {
+        let list: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
+        json!({
+            "status": "available",
+            "detail": format!("MCP-воркер на связи (PID {})", list.join(", ")),
+            "latency_ms": 0,
+            "checked_ms": now,
+            "workers": pids,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +910,126 @@ fn curl_post(url: &str, api_key: &str, body: &[u8], timeout_s: u64) -> Result<Ve
         return Err(format!("curl: {}", snippet(msg)));
     }
     Ok(out.stdout)
+}
+
+/// Runs curl and returns `(http_status, body)`; transport errors are `Err`.
+/// Used by availability probes, which need the status code of 4xx/5xx replies.
+fn curl_probe(
+    method: &str,
+    url: &str,
+    api_key: &str,
+    body: Option<&[u8]>,
+    timeout_s: u64,
+) -> Result<(u16, Vec<u8>), String> {
+    let dir = std::env::temp_dir().join("ai-sculpt-agent");
+    fs::create_dir_all(&dir).map_err(|e| format!("каталог {}: {e}", dir.display()))?;
+    let mut body_file: Option<PathBuf> = None;
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--max-time",
+        &timeout_s.max(3).to_string(),
+        "-K",
+        "-",
+        "-H",
+        "Expect:",
+        "-w",
+        "\n__HTTP__%{http_code}",
+    ]);
+    if method.eq_ignore_ascii_case("GET") {
+        cmd.arg("-X").arg("GET");
+    }
+    if let Some(b) = body {
+        let file = dir.join(format!(
+            "probe_{}_{}.json",
+            std::process::id(),
+            CURL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&file, b).map_err(|e| format!("не удалось записать запрос: {e}"))?;
+        cmd.args([
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            &format!("@{}", file.display()),
+        ]);
+        body_file = Some(file);
+    }
+    cmd.arg(url);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(f) = &body_file {
+                let _ = fs::remove_file(f);
+            }
+            return Err(format!("не удалось запустить curl: {e}"));
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let cfg = if api_key.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                api_key.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        };
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let out = child.wait_with_output();
+    if let Some(f) = &body_file {
+        let _ = fs::remove_file(f);
+    }
+    let out = out.map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let so = String::from_utf8_lossy(&out.stdout);
+        let msg = if err.trim().is_empty() { &so } else { &err };
+        return Err(format!("curl: {}", snippet(msg)));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some((body, code)) = text.rsplit_once("\n__HTTP__") else {
+        return Err(format!("неожиданный ответ curl: {}", snippet(&text)));
+    };
+    let status: u16 = code.trim().parse().unwrap_or(0);
+    Ok((status, body.as_bytes().to_vec()))
+}
+
+/// Human-readable error message from an OpenAI-style error body
+/// (`{"error":{"message":…}}`, `{"error":"…"}`, `{"message":…}`).
+fn api_error_message(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    if let Some(e) = v.get("error") {
+        if let Some(m) = e.get("message").and_then(Value::as_str) {
+            return Some(m.trim().to_string());
+        }
+        if let Some(m) = e.as_str() {
+            return Some(m.trim().to_string());
+        }
+        if !e.is_null() {
+            return Some(e.to_string());
+        }
+    }
+    v.get("message")
+        .and_then(Value::as_str)
+        .map(|m| m.trim().to_string())
+}
+
+/// An `error` field inside an otherwise successful (2xx) JSON body.
+fn body_error_message(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let e = v.get("error")?;
+    if e.is_null() || e.as_str().is_some_and(|s| s.trim().is_empty()) {
+        return None;
+    }
+    Some(api_error_message(body).unwrap_or_else(|| e.to_string()))
 }
 
 fn chat_completion(profile: &AgentProfile, body: &Value) -> Result<Value, String> {
@@ -1191,6 +1638,50 @@ mod tests {
         assert_eq!(load_agent_choice(&dir), EXTERNAL);
         fs::write(dir.join("ui_agent.json"), json!({"id": "  "}).to_string()).unwrap();
         assert_eq!(load_agent_choice(&dir), EXTERNAL);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_texts_and_worker_heartbeat() {
+        assert_eq!(
+            api_error_message(br#"{"error":{"message":"quota exhausted"}}"#).as_deref(),
+            Some("quota exhausted")
+        );
+        assert_eq!(
+            api_error_message(br#"{"error":"bad key"}"#).as_deref(),
+            Some("bad key")
+        );
+        assert_eq!(
+            api_error_message(br#"{"message":"nope"}"#).as_deref(),
+            Some("nope")
+        );
+        assert_eq!(api_error_message(b"plain text"), None);
+        assert_eq!(
+            body_error_message(br#"{"error":{"message":"overloaded"}}"#).as_deref(),
+            Some("overloaded")
+        );
+        assert_eq!(body_error_message(br#"{"error":null,"data":[]}"#), None);
+        assert_eq!(body_error_message(br#"{"error":""}"#), None);
+        assert_eq!(body_error_message(br#"{"choices":[]}"#), None);
+
+        // Heartbeat: a fresh file makes the external agent available, stale
+        // files of dead workers are ignored.
+        let dir = tmp_dir("heartbeat");
+        assert_eq!(external_health(&dir)["status"], "unavailable");
+        let hb = touch_worker_heartbeat(&dir).unwrap();
+        let h = external_health(&dir);
+        assert_eq!(h["status"], "available", "{h}");
+        let pid = std::process::id().to_string();
+        assert!(h["detail"].as_str().unwrap().contains(&pid), "{h}");
+        fs::write(
+            dir.join("ui_workers").join("42.json"),
+            json!({"pid": 42, "touched_ms": 1}).to_string(),
+        )
+        .unwrap();
+        let h = external_health(&dir);
+        assert_eq!(h["workers"].as_array().unwrap().len(), 1, "{h}");
+        assert_eq!(h["workers"][0], std::process::id());
+        assert!(hb.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

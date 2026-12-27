@@ -126,7 +126,10 @@ fn run() -> Result<i32, String> {
             match ui_port {
                 Some(port) => {
                     let publish_dir = out.join("ui_published");
-                    let shared = Arc::new(Mutex::new(Session::new(h, band, out)));
+                    let shared = Arc::new(Mutex::new(Session::new(h, band, out.clone())));
+                    // Heartbeat: the studio shows the external agent (OpenCode / MCP)
+                    // as available while a pooled worker process is alive.
+                    sculpt_mcp::agent::start_worker_heartbeat(&out);
                     // Pooled workers start together: one binds the port, the rest
                     // still publish snapshots for the UI.
                     if let Err(e) = sculpt_mcp::ui::start(shared.clone(), port) {

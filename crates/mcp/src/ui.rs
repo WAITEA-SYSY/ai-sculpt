@@ -42,10 +42,13 @@
 //! Chat and agents:
 //!
 //! * `GET /api/messages?since=N`, `POST /api/messages`;
-//! * `GET /api/agents`, `POST /api/agent` — choose who answers the chat:
-//!   `external` (an MCP agent through the inbox, default) or a built-in
-//!   OpenAI-compatible LLM profile from `opencode.json` / `<out>/agents.json`
-//!   (the runner only exists in the desktop studio process).
+//! * `GET /api/agents`, `POST /api/agent`, `POST /api/agents/probe` — choose
+//!   who answers the chat: `external` (an MCP agent through the inbox,
+//!   default) or a built-in OpenAI-compatible LLM profile from
+//!   `opencode.json` / `<out>/agents.json` (the runner only exists in the
+//!   desktop studio process); `probe` checks profile availability in the
+//!   background and reports it in `health`, while `external` is available
+//!   while a pooled MCP worker refreshes its heartbeat in `<out>/ui_workers`.
 //!
 //! **Two sources, latest edit wins.** A UI server has its own session (local
 //! model: opened from the library, style edits) and also sees snapshots
@@ -65,7 +68,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::agent::{self, AgentCache};
+use crate::agent::{self, AgentCache, HealthCache};
 use glam::{IVec3, Vec3};
 use sculpt_ops::{Document, Session, library, ui};
 use sculpt_refs::{RefImage, WorldRect};
@@ -168,6 +171,8 @@ pub(crate) struct UiState {
     history: Mutex<Timeline>,
     /// Cached built-in agent profiles (loaded from the config on demand).
     pub(crate) agent_cache: Mutex<AgentCache>,
+    /// Cached availability probes of built-in agent profiles.
+    pub(crate) agent_health: Arc<Mutex<HealthCache>>,
     /// True when the built-in agent runner lives in this process (desktop studio).
     pub(crate) builtin_agent: AtomicBool,
     /// True while the built-in agent is working on a chat message.
@@ -1486,6 +1491,21 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
             Err(e) => json!({"ok": false, "error": e}),
         }),
         ("GET", "/api/agents") => HttpReply::Json(agent::agents_json(state)),
+        ("POST", "/api/agents/probe") => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let ids: Vec<String> = v
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let force = v.get("force").and_then(Value::as_bool).unwrap_or(false);
+            HttpReply::Json(agent::probe_agents(state, &ids, force))
+        }
         ("POST", "/api/agent") => {
             let Ok(v) = serde_json::from_slice::<Value>(body) else {
                 return HttpReply::Json(json!({"ok": false, "error": "invalid JSON body"}));
@@ -1685,6 +1705,7 @@ pub fn start(shared: Arc<Mutex<Session>>, port: u16) -> std::io::Result<UiHandle
         local_gen: AtomicU64::new(0),
         history: Mutex::new(Timeline::default()),
         agent_cache: Mutex::new(AgentCache::default()),
+        agent_health: Arc::new(Mutex::new(HealthCache::default())),
         builtin_agent: AtomicBool::new(false),
         agent_busy: AtomicBool::new(false),
     });
