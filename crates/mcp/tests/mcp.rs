@@ -237,9 +237,26 @@ mod ui_http {
         );
         s.write_all(head.as_bytes()).unwrap();
         s.write_all(body).unwrap();
+        // Read until EOF. Windows may report a connection reset when the
+        // server closes right after writing the response: keep what arrived.
         let mut buf = Vec::new();
-        s.read_to_end(&mut buf).unwrap();
-        let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let mut chunk = [0u8; 65536];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    panic!("connection reset before response head ({method} {path}): {e}");
+                }
+                Err(e) => panic!("read failed ({method} {path}): {e}"),
+            }
+        }
+        let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            panic!("no response head ({method} {path}): {} bytes", buf.len());
+        };
         let head = String::from_utf8_lossy(&buf[..pos]).to_string();
         let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
         (status, buf[pos + 4..].to_vec())
@@ -783,7 +800,9 @@ mod ui_http {
         assert_eq!(meta["rev"], 5, "{meta}");
         assert_eq!(meta["source"], "published", "{meta}");
 
-        // A local style edit adopts the published model into the local session.
+        // A local style edit adopts the published model into the local session
+        // as a new revision (so the undo history keeps the agent's edit) and
+        // commits the style on top of it.
         let body = json!({"region": "ray", "color": "#ff0000"}).to_string();
         let (_, body) = http(addr, "POST", "/api/style", Some(&body));
         let res: Value = serde_json::from_slice(&body).unwrap();
@@ -791,7 +810,7 @@ mod ui_http {
         let (_, body) = http(addr, "GET", "/api/meta", None);
         let meta: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(meta["source"], "local", "{meta}");
-        assert_eq!(meta["rev"], 1, "{meta}");
+        assert_eq!(meta["rev"], 2, "{meta}");
         assert!(meta["local_model"].is_null(), "{meta}");
         let ray = meta["regions"]
             .as_array()
@@ -828,7 +847,849 @@ mod ui_http {
         let (_, body) = http(addr, "GET", "/api/meta", None);
         let meta: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(meta["source"], "local", "{meta}");
-        assert_eq!(meta["rev"], 1, "{meta}");
+        assert_eq!(meta["rev"], 2, "{meta}");
+
+        sculpt_ops::ui::reset(&out);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    fn close(a: f64, b: f32) -> bool {
+        (a - b as f64).abs() < 0.011
+    }
+
+    fn v3j(v: &Value) -> [f64; 3] {
+        let a = v.as_array().unwrap();
+        [
+            a[0].as_f64().unwrap(),
+            a[1].as_f64().unwrap(),
+            a[2].as_f64().unwrap(),
+        ]
+    }
+
+    fn near3(got: &Value, want: [f64; 3]) -> bool {
+        let g = v3j(got);
+        (0..3).all(|i| (g[i] - want[i]).abs() < 0.02)
+    }
+
+    /// RGB PNG: near-white background, optional dark red subject rectangle
+    /// `(x0, y0, x1, y1)` inclusive.
+    fn test_png(w: usize, h: usize, rect: Option<(usize, usize, usize, usize)>) -> Vec<u8> {
+        let mut rgb = vec![240u8; w * h * 3];
+        if let Some((x0, y0, x1, y1)) = rect {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let i = (y * w + x) * 3;
+                    rgb[i] = 200;
+                    rgb[i + 1] = 30;
+                    rgb[i + 2] = 30;
+                }
+            }
+        }
+        sculpt_refs::encode_rgb_png(&rgb, w, h)
+    }
+
+    #[test]
+    fn ui_photo_refs_upload_fit_replace_delete() {
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_photo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        sculpt_ops::ui::reset(&out);
+        let shared = Arc::new(Mutex::new(Session::new(0.5, 4.0, &out)));
+        let handle = sculpt_mcp::ui::start(shared.clone(), 0).unwrap();
+        let addr = handle.addr;
+        {
+            let mut s = shared.lock().unwrap();
+            let r = dispatch(
+                &mut s,
+                "add_primitive",
+                json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 10.0, "region": "ball"}),
+            );
+            assert!(r.ok);
+        }
+        // Save the model first: uploaded photos go into the sidecar at once.
+        let body = json!({"name": "photo test"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/models/save", Some(&body));
+        let saved: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(saved["ok"], true, "{saved}");
+
+        let b = shared.lock().unwrap().doc.grid().bounds_mm().unwrap();
+        let (bmin, bmax) = (b.min, b.max);
+        let (ex, ey, ez) = (bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z);
+        let (cx, cy) = ((bmin.x + bmax.x) * 0.5, (bmin.y + bmax.y) * 0.5);
+
+        // 1. Front photo, silhouette fit: subject x 8..=23 (16 px), y 5..=19 (15 px)
+        // on a 40x30 canvas.
+        let png = test_png(40, 30, Some((8, 5, 23, 19)));
+        let (status, body) = http_bytes(
+            addr,
+            "POST",
+            "/api/refs/add?view=front&fit=silhouette",
+            &png,
+        );
+        assert_eq!(status, 200);
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["mask_auto"], true, "{res}");
+        assert_eq!(res["replaced"], false, "{res}");
+        assert_eq!(res["fit"], "silhouette", "{res}");
+        assert_eq!(res["bbox_px"], json!([8, 5, 23, 19]), "{res}");
+        let sx = ex / 16.0;
+        let sy = ez / 15.0;
+        assert!(close(res["pixel_mm"][0].as_f64().unwrap(), sx), "{res}");
+        assert!(close(res["pixel_mm"][1].as_f64().unwrap(), sy), "{res}");
+        let front_id = res["ref_id"].as_u64().unwrap();
+        let r0 = &res["ref"];
+        assert_eq!(r0["id"], front_id);
+        assert_eq!(r0["view"], "front");
+        assert_eq!(r0["width"], 40);
+        assert_eq!(r0["height"], 30);
+        assert_eq!(r0["has_image"], true);
+        assert!(close(
+            r0["foreground_frac"].as_f64().unwrap(),
+            240.0 / 1200.0
+        ));
+        assert_eq!(r0["preview"], format!("/api/ref/image?id={front_id}"));
+        // Front camera at -Y: image right = +X, image down = -Z; the subject's
+        // bbox maps exactly onto the model's bounds in this view.
+        let rect = &r0["world_rect_mm"];
+        assert!(
+            near3(
+                &rect["origin"],
+                [
+                    bmin.x as f64 - 8.0 * sx as f64,
+                    cy as f64,
+                    bmax.z as f64 + 5.0 * sy as f64
+                ]
+            ),
+            "{rect}"
+        );
+        assert!(near3(&rect["u_mm"], [40.0 * sx as f64, 0.0, 0.0]), "{rect}");
+        assert!(
+            near3(&rect["v_mm"], [0.0, 0.0, -30.0 * sy as f64]),
+            "{rect}"
+        );
+        // Pixel (8, 5) lands on the bbox top-left (bmin.x, *, bmax.z), pixel
+        // (24, 20) (just past the subject) on the bottom-right (bmax.x, *, bmin.z).
+        let (o, u, v) = (v3j(&rect["origin"]), v3j(&rect["u_mm"]), v3j(&rect["v_mm"]));
+        let at = |px: f64, py: f64| {
+            [
+                o[0] + u[0] * px / 40.0 + v[0] * py / 30.0,
+                o[2] + u[2] * px / 40.0 + v[2] * py / 30.0,
+            ]
+        };
+        let tl = at(8.0, 5.0);
+        let br = at(24.0, 20.0);
+        assert!(
+            (tl[0] - bmin.x as f64).abs() < 0.02 && (tl[1] - bmax.z as f64).abs() < 0.02,
+            "{tl:?}"
+        );
+        assert!(
+            (br[0] - bmax.x as f64).abs() < 0.02 && (br[1] - bmin.z as f64).abs() < 0.02,
+            "{br:?}"
+        );
+
+        // Listing, image, mask (by id and by view) and the sidecar files.
+        let (_, body) = http(addr, "GET", "/api/refs", None);
+        let refs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(refs["refs"].as_array().unwrap().len(), 1, "{refs}");
+        assert_eq!(refs["refs"][0]["id"], front_id);
+        for path in [
+            format!("/api/ref/image?id={front_id}"),
+            format!("/api/ref/mask?id={front_id}"),
+            "/api/ref/image?view=front".to_string(),
+            "/api/ref/mask?view=front".to_string(),
+        ] {
+            let (status, data) = http(addr, "GET", &path, None);
+            assert_eq!(status, 200, "{path}");
+            assert_eq!(&data[..4], b"\x89PNG", "{path}");
+        }
+        let sidecar = out.join("models").join("photo test.refs.json");
+        let sc: Value = serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(sc["refs"].as_array().unwrap().len(), 1, "{sc}");
+        assert_eq!(sc["refs"][0]["view"], "front", "{sc}");
+        assert!(out.join("models").join("photo test.ref.png").is_file());
+        assert!(out.join("models").join("photo test.refmask.png").is_file());
+
+        // 2. A second front photo (fit=frame) replaces the first one: the whole
+        // frame maps onto the model bounds, so the origin is the bbox corner.
+        let png = test_png(20, 20, Some((6, 6, 12, 12)));
+        let (_, body) = http_bytes(addr, "POST", "/api/refs/add?view=front&fit=frame", &png);
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["replaced"], true, "{res}");
+        assert_eq!(res["fit"], "frame", "{res}");
+        assert_eq!(res["mask_auto"], true, "{res}");
+        let front2 = res["ref_id"].as_u64().unwrap();
+        assert_ne!(front2, front_id);
+        let rect = &res["ref"]["world_rect_mm"];
+        assert!(
+            near3(&rect["origin"], [bmin.x as f64, cy as f64, bmax.z as f64]),
+            "{rect}"
+        );
+        assert!(near3(&rect["u_mm"], [ex as f64, 0.0, 0.0]), "{rect}");
+        assert!(near3(&rect["v_mm"], [0.0, 0.0, -ez as f64]), "{rect}");
+        let (_, body) = http(addr, "GET", "/api/refs", None);
+        let refs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(refs["refs"].as_array().unwrap().len(), 1, "{refs}");
+        assert_eq!(refs["refs"][0]["id"], front2);
+        assert_eq!(refs["refs"][0]["width"], 20);
+        let (status, old) = http(addr, "GET", &format!("/api/ref/image?id={front_id}"), None);
+        assert!(
+            status != 200 || !old.starts_with(b"\x89PNG"),
+            "replaced reference must be gone"
+        );
+
+        // 3. Right view: image right = +Y, image down = -Z, top-left = (cx, bmin.y, bmax.z).
+        let png = test_png(20, 20, Some((2, 2, 17, 17)));
+        let (_, body) = http_bytes(addr, "POST", "/api/refs/add?view=right&fit=frame", &png);
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["replaced"], false, "{res}");
+        let right_id = res["ref_id"].as_u64().unwrap();
+        let rect = &res["ref"]["world_rect_mm"];
+        assert!(
+            near3(&rect["origin"], [cx as f64, bmin.y as f64, bmax.z as f64]),
+            "{rect}"
+        );
+        assert!(near3(&rect["u_mm"], [0.0, ey as f64, 0.0]), "{rect}");
+        assert!(near3(&rect["v_mm"], [0.0, 0.0, -ez as f64]), "{rect}");
+        let (_, body) = http(addr, "GET", "/api/refs", None);
+        let refs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(refs["refs"].as_array().unwrap().len(), 2, "{refs}");
+
+        // 4. Bad requests are rejected without touching the stored references.
+        for (query, png, needle) in [
+            (
+                "view=diagonal&fit=silhouette",
+                test_png(8, 8, Some((2, 2, 5, 5))),
+                "view",
+            ),
+            (
+                "view=left&fit=stretch",
+                test_png(8, 8, Some((2, 2, 5, 5))),
+                "fit",
+            ),
+            (
+                "view=left&fit=silhouette",
+                b"not an image at all".to_vec(),
+                "",
+            ),
+            ("view=left&fit=silhouette", Vec::new(), ""),
+        ] {
+            let (_, body) = http_bytes(addr, "POST", &format!("/api/refs/add?{query}"), &png);
+            let res: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(res["ok"], false, "{query}: {res}");
+            if !needle.is_empty() {
+                assert!(
+                    res["error"].as_str().unwrap().contains(needle),
+                    "{query}: {res}"
+                );
+            }
+        }
+        let (_, body) = http(addr, "GET", "/api/refs", None);
+        let refs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(refs["refs"].as_array().unwrap().len(), 2, "{refs}");
+
+        // 5. Delete by id; the sidecar is rewritten immediately.
+        let body = json!({"id": front2}).to_string();
+        let (_, body) = http(addr, "POST", "/api/refs/delete", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["removed"], front2, "{res}");
+        assert_eq!(res["refs"].as_array().unwrap().len(), 1, "{res}");
+        assert_eq!(res["refs"][0]["id"], right_id);
+        let body = json!({"id": front2}).to_string();
+        let (_, body) = http(addr, "POST", "/api/refs/delete", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], false, "{res}");
+        assert!(
+            res["error"].as_str().unwrap().contains("не найден"),
+            "{res}"
+        );
+        let (_, body) = http(addr, "POST", "/api/refs/delete", Some("{}"));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], false, "{res}");
+        let body = json!({"id": right_id}).to_string();
+        let (_, body) = http(addr, "POST", "/api/refs/delete", Some(&body));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let (_, body) = http(addr, "GET", "/api/refs", None);
+        let refs: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(refs["refs"].as_array().unwrap().len(), 0, "{refs}");
+        let sc: Value = serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(sc["refs"].as_array().unwrap().len(), 0, "{sc}");
+        assert!(!out.join("models").join("photo test.ref.png").exists());
+
+        sculpt_ops::ui::reset(&out);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn ui_history_undo_redo_restore_and_agent_step() {
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_history_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        sculpt_ops::ui::reset(&out);
+        let shared = Arc::new(Mutex::new(Session::new(0.5, 4.0, &out)));
+        let handle = sculpt_mcp::ui::start(shared.clone(), 0).unwrap();
+        let addr = handle.addr;
+        {
+            let mut s = shared.lock().unwrap();
+            let r = dispatch(
+                &mut s,
+                "add_primitive",
+                json!({"kind": "sphere", "center": [0, 0, 0], "radius_mm": 10.0, "region": "ball"}),
+            );
+            assert!(r.ok);
+        }
+        let hist = || -> Value {
+            let (_, body) = http(addr, "GET", "/api/history", None);
+            serde_json::from_slice(&body).unwrap()
+        };
+        let meta = || -> Value {
+            let (_, body) = http(addr, "GET", "/api/meta", None);
+            serde_json::from_slice(&body).unwrap()
+        };
+        let ball_color = || -> (String, bool) {
+            let m = meta();
+            let ball = m["regions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == "ball")
+                .unwrap()
+                .clone();
+            (
+                ball["style"]["color"].as_str().unwrap_or("").to_string(),
+                ball["style"]["explicit"].as_bool().unwrap_or(false),
+            )
+        };
+        let style = |color: &str| -> Value {
+            let body = json!({"region": "ball", "color": color}).to_string();
+            let (_, body) = http(addr, "POST", "/api/style", Some(&body));
+            serde_json::from_slice(&body).unwrap()
+        };
+        let post = |path: &str, body: Value| -> Value {
+            let (_, body) = http(addr, "POST", path, Some(&body.to_string()));
+            serde_json::from_slice(&body).unwrap()
+        };
+        let revs = |h: &Value| -> Vec<u64> {
+            h["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["rev"].as_u64().unwrap())
+                .collect()
+        };
+
+        // Step 0 = the revision made before the timeline existed; the two
+        // style edits become steps 1 and 2.
+        let h = hist();
+        assert_eq!(revs(&h), vec![1], "{h}");
+        assert_eq!(h["can_undo"], false);
+        assert_eq!(h["can_redo"], false);
+        assert_eq!(h["cursor"], 0);
+        assert_eq!(style("#aa0000")["ok"], true);
+        assert_eq!(style("#00aa00")["ok"], true);
+        let h = hist();
+        let entries = h["entries"].as_array().unwrap();
+        assert_eq!(revs(&h), vec![1, 2, 3], "{h}");
+        assert_eq!(h["cursor"], 2);
+        assert_eq!(h["rev"], 3);
+        assert_eq!(entries[0]["tool"], "add_primitive");
+        assert_eq!(entries[1]["tool"], "region_style");
+        assert!(
+            entries[1]["summary"].as_str().unwrap().contains("#aa0000"),
+            "{h}"
+        );
+        assert!(entries[1]["delta"]["iou_prev"].is_number(), "{h}");
+        assert!(entries[1]["delta"]["volume_delta_mm3"].is_number(), "{h}");
+        assert!(entries[1]["created_ms"].as_u64().unwrap() > 0);
+        assert_eq!(entries[2]["current"], true);
+        assert_eq!(entries[1]["current"], false);
+        assert_eq!(
+            h["total_revisions"].as_u64().unwrap() as usize,
+            shared.lock().unwrap().doc.len()
+        );
+        assert_eq!(ball_color(), ("#00aa00".to_string(), true));
+
+        // Undo one step: a rollback revision is appended, the timeline stays.
+        let res = post("/api/history/undo", json!({}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["unchanged"], false, "{res}");
+        assert_eq!(res["index"], 1, "{res}");
+        assert_eq!(res["state_rev"], 2, "{res}");
+        assert_eq!(res["rev"], 4, "{res}");
+        assert_eq!(meta()["rev"], 4);
+        assert_eq!(ball_color(), ("#aa0000".to_string(), true));
+        let h = hist();
+        assert_eq!(revs(&h), vec![1, 2, 3], "{h}");
+        assert_eq!(h["cursor"], 1);
+        assert_eq!(h["can_undo"], true);
+        assert_eq!(h["can_redo"], true);
+        assert_eq!(h["entries"][2]["current"], false, "{h}");
+
+        // Redo forward again.
+        let res = post("/api/history/redo", json!({}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["index"], 2, "{res}");
+        assert_eq!(res["state_rev"], 3, "{res}");
+        assert_eq!(res["rev"], 5, "{res}");
+        assert_eq!(ball_color(), ("#00aa00".to_string(), true));
+        assert_eq!(hist()["can_redo"], false);
+
+        // Jump to any step: step 0 restores the default style.
+        let res = post("/api/history/restore", json!({"index": 0}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["index"], 0, "{res}");
+        assert_eq!(res["state_rev"], 1, "{res}");
+        assert_eq!(res["rev"], 6, "{res}");
+        let (c0, ex0) = ball_color();
+        assert!(
+            !ex0 && c0 != "#aa0000" && c0 != "#00aa00",
+            "default style expected: {c0}"
+        );
+        // The rollback itself can be undone: back to step 2 (the latest look).
+        let res = post("/api/history/restore", json!({"index": 2}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["state_rev"], 3, "{res}");
+        assert_eq!(res["rev"], 7, "{res}");
+        assert_eq!(ball_color(), ("#00aa00".to_string(), true));
+        // Restoring the current step is a no-op.
+        let res = post("/api/history/restore", json!({"index": 2}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["unchanged"], true, "{res}");
+        assert_eq!(res["rev"], 7, "{res}");
+        // Out-of-range / empty requests are rejected.
+        let res = post("/api/history/restore", json!({"index": 99}));
+        assert_eq!(res["ok"], false, "{res}");
+        assert!(
+            res["error"].as_str().unwrap().contains("вне истории"),
+            "{res}"
+        );
+        let res = post("/api/history/restore", json!({}));
+        assert_eq!(res["ok"], false, "{res}");
+        let res = post("/api/history/restore", json!({"rev": 999}));
+        assert_eq!(res["ok"], false, "{res}");
+
+        // Boundaries: nothing to undo at step 0, nothing to redo at the end.
+        assert_eq!(post("/api/history/restore", json!({"index": 0}))["rev"], 8);
+        let res = post("/api/history/undo", json!({}));
+        assert_eq!(res["ok"], false, "{res}");
+        assert!(
+            res["error"].as_str().unwrap().contains("отменять нечего"),
+            "{res}"
+        );
+        let res = post("/api/history/redo", json!({}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(
+            (
+                res["rev"].as_u64().unwrap(),
+                res["state_rev"].as_u64().unwrap()
+            ),
+            (9, 2)
+        );
+        assert_eq!(ball_color(), ("#aa0000".to_string(), true));
+        let res = post("/api/history/redo", json!({}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(
+            (
+                res["rev"].as_u64().unwrap(),
+                res["state_rev"].as_u64().unwrap()
+            ),
+            (10, 3)
+        );
+        let res = post("/api/history/redo", json!({}));
+        assert_eq!(res["ok"], false, "{res}");
+        assert!(
+            res["error"].as_str().unwrap().contains("возвращать нечего"),
+            "{res}"
+        );
+
+        // A new edit after undo truncates the redo tail.
+        let res = post("/api/history/undo", json!({}));
+        assert_eq!(res["rev"], 11, "{res}");
+        assert_eq!(style("#0000cc")["ok"], true);
+        let h = hist();
+        assert_eq!(revs(&h), vec![1, 2, 12], "{h}");
+        assert_eq!(h["cursor"], 2);
+        assert_eq!(h["can_redo"], false);
+        assert_eq!(ball_color(), ("#0000cc".to_string(), true));
+
+        // Restore by revision id (not index); the timeline survives.
+        let res = post("/api/history/restore", json!({"rev": 1}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["index"], 0, "{res}");
+        assert_eq!(res["state_rev"], 1, "{res}");
+        assert_eq!(res["rev"], 13, "{res}");
+        let h = hist();
+        assert_eq!(revs(&h), vec![1, 2, 12], "{h}");
+        assert_eq!(h["cursor"], 0);
+        assert_eq!(h["can_redo"], true);
+        assert!(
+            !ball_color().1,
+            "default style expected after restoring step 0"
+        );
+        assert_eq!(post("/api/history/redo", json!({}))["state_rev"], 2);
+        let res = post("/api/history/redo", json!({}));
+        assert_eq!(res["state_rev"], 12, "{res}");
+        assert_eq!(res["rev"], 15, "{res}");
+        assert_eq!(ball_color(), ("#0000cc".to_string(), true));
+
+        // An external agent publish is adopted as a timeline step of its own.
+        let mut sess_b = Session::new(0.5, 4.0, &out);
+        let r = dispatch(
+            &mut sess_b,
+            "add_primitive",
+            json!({"kind": "cone", "base": [0, 0, 0], "apex": [0, 0, 20], "radius_mm": 5.0, "region": "ray"}),
+        );
+        assert!(r.ok);
+        let publish_dir = out.join("ui_published");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        sculpt_mcp::publish_snapshot(&sess_b, &publish_dir, 1).unwrap();
+        assert!(handle.sync_published());
+        assert!(
+            !handle.sync_published(),
+            "adopted snapshot must not be adopted twice"
+        );
+        let h = hist();
+        let entries = h["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 4, "{h}");
+        assert_eq!(h["cursor"], 3);
+        assert_eq!(entries[3]["tool"], "add_primitive");
+        assert!(
+            entries[3]["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("внешний агент: "),
+            "{h}"
+        );
+        let agent_rev = entries[3]["rev"].as_u64().unwrap();
+        let m = meta();
+        assert_eq!(m["rev"], agent_rev, "{m}");
+        assert_eq!(m["source"], "local", "{m}");
+        assert!(
+            m["regions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "ray"),
+            "{m}"
+        );
+
+        // The agent's edit can be undone from the timeline (back to step 2)...
+        let res = post("/api/history/restore", json!({"index": 2}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["state_rev"], 12, "{res}");
+        let m = meta();
+        assert!(
+            !m["regions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "ray"),
+            "{m}"
+        );
+        assert_eq!(ball_color(), ("#0000cc".to_string(), true));
+        // ...and redone (step 3 = the adopted agent revision).
+        let res = post("/api/history/restore", json!({"index": 3}));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["state_rev"], agent_rev, "{res}");
+        let m = meta();
+        assert_eq!(m["source"], "local", "{m}");
+        assert!(
+            m["regions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["name"] == "ray"),
+            "{m}"
+        );
+
+        sculpt_ops::ui::reset(&out);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// Minimal OpenAI-compatible server: answers connection `i` with
+    /// `replies[i]`, sends (headers, body) of every request to the returned
+    /// channel.
+    fn fake_llm(replies: Vec<Value>) -> (u16, std::sync::mpsc::Receiver<(String, String)>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = l.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&l);
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let _ = tx.send((head, String::from_utf8_lossy(&body).to_string()));
+                let payload = reply.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let mut w = stream;
+                let _ = w.write_all(resp.as_bytes());
+                let _ = w.flush();
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn ui_agents_picker_and_builtin_agent_loop() {
+        let out = std::env::temp_dir().join(format!("ai_sculpt_ui_agents_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        sculpt_ops::ui::reset(&out);
+
+        let tool_call = json!({"choices": [{"message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "add_primitive",
+                    "arguments": "{\"kind\":\"sphere\",\"center\":[0,0,0],\"radius_mm\":10,\"region\":\"ball\"}"
+                }
+            }]
+        }}]});
+        let final_text = json!({"choices": [{"message": {
+            "role": "assistant",
+            "content": "Готово: добавил шар ball."
+        }}]});
+        let (llm_port, rx) = fake_llm(vec![tool_call, final_text]);
+
+        std::fs::write(
+            out.join("agents.json"),
+            json!({"agents": [
+                {
+                    "name": "Local LLM",
+                    "base_url": format!("http://127.0.0.1:{llm_port}/v1"),
+                    "model": "test-model",
+                    "api_key": "secret-key-123",
+                    "timeout_s": 30,
+                    "system_prompt": "Будь краток."
+                },
+                {"name": "Broken", "base_url": "http://127.0.0.1:9/v1"},
+                {
+                    "id": "custom:explicit",
+                    "model": "m2",
+                    "base_url": "https://example.invalid/v1",
+                    "api_key_env": "AI_SCULPT_TEST_MISSING_ENV"
+                }
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let shared = Arc::new(Mutex::new(Session::new(0.5, 4.0, &out)));
+        let handle = sculpt_mcp::ui::start(shared.clone(), 0).unwrap();
+        let addr = handle.addr;
+        let get_agents = || -> Value {
+            let (_, body) = http(addr, "GET", "/api/agents", None);
+            let text = String::from_utf8_lossy(&body).to_string();
+            assert!(!text.contains("secret-key-123"), "api key leaked: {text}");
+            assert!(!text.contains("api_key"), "api_key field leaked: {text}");
+            serde_json::from_str(&text).unwrap()
+        };
+        let find_agent = |a: &Value, id: &str| -> Option<Value> {
+            a["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == id)
+                .cloned()
+        };
+
+        // Outside the desktop studio only the external agent is available.
+        let a = get_agents();
+        assert_eq!(a["ok"], true, "{a}");
+        assert_eq!(a["builtin_available"], false, "{a}");
+        assert_eq!(a["current"], "external", "{a}");
+        let local = find_agent(&a, "custom:local-llm").expect("custom agent listed");
+        assert_eq!(local["label"], "Local LLM", "{local}");
+        assert_eq!(local["model"], "test-model", "{local}");
+        assert_eq!(local["provider"], "Local LLM", "{local}");
+        assert_eq!(local["source"], "custom", "{local}");
+        let explicit = find_agent(&a, "custom:explicit").expect("explicit id kept");
+        assert_eq!(explicit["model"], "m2", "{explicit}");
+        assert!(
+            !a["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["label"] == "Broken"),
+            "agent without a model must be skipped: {a}"
+        );
+        let res = json!({"id": "custom:local-llm"});
+        let (_, body) = http(addr, "POST", "/api/agent", Some(&res.to_string()));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], false, "{res}");
+        assert!(
+            res["error"].as_str().unwrap().contains("ai-sculpt-gui"),
+            "{res}"
+        );
+        assert!(!out.join("ui_agent.json").exists());
+        let res = json!({"id": "external"});
+        let (_, body) = http(addr, "POST", "/api/agent", Some(&res.to_string()));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["current"], "external", "{res}");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join("ui_agent.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["id"], "external");
+
+        // In the studio process built-in agents can be chosen and persisted.
+        sculpt_mcp::agent::init_runner(&handle);
+        let a = get_agents();
+        assert_eq!(a["builtin_available"], true, "{a}");
+        let res = json!({"id": "custom:local-llm"});
+        let (_, body) = http(addr, "POST", "/api/agent", Some(&res.to_string()));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["current"], "custom:local-llm", "{res}");
+        assert_eq!(res["selected_label"], "Local LLM", "{res}");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join("ui_agent.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["id"], "custom:local-llm");
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["agent"]["id"], "custom:local-llm", "{meta}");
+        assert_eq!(meta["agent"]["label"], "Local LLM", "{meta}");
+        assert_eq!(meta["agent"]["builtin_available"], true, "{meta}");
+        assert_eq!(meta["agent"]["busy"], false, "{meta}");
+        let res = json!({"id": "custom:nope"});
+        let (_, body) = http(addr, "POST", "/api/agent", Some(&res.to_string()));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], false, "{res}");
+        assert!(
+            res["error"].as_str().unwrap().contains("не найден"),
+            "{res}"
+        );
+
+        // A chat message is answered by the built-in agent: it calls a tool
+        // and then replies with the final text, labelled with the agent.
+        assert!(!sculpt_mcp::agent::run_pending_once(&handle));
+        let body = json!({"text": "добавь шар в центр"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/messages", Some(&body));
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["ok"], true, "{sent}");
+        let t0 = std::time::Instant::now();
+        assert!(sculpt_mcp::agent::run_pending_once(&handle));
+        assert!(!sculpt_mcp::agent::run_pending_once(&handle));
+        let msgs = sculpt_ops::ui::messages_after(&out, 0);
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert_eq!(msgs[0].role, "user");
+        assert!(msgs[0].answered);
+        assert_eq!(msgs[1].role, "assistant");
+        assert!(msgs[1].text.contains("Готово"), "{}", msgs[1].text);
+        assert_eq!(msgs[1].agent.as_deref(), Some("Local LLM"));
+        assert!(sculpt_ops::ui::pending(&out).is_empty());
+        let (_, body) = http(addr, "GET", "/api/meta", None);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["chat"]["pending"], 0, "{meta}");
+        assert_eq!(meta["agent"]["busy"], false, "{meta}");
+        // The tool call changed the document through the normal dispatch
+        // path: rev 1, region "ball", and an undo step in the timeline.
+        assert_eq!(handle.local_rev(), 1);
+        assert!(
+            shared
+                .lock()
+                .unwrap()
+                .doc
+                .grid()
+                .region_by_name("ball")
+                .is_some()
+        );
+        let (_, body) = http(addr, "GET", "/api/history", None);
+        let h: Value = serde_json::from_slice(&body).unwrap();
+        let entries = h["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{h}");
+        assert_eq!(entries[1]["rev"], 1, "{h}");
+        assert_eq!(entries[1]["tool"], "add_primitive", "{h}");
+        assert_eq!(h["cursor"], 1, "{h}");
+        assert!(h["can_undo"] == true, "{h}");
+
+        // What the model saw: the tool call round-trip and the auth header.
+        let (head1, body1) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(
+            head1
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-key-123"),
+            "auth header missing: {head1}"
+        );
+        let req1: Value = serde_json::from_str(&body1).unwrap();
+        assert_eq!(req1["model"], "test-model", "{req1}");
+        let ms = req1["messages"].as_array().unwrap();
+        let sys = ms[0]["content"].as_str().unwrap();
+        assert!(
+            sys.contains("ai-sculpt") && sys.contains("Будь краток."),
+            "{sys}"
+        );
+        assert_eq!(ms.last().unwrap()["role"], "user", "{req1}");
+        assert!(
+            ms.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("добавь шар")
+        );
+        let tools = req1["tools"].as_array().unwrap();
+        assert!(tools.len() >= 30, "tools: {}", tools.len());
+        let ts = serde_json::to_string(tools).unwrap();
+        assert!(
+            !ts.contains("$ref") && !ts.contains("\"definitions\""),
+            "raw schema sent: {ts:.200}"
+        );
+        assert!(!ts.contains("\"ui_messages\"") && !ts.contains("\"ui_reply\""));
+        let (_, body2) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let req2: Value = serde_json::from_str(&body2).unwrap();
+        let ms2 = req2["messages"].as_array().unwrap();
+        let tool_msg = ms2
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result sent back");
+        assert_eq!(tool_msg["tool_call_id"], "call_1", "{req2}");
+        let tc = tool_msg["content"].as_str().unwrap();
+        assert!(tc.contains("\"ok\":true") && tc.contains("сфера"), "{tc}");
+        assert!(
+            ms2.iter()
+                .any(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "call_1"),
+            "{req2}"
+        );
+
+        // Back to the external agent: pending messages are left for OpenCode.
+        let res = json!({"id": "external"});
+        let (_, body) = http(addr, "POST", "/api/agent", Some(&res.to_string()));
+        let res: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let body = json!({"text": "ещё одна правка"}).to_string();
+        let (_, body) = http(addr, "POST", "/api/messages", Some(&body));
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert!(!sculpt_mcp::agent::run_pending_once(&handle));
+        assert_eq!(sculpt_ops::ui::pending(&out).len(), 1);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30));
 
         sculpt_ops::ui::reset(&out);
         let _ = std::fs::remove_dir_all(&out);

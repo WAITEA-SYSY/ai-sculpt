@@ -9,6 +9,7 @@
 //! tools) so a person can inspect the model, select a part and leave a comment
 //! for the agent.
 
+pub mod agent;
 pub mod ui;
 
 use std::io::{self, BufRead, Write};
@@ -127,17 +128,29 @@ pub fn serve<R: BufRead, W: Write>(
 }
 
 /// Writes the current model snapshot for the web UI into `dir` (atomic rename):
-/// `published.field` plus `published.json` with the revision. Every pooled MCP
-/// worker publishes here, so the single process that serves the UI port always
-/// shows the latest model regardless of which worker handled the edit.
+/// `published.field` plus `published.json` with the revision, what produced it
+/// (`tool`, `summary`, `created_ms`) and the library model it belongs to
+/// (`model`, when known). Every pooled MCP worker publishes here, so the single
+/// process that serves the UI port always shows the latest model regardless of
+/// which worker handled the edit.
 pub fn publish_snapshot(session: &Session, dir: &Path, rev: u32) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let pid = std::process::id();
     let tmp_field = dir.join(format!("published.tmp.{pid}.field"));
     sculpt_sdf::field_io::write_field(&tmp_field, session.doc.grid())?;
     std::fs::rename(&tmp_field, dir.join("published.field"))?;
+    let mut meta = json!({ "rev": rev });
+    if let Ok(r) = session.doc.revision(rev) {
+        meta["tool"] = json!(r.op.tool);
+        meta["summary"] = json!(r.op.summary);
+        meta["created_ms"] = json!(r.created_ms);
+    }
+    if let Some(p) = &session.model_path {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        meta["model"] = json!(abs.to_string_lossy().replace('\\', "/"));
+    }
     let tmp_meta = dir.join(format!("published.tmp.{pid}.json"));
-    std::fs::write(&tmp_meta, json!({ "rev": rev }).to_string())?;
+    std::fs::write(&tmp_meta, meta.to_string())?;
     std::fs::rename(&tmp_meta, dir.join("published.json"))?;
     Ok(())
 }

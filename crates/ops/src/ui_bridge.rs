@@ -33,6 +33,10 @@ pub struct UiMessage {
     /// `{kind:"sphere", point_mm:[x,y,z], radius_mm}` (plus the surface point).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Value>,
+    /// Name of the agent that wrote an assistant reply (e.g. the built-in
+    /// studio agent's model label); `None` for external MCP replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// True once an assistant reply has answered this user message.
     #[serde(default)]
     pub answered: bool,
@@ -50,6 +54,9 @@ impl UiMessage {
         });
         if let Some(sel) = &self.selection {
             v["selection"] = sel.clone();
+        }
+        if let Some(agent) = &self.agent {
+            v["agent"] = json!(agent);
         }
         v
     }
@@ -152,6 +159,7 @@ pub fn post_user(out_dir: &Path, text: &str, selection: Option<Value>, rev: u32)
             ts_ms: now_ms(),
             rev,
             selection,
+            agent: None,
             answered: false,
         };
         inbox.messages.push(msg.clone());
@@ -163,6 +171,18 @@ pub fn post_user(out_dir: &Path, text: &str, selection: Option<Value>, rev: u32)
 /// unanswered ones when `to` is `None`) as answered. Returns the stored reply
 /// and how many user messages it answered.
 pub fn post_reply(out_dir: &Path, text: &str, to: Option<u32>, rev: u32) -> (UiMessage, u32) {
+    post_reply_by(out_dir, text, to, rev, None)
+}
+
+/// [`post_reply`] with the name of the agent that produced the reply (shown
+/// in the chat next to the reply; `None` = external MCP agent).
+pub fn post_reply_by(
+    out_dir: &Path,
+    text: &str,
+    to: Option<u32>,
+    rev: u32,
+    agent: Option<&str>,
+) -> (UiMessage, u32) {
     with_inbox(out_dir, |inbox| {
         let mut answered = 0u32;
         for m in inbox.messages.iter_mut() {
@@ -180,6 +200,7 @@ pub fn post_reply(out_dir: &Path, text: &str, to: Option<u32>, rev: u32) -> (UiM
             ts_ms: now_ms(),
             rev,
             selection: None,
+            agent: agent.map(str::to_string),
             answered: false,
         };
         inbox.messages.push(msg.clone());

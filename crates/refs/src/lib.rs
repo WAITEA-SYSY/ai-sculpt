@@ -16,6 +16,7 @@ pub use landmark::{
     LandmarkError, landmark_errors, landmark_errors_indexed, landmark_line, landmark_target,
     max_error, p95, region_anchor,
 };
+pub use mask::image_from_bytes;
 pub use mask::{
     Mask, MaskStats, boundary_pixels, chamfer_mm, decode_png, downsample_mask, encode_rgb_png,
     extract_mask_from_image, iou_masks, load_mask, load_rgb, mask_to_png, mask_to_reference_png,

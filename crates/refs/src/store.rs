@@ -276,6 +276,13 @@ impl RefStore {
         self.refs.is_empty()
     }
 
+    /// Removes a reference by id; returns `true` when it existed.
+    pub fn remove(&mut self, id: u32) -> bool {
+        let before = self.refs.len();
+        self.refs.retain(|r| r.id != id);
+        self.refs.len() != before
+    }
+
     /// Replaces (or adds) a landmark on a reference (matched by name).
     /// Returns the new count, or `None` for an unknown reference or a full
     /// landmark list (100 entries, which is never reached for a replace).

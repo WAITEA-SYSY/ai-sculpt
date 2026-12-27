@@ -18,38 +18,54 @@
 //!   `GET /api/raycast?ox&oy&oz&dx&dy&dz&max` (first SDF surface hit + normal,
 //!   used by the brush cursor and brush painting).
 //!
-//! Styles and library:
+//! Styles, references and library:
 //!
 //! * `POST /api/style` — `{region, color?, roughness?, metalness?, reset?}`;
+//! * `POST /api/refs/add?view=front&fit=silhouette` (raw PNG/JPEG/BMP body) —
+//!   uploads a photo as a reference view placed around the model; the
+//!   silhouette bbox (or the whole frame) is mapped onto the model bounds;
+//!   `POST /api/refs/delete` — `{id}`;
 //! * `GET /api/models` — library list (`<out>/models/*.field`, `<out>/*.field`);
 //! * `POST /api/models/open|save|new|delete`, `GET /api/models/preview?id=`;
 //! * `GET /api/refs`, `GET /api/ref/image?view=`, `GET /api/ref/mask?view=` —
 //!   reference images for the projected-texture surface mode;
 //! * `POST /api/render` — PNG body saved to `<out>/renders/render_<ms>.png`.
 //!
-//! Chat:
+//! History:
 //!
-//! * `GET /api/messages?since=N`, `POST /api/messages`.
+//! * `GET /api/history` — undo timeline of the local document (steps, cursor,
+//!   `can_undo` / `can_redo`, deltas); `POST /api/history/restore`
+//!   `{index}` or `{rev}` — rolls the model back to that step (a new revision
+//!   is appended, so the rollback itself can be undone);
+//! * `POST /api/history/undo` / `POST /api/history/redo` — one step back/forward.
+//!
+//! Chat and agents:
+//!
+//! * `GET /api/messages?since=N`, `POST /api/messages`;
+//! * `GET /api/agents`, `POST /api/agent` — choose who answers the chat:
+//!   `external` (an MCP agent through the inbox, default) or a built-in
+//!   OpenAI-compatible LLM profile from `opencode.json` / `<out>/agents.json`
+//!   (the runner only exists in the desktop studio process).
 //!
 //! **Two sources, latest edit wins.** A UI server has its own session (local
 //! model: opened from the library, style edits) and also sees snapshots
 //! published by MCP workers (`<out>/ui_published/published.field` +
 //! `published.json`). The published snapshot is shown while its file is newer
-//! than the last local action (or the server was never claimed locally); any
-//! local action (open, new, style, save, `claim_local` of the desktop app)
-//! switches the view to the local session. Local edits first adopt the shown
-//! published snapshot, so styling a model an agent just built continues from
-//! that model. Chat messages live in `<out>/ui_inbox.json` (shared by every
-//! process).
+//! than the last local action (or the server was never claimed locally); a
+//! newer published snapshot is adopted into the local document as a new
+//! revision (by the studio's sync loop or on the next local action), so the
+//! undo history covers agent edits too. Chat messages live in
+//! `<out>/ui_inbox.json` (shared by every process).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::agent::{self, AgentCache};
 use glam::{IVec3, Vec3};
 use sculpt_ops::{Document, Session, library, ui};
 use sculpt_refs::{RefImage, WorldRect};
@@ -77,6 +93,10 @@ impl UiHandle {
         format!("http://{}", self.addr)
     }
 
+    pub(crate) fn state(&self) -> &Arc<UiState> {
+        &self.state
+    }
+
     /// Makes the server's own session the shown model (desktop app startup).
     pub fn claim_local(&self) {
         touch_local(&self.state);
@@ -91,16 +111,17 @@ impl UiHandle {
         {
             let mut s = lock_session(&self.state.shared);
             s.doc = doc;
+            s.model_path = Some(path.to_path_buf());
         }
         self.state.local_gen.fetch_add(1, Ordering::Relaxed);
-        set_local_model(&self.state, Some(path.to_path_buf()));
+        history_reset(&self.state, 0);
         touch_local(&self.state);
         Ok(())
     }
 
     /// Path of the model currently open in the local session.
     pub fn local_model_path(&self) -> Option<PathBuf> {
-        lock_local_model(&self.state).clone()
+        lock_session(&self.state.shared).model_path.clone()
     }
 
     /// Revision of the local session.
@@ -111,6 +132,12 @@ impl UiHandle {
     /// True when the UI currently shows the local session (not a published snapshot).
     pub fn showing_local(&self) -> bool {
         !current_view(&self.state).published
+    }
+
+    /// Adopts a newer published agent snapshot into the local document as a
+    /// new revision (and a new undo step). Returns true when one was adopted.
+    pub fn sync_published(&self) -> bool {
+        sync_published(&self.state)
     }
 
     /// Saves the local session's field to `path` atomically (plus the
@@ -125,10 +152,10 @@ impl UiHandle {
     }
 }
 
-struct UiState {
-    shared: Arc<Mutex<Session>>,
+pub(crate) struct UiState {
+    pub(crate) shared: Arc<Mutex<Session>>,
     /// `<out>` directory shared by all workers (chat inbox, library, renders).
-    out_dir: PathBuf,
+    pub(crate) out_dir: PathBuf,
     /// `<out>/ui_published` written by MCP workers after each edit.
     publish_dir: PathBuf,
     view: Mutex<ViewCache>,
@@ -137,8 +164,24 @@ struct UiState {
     local_touched_ms: AtomicU64,
     /// Generation of the local document (bumped when the document is replaced).
     local_gen: AtomicU64,
-    /// `.field` path of the model open in the local session (`None` = unsaved).
-    local_model: Mutex<Option<PathBuf>>,
+    /// Undo timeline of the local document (steps the user can return to).
+    history: Mutex<Timeline>,
+    /// Cached built-in agent profiles (loaded from the config on demand).
+    pub(crate) agent_cache: Mutex<AgentCache>,
+    /// True when the built-in agent runner lives in this process (desktop studio).
+    pub(crate) builtin_agent: AtomicBool,
+    /// True while the built-in agent is working on a chat message.
+    pub(crate) agent_busy: AtomicBool,
+}
+
+/// Undo timeline: revision ids of the local document the user has visited
+/// (chronological) and the cursor of the current state. Restoring a step
+/// appends a rollback revision to the document but only moves the cursor here;
+/// a new edit truncates the redo tail and appends a new step.
+#[derive(Default)]
+pub(crate) struct Timeline {
+    pub(crate) entries: Vec<u32>,
+    pub(crate) cursor: usize,
 }
 
 #[derive(Default)]
@@ -177,7 +220,7 @@ fn mtime_ms(path: &Path) -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-fn lock_session(shared: &Mutex<Session>) -> MutexGuard<'_, Session> {
+pub(crate) fn lock_session(shared: &Mutex<Session>) -> MutexGuard<'_, Session> {
     shared.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -185,16 +228,57 @@ fn lock_view(state: &UiState) -> MutexGuard<'_, ViewCache> {
     state.view.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn lock_local_model(state: &UiState) -> MutexGuard<'_, Option<PathBuf>> {
-    state.local_model.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-fn touch_local(state: &UiState) {
+pub(crate) fn touch_local(state: &UiState) {
     state.local_touched_ms.store(now_ms(), Ordering::Relaxed);
 }
 
-fn set_local_model(state: &UiState, path: Option<PathBuf>) {
-    *lock_local_model(state) = path;
+fn lock_history(state: &UiState) -> MutexGuard<'_, Timeline> {
+    state.history.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Makes sure the undo timeline has a starting point. Called with the document
+/// before a new revision is appended (or from readers when it is empty).
+pub(crate) fn history_ensure(state: &UiState, doc: &Document) {
+    let mut h = lock_history(state);
+    if h.entries.is_empty() {
+        h.entries.push(doc.current_id());
+        h.cursor = 0;
+    } else if h.cursor >= h.entries.len() {
+        h.cursor = h.entries.len() - 1;
+    }
+}
+
+/// Starts a fresh timeline at `rev` (the document was replaced).
+fn history_reset(state: &UiState, rev: u32) {
+    let mut h = lock_history(state);
+    h.entries = vec![rev];
+    h.cursor = 0;
+}
+
+/// Records a freshly committed revision as a new undo step (drops the redo tail).
+pub(crate) fn history_push(state: &UiState, rev: u32) {
+    let mut h = lock_history(state);
+    if h.entries.is_empty() {
+        h.entries.push(rev);
+        h.cursor = 0;
+        return;
+    }
+    let cur = h.cursor;
+    h.entries.truncate(cur + 1);
+    if h.entries.last() != Some(&rev) {
+        h.entries.push(rev);
+    }
+    h.cursor = h.entries.len() - 1;
+}
+
+/// Path equality for model files (canonical, case-insensitive on Windows).
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = c.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    norm(a) == norm(b)
 }
 
 fn published_rev(publish_dir: &Path) -> Option<u32> {
@@ -285,21 +369,55 @@ fn current_mesh(state: &UiState) -> Option<Arc<Mesh>> {
     Some(mesh)
 }
 
-/// If the UI shows a published snapshot, loads it into the local session so a
-/// local edit continues from the shown model.
-fn adopt_published(state: &UiState) {
+/// If the UI should show a published agent snapshot that is newer than the
+/// local session, adopts it into the local document as a new revision (so the
+/// studio's undo history covers agent edits too) and records it in the undo
+/// timeline. Autosave stays on the open library file only when the agent
+/// edited that same file (`published.json` carries the worker's model path).
+/// Returns true when a snapshot was adopted.
+pub(crate) fn sync_published(state: &UiState) -> bool {
     if !published_wins(state) {
-        return;
+        return false;
     }
-    if let Ok(grid) = field_io::read_field(state.publish_dir.join("published.field")) {
-        {
-            let mut s = lock_session(&state.shared);
-            s.doc = Document::from_grid(grid);
-        }
-        state.local_gen.fetch_add(1, Ordering::Relaxed);
-        // The agent's model is not a file of the library: keep autosave away.
-        set_local_model(state, None);
+    let Some((pub_rev, _mtime)) = published_snapshot(&state.publish_dir) else {
+        return false;
+    };
+    let Ok(grid) = field_io::read_field(state.publish_dir.join("published.field")) else {
+        return false;
+    };
+    let meta: Value = fs::read_to_string(state.publish_dir.join("published.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    let tool = meta
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent");
+    let summary = match meta
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => format!("внешний агент: {s}"),
+        None => format!("внешний агент: правка модели (ревизия {pub_rev})"),
+    };
+    let pub_model = meta.get("model").and_then(Value::as_str).map(PathBuf::from);
+    let mut s = lock_session(&state.shared);
+    history_ensure(state, &s.doc);
+    let same = match (&s.model_path, &pub_model) {
+        (Some(a), Some(b)) => same_path(a, b),
+        _ => false,
+    };
+    let new_rev = s.doc.commit(tool, summary, grid);
+    history_push(state, new_rev);
+    if !same {
+        // The agent's model is not the open library file: keep autosave away.
+        s.model_path = None;
     }
+    drop(s);
+    touch_local(state);
+    true
 }
 
 /// Region label at a world point (mm): the most frequent non-zero label among
@@ -513,6 +631,12 @@ fn save_refs_sidecar(doc: &Document, field: &Path) -> std::io::Result<()> {
     }
     let with_rgb: Vec<&RefImage> = doc.refs.all().iter().filter(|r| r.rgb.is_some()).collect();
     if with_rgb.is_empty() {
+        // No photo references left: clear the sidecar so it cannot point at
+        // the image files that were just removed.
+        fs::write(
+            refs_sidecar(field).unwrap_or_else(|| dir.join("refs.json")),
+            json!({"refs": []}).to_string(),
+        )?;
         return Ok(());
     }
     let mut arr = Vec::new();
@@ -564,9 +688,10 @@ fn open_model(state: &UiState, id: &str) -> Result<Value, String> {
     {
         let mut s = lock_session(&state.shared);
         s.doc = doc;
+        s.model_path = Some(path.clone());
     }
     state.local_gen.fetch_add(1, Ordering::Relaxed);
-    set_local_model(state, Some(path.clone()));
+    history_reset(state, 0);
     touch_local(state);
     Ok(
         json!({"ok": true, "name": name, "regions": regions, "refs": refs, "path": path.to_string_lossy().replace('\\', "/")}),
@@ -578,9 +703,10 @@ fn new_model(state: &UiState, cell_mm: Option<f32>) -> Value {
     {
         let mut s = lock_session(&state.shared);
         s.doc = Document::new(h, 4.0);
+        s.model_path = None;
     }
     state.local_gen.fetch_add(1, Ordering::Relaxed);
-    set_local_model(state, None);
+    history_reset(state, 0);
     touch_local(state);
     json!({"ok": true, "cell_mm": h})
 }
@@ -589,21 +715,21 @@ fn save_model(state: &UiState, name: &str) -> Result<Value, String> {
     let Some(path) = library::model_file(&state.out_dir, name) else {
         return Err("имя модели: 1..64 символов (буквы, цифры, пробел, - _ .), не с точки".into());
     };
-    adopt_published(state);
+    let _ = sync_published(state);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let s = lock_session(&state.shared);
+    let mut s = lock_session(&state.shared);
     let tmp = path.with_extension("field.tmp");
     let n =
         field_io::write_field(&tmp, s.doc.grid()).map_err(|e| format!("{}: {e}", tmp.display()))?;
     fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     let _ = save_refs_sidecar(&s.doc, &path);
+    s.model_path = Some(path.clone());
     drop(s);
     let clean = library::sanitize_name(name).unwrap_or_default();
     let id = format!("models/{clean}.field");
     let _ = fs::remove_file(library::preview_file(&state.out_dir, &id));
-    set_local_model(state, Some(path.clone()));
     touch_local(state);
     Ok(
         json!({"ok": true, "id": id, "name": clean, "path": path.to_string_lossy().replace('\\', "/"), "bytes": n}),
@@ -620,7 +746,7 @@ fn delete_model(state: &UiState, id: &str) -> Result<Value, String> {
     if !m.removable {
         return Err("удалять можно только модели из каталога models/".into());
     }
-    if let Some(cur) = lock_local_model(state).clone()
+    if let Some(cur) = lock_session(&state.shared).model_path.clone()
         && cur == m.path
     {
         return Err("модель открыта сейчас: сначала откройте другую".into());
@@ -674,8 +800,9 @@ fn apply_style(state: &UiState, v: &Value) -> Result<Value, String> {
         return Err("region обязателен".into());
     }
     let reset = v.get("reset").and_then(Value::as_bool) == Some(true);
-    adopt_published(state);
+    let _ = sync_published(state);
     let mut s = lock_session(&state.shared);
+    history_ensure(state, &s.doc);
     let g0 = s.doc.grid().clone();
     let Some(r) = g0.region_by_name(&region) else {
         return Err(format!("регион «{region}» не найден"));
@@ -733,6 +860,7 @@ fn apply_style(state: &UiState, v: &Value) -> Result<Value, String> {
         )
     };
     s.doc.commit("region_style", summary, g);
+    history_push(state, s.doc.current_id());
     touch_local(state);
     Ok(json!({
         "ok": true,
@@ -743,35 +871,293 @@ fn apply_style(state: &UiState, v: &Value) -> Result<Value, String> {
     }))
 }
 
+// ---------------------------------------------------------------------------
+// References: uploaded photos, listing and deletion
+// ---------------------------------------------------------------------------
+
+fn ref_item(r: &RefImage) -> Value {
+    let frac = r.stats().foreground_frac;
+    json!({
+        "id": r.id,
+        "view": r.view,
+        "width": r.width,
+        "height": r.height,
+        "has_image": r.rgb.is_some(),
+        "foreground_frac": (frac * 1000.0).round() / 1000.0,
+        "world_rect_mm": {
+            "origin": r.rect.origin.to_array(),
+            "u_mm": r.rect.u_mm.to_array(),
+            "v_mm": r.rect.v_mm.to_array(),
+        },
+        "preview": if r.rgb.is_some() {
+            Some(format!("/api/ref/image?id={}", r.id))
+        } else {
+            None
+        },
+    })
+}
+
+fn refs_list(refs: &[RefImage]) -> Value {
+    json!({"refs": refs.iter().map(ref_item).collect::<Vec<_>>()})
+}
+
 fn refs_json(state: &UiState) -> Value {
-    if published_wins(state) {
-        // Published snapshots carry geometry only; references live in the
-        // local session of the desktop app.
-        return refs_list(&[]);
-    }
+    let _ = sync_published(state);
     let s = lock_session(&state.shared);
     refs_list(s.doc.refs.all())
 }
 
-fn refs_list(refs: &[RefImage]) -> Value {
-    let items: Vec<Value> = refs
+/// View names accepted for uploaded photos.
+const REF_VIEWS: [&str; 5] = ["front", "right", "back", "left", "top"];
+
+/// Model-space frame of a view: `(u_dir, v_dir, corner, extent_u, extent_v)` —
+/// `u_dir` is image right, `v_dir` is image down (unit vectors), `corner` is
+/// the world point of the model's bounding-box corner that becomes the image's
+/// top-left, and the extents are the model sizes along u and v in mm.
+fn ref_view_frame(view: &str, bmin: Vec3, bmax: Vec3) -> Option<(Vec3, Vec3, Vec3, f32, f32)> {
+    let c = (bmin + bmax) * 0.5;
+    let (dx, dy, dz) = (bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z);
+    match view {
+        "front" => Some((Vec3::X, -Vec3::Z, Vec3::new(bmin.x, c.y, bmax.z), dx, dz)),
+        "back" => Some((-Vec3::X, -Vec3::Z, Vec3::new(bmax.x, c.y, bmax.z), dx, dz)),
+        "right" => Some((Vec3::Y, -Vec3::Z, Vec3::new(c.x, bmin.y, bmax.z), dy, dz)),
+        "left" => Some((-Vec3::Y, -Vec3::Z, Vec3::new(c.x, bmax.y, bmax.z), dy, dz)),
+        "top" => Some((Vec3::X, -Vec3::Y, Vec3::new(bmin.x, bmax.y, c.z), dx, dy)),
+        _ => None,
+    }
+}
+
+/// Decodes an uploaded photo and adds it as the reference view `view`.
+/// `fit = "silhouette"` maps the extracted silhouette's bounding box onto the
+/// model's bounds in that view; `fit = "frame"` maps the whole photo frame.
+/// An existing reference with the same view is replaced.
+fn add_ref(state: &UiState, bytes: &[u8], view: &str, fit: &str) -> Result<Value, String> {
+    let view = view.trim();
+    if !REF_VIEWS.contains(&view) {
+        return Err(format!("view: одно из {}", REF_VIEWS.join(", ")));
+    }
+    let fit = if fit.is_empty() { "silhouette" } else { fit };
+    if !matches!(fit, "silhouette" | "frame") {
+        return Err("fit: silhouette или frame".into());
+    }
+    if bytes.is_empty() {
+        return Err("пустое изображение".into());
+    }
+    // Photos are kept at most 1536 px on the long side: plenty for texture
+    // projection and silhouette fitting, small enough for the sidecar PNGs.
+    let (w, h, rgb, mask_opt) =
+        sculpt_refs::image_from_bytes(bytes, 1536).map_err(|e| e.to_string())?;
+    let mask_auto = mask_opt.is_some();
+    let mask = mask_opt.unwrap_or_else(|| sculpt_refs::Mask::filled(w, h, true));
+    let _ = sync_published(state);
+    let mut s = lock_session(&state.shared);
+    history_ensure(state, &s.doc);
+    // An empty document still accepts photos: the frame is a 100 mm cube.
+    let (bmin, bmax) = match s.doc.grid().bounds_mm() {
+        Some(b) => (b.min, b.max),
+        None => (Vec3::splat(-50.0), Vec3::splat(50.0)),
+    };
+    let (u_dir, v_dir, corner, ext_u, ext_v) =
+        ref_view_frame(view, bmin, bmax).ok_or("неизвестный вид")?;
+    let (sx, sy, x0, y0) = match (fit, mask.bbox()) {
+        ("silhouette", Some(bb)) => {
+            let bw = (bb[2] - bb[0] + 1).max(1) as f32;
+            let bh = (bb[3] - bb[1] + 1).max(1) as f32;
+            (
+                ext_u.max(1.0) / bw,
+                ext_v.max(1.0) / bh,
+                bb[0] as f32,
+                bb[1] as f32,
+            )
+        }
+        _ => (
+            ext_u.max(1.0) / (w.max(1) as f32),
+            ext_v.max(1.0) / (h.max(1) as f32),
+            0.0,
+            0.0,
+        ),
+    };
+    let origin = corner - u_dir * (x0 * sx) - v_dir * (y0 * sy);
+    let rect = WorldRect {
+        origin,
+        u_mm: u_dir * (w as f32 * sx),
+        v_mm: v_dir * (h as f32 * sy),
+    };
+    let old: Vec<u32> = s
+        .doc
+        .refs
+        .all()
         .iter()
-        .map(|r| {
-            json!({
-                "id": r.id,
-                "view": r.view,
-                "width": r.width,
-                "height": r.height,
-                "has_image": r.rgb.is_some(),
-                "world_rect_mm": {
-                    "origin": r.rect.origin.to_array(),
-                    "u_mm": r.rect.u_mm.to_array(),
-                    "v_mm": r.rect.v_mm.to_array(),
-                },
-            })
+        .filter(|r| r.view == view)
+        .map(|r| r.id)
+        .collect();
+    let replaced = !old.is_empty();
+    for id in old {
+        s.doc.refs.remove(id);
+    }
+    let id = s.doc.refs.add(view, rect, "upload", mask.clone());
+    s.doc.refs.set_rgb(id, rgb);
+    if let Some(path) = s.model_path.clone() {
+        let _ = save_refs_sidecar(&s.doc, &path);
+    }
+    let item = ref_item(s.doc.refs.get(id).expect("fresh reference"));
+    let bbox_px = s.doc.refs.get(id).and_then(|r| r.stats().bbox_px);
+    drop(s);
+    touch_local(state);
+    Ok(json!({
+        "ok": true,
+        "ref_id": id,
+        "ref": item,
+        "fit": fit,
+        "mask_auto": mask_auto,
+        "replaced": replaced,
+        "bbox_px": bbox_px,
+        "pixel_mm": [(sx * 1000.0).round() / 1000.0, (sy * 1000.0).round() / 1000.0],
+    }))
+}
+
+fn delete_ref(state: &UiState, v: &Value) -> Result<Value, String> {
+    let id = v
+        .get("id")
+        .and_then(Value::as_u64)
+        .map(|x| x as u32)
+        .ok_or("id обязателен")?;
+    let _ = sync_published(state);
+    let mut s = lock_session(&state.shared);
+    if s.doc.refs.get(id).is_none() {
+        return Err(format!("референс #{id} не найден"));
+    }
+    s.doc.refs.remove(id);
+    if let Some(path) = s.model_path.clone() {
+        let _ = save_refs_sidecar(&s.doc, &path);
+    }
+    let list = refs_list(s.doc.refs.all());
+    drop(s);
+    touch_local(state);
+    Ok(json!({"ok": true, "removed": id, "refs": list["refs"]}))
+}
+
+// ---------------------------------------------------------------------------
+// Undo history
+// ---------------------------------------------------------------------------
+
+fn history_json(state: &UiState) -> Value {
+    let _ = sync_published(state);
+    let s = lock_session(&state.shared);
+    let doc = &s.doc;
+    history_ensure(state, doc);
+    let h = lock_history(state);
+    let entries: Vec<Value> = h
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, &rev)| match doc.revision(rev) {
+            Ok(r) => {
+                let delta = r.op.delta.map(|d| {
+                    json!({
+                        "volume_delta_mm3": (d.volume_delta_mm3 as f64 * 10.0).round() / 10.0,
+                        "iou_prev": (d.iou_prev as f64 * 1000.0).round() / 1000.0,
+                    })
+                });
+                json!({
+                    "index": i,
+                    "rev": rev,
+                    "tool": r.op.tool,
+                    "summary": r.op.summary,
+                    "created_ms": r.created_ms,
+                    "delta": delta,
+                    "current": i == h.cursor,
+                })
+            }
+            Err(_) => json!({
+                "index": i, "rev": rev, "tool": "?", "summary": "ревизия недоступна",
+                "current": i == h.cursor,
+            }),
         })
         .collect();
-    json!({"refs": items})
+    json!({
+        "rev": doc.current_id(),
+        "total_revisions": doc.len(),
+        "cursor": h.cursor,
+        "can_undo": h.cursor > 0,
+        "can_redo": h.cursor + 1 < h.entries.len(),
+        "entries": entries,
+    })
+}
+
+fn history_restore(
+    state: &UiState,
+    index: Option<usize>,
+    rev: Option<u32>,
+) -> Result<Value, String> {
+    let _ = sync_published(state);
+    if index.is_none() && rev.is_none() {
+        return Err("нужен index или rev".into());
+    }
+    let mut s = lock_session(&state.shared);
+    history_ensure(state, &s.doc);
+    let mut h = lock_history(state);
+    let idx = match index {
+        Some(i) => {
+            if i >= h.entries.len() {
+                return Err(format!("шаг {i} вне истории (всего {})", h.entries.len()));
+            }
+            i
+        }
+        None => {
+            let r = rev.unwrap_or(0);
+            match h.entries.iter().position(|&x| x == r) {
+                Some(i) => i,
+                None => {
+                    s.doc.revision(r).map_err(|e| e.to_string())?;
+                    // A document revision outside the timeline: make it the
+                    // current step right after the cursor.
+                    let cur = h.cursor;
+                    h.entries.truncate(cur + 1);
+                    h.entries.push(r);
+                    h.cursor = h.entries.len() - 1;
+                    h.cursor
+                }
+            }
+        }
+    };
+    let target = h.entries[idx];
+    if idx == h.cursor {
+        return Ok(json!({
+            "ok": true, "unchanged": true, "index": idx,
+            "rev": s.doc.current_id(), "state_rev": target,
+        }));
+    }
+    // Rollback appends a revision holding the target grid; the timeline keeps
+    // its steps, so the rollback itself can be undone (redo).
+    let summary = format!("возврат к шагу {} (ревизия {target})", idx);
+    let new_rev = s.doc.rollback(target).map_err(|e| e.to_string())?;
+    h.cursor = idx;
+    drop(h);
+    drop(s);
+    touch_local(state);
+    Ok(json!({
+        "ok": true, "unchanged": false, "rev": new_rev,
+        "state_rev": target, "index": idx, "summary": summary,
+    }))
+}
+
+fn history_step(state: &UiState, delta: i32) -> Result<Value, String> {
+    let _ = sync_published(state);
+    let (cur, len) = {
+        let s = lock_session(&state.shared);
+        history_ensure(state, &s.doc);
+        let h = lock_history(state);
+        (h.cursor as i32, h.entries.len() as i32)
+    };
+    let target = cur + delta;
+    if target < 0 {
+        return Err("отменять нечего".into());
+    }
+    if target >= len {
+        return Err("возвращать нечего".into());
+    }
+    history_restore(state, Some(target as usize), None)
 }
 
 /// Reference selected by `?id=` or `?view=` in the local session.
@@ -793,9 +1179,6 @@ fn ref_image_png(
     state: &UiState,
     params: &std::collections::BTreeMap<String, String>,
 ) -> Option<Vec<u8>> {
-    if published_wins(state) {
-        return None;
-    }
     let s = lock_session(&state.shared);
     let r = find_ref(&s, params)?;
     let rgb = r.rgb.as_ref()?;
@@ -807,9 +1190,6 @@ fn ref_mask_png(
     state: &UiState,
     params: &std::collections::BTreeMap<String, String>,
 ) -> Option<Vec<u8>> {
-    if published_wins(state) {
-        return None;
-    }
     let s = lock_session(&state.shared);
     let r = find_ref(&s, params)?;
     Some(sculpt_refs::mask_to_png(&r.mask))
@@ -877,7 +1257,7 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                 })
                 .collect();
             let criteria = lock_session(&state.shared).doc.criteria.len();
-            let local = lock_local_model(state).clone();
+            let local = lock_session(&state.shared).model_path.clone();
             let local_json = local.as_ref().map(|p| {
                 let name = p
                     .file_stem()
@@ -904,6 +1284,7 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                     "last_id": ui::last_id(&state.out_dir),
                     "pending": ui::pending(&state.out_dir).len(),
                 },
+                "agent": agent::meta_json(state),
             }))
         }
         ("GET", "/api/mesh.glb") => {
@@ -1064,8 +1445,59 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
             },
             None => HttpReply::Empty,
         },
+        ("POST", "/api/refs/add") => {
+            let view = params.get("view").map(String::as_str).unwrap_or("front");
+            let fit = params
+                .get("fit")
+                .map(String::as_str)
+                .unwrap_or("silhouette");
+            HttpReply::Json(match add_ref(state, body, view, fit) {
+                Ok(j) => j,
+                Err(e) => json!({"ok": false, "error": e}),
+            })
+        }
+        ("POST", "/api/refs/delete") => {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return HttpReply::Json(json!({"ok": false, "error": "invalid JSON body"}));
+            };
+            HttpReply::Json(match delete_ref(state, &v) {
+                Ok(j) => j,
+                Err(e) => json!({"ok": false, "error": e}),
+            })
+        }
+        ("GET", "/api/history") => HttpReply::Json(history_json(state)),
+        ("POST", "/api/history/restore") => {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return HttpReply::Json(json!({"ok": false, "error": "invalid JSON body"}));
+            };
+            let index = v.get("index").and_then(Value::as_u64).map(|x| x as usize);
+            let rev = v.get("rev").and_then(Value::as_u64).map(|x| x as u32);
+            HttpReply::Json(match history_restore(state, index, rev) {
+                Ok(j) => j,
+                Err(e) => json!({"ok": false, "error": e}),
+            })
+        }
+        ("POST", "/api/history/undo") => HttpReply::Json(match history_step(state, -1) {
+            Ok(j) => j,
+            Err(e) => json!({"ok": false, "error": e}),
+        }),
+        ("POST", "/api/history/redo") => HttpReply::Json(match history_step(state, 1) {
+            Ok(j) => j,
+            Err(e) => json!({"ok": false, "error": e}),
+        }),
+        ("GET", "/api/agents") => HttpReply::Json(agent::agents_json(state)),
+        ("POST", "/api/agent") => {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return HttpReply::Json(json!({"ok": false, "error": "invalid JSON body"}));
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or("external");
+            HttpReply::Json(match agent::select_agent(state, id) {
+                Ok(j) => j,
+                Err(e) => json!({"ok": false, "error": e}),
+            })
+        }
         ("GET", "/api/models") => {
-            let cur = lock_local_model(state).clone();
+            let cur = lock_session(&state.shared).model_path.clone();
             let models: Vec<Value> = library::list_models(&state.out_dir)
                 .iter()
                 .map(|m| {
@@ -1251,7 +1683,10 @@ pub fn start(shared: Arc<Mutex<Session>>, port: u16) -> std::io::Result<UiHandle
         view: Mutex::new(ViewCache::default()),
         local_touched_ms: AtomicU64::new(0),
         local_gen: AtomicU64::new(0),
-        local_model: Mutex::new(None),
+        history: Mutex::new(Timeline::default()),
+        agent_cache: Mutex::new(AgentCache::default()),
+        builtin_agent: AtomicBool::new(false),
+        agent_busy: AtomicBool::new(false),
     });
     eprintln!("ai-sculpt UI: http://{addr}");
     let server_state = state.clone();

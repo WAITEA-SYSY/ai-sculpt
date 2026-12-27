@@ -111,6 +111,10 @@ impl Response {
 pub struct Session {
     pub doc: Document,
     pub out_dir: PathBuf,
+    /// Library model this session is working on (`load_model` / `save_model`
+    /// set it; the studio sets it when a model is opened). Published with the
+    /// UI snapshot so the studio knows whether an agent edited the same file.
+    pub model_path: Option<PathBuf>,
     next_artifact: u32,
 }
 
@@ -119,6 +123,7 @@ impl Session {
         Self {
             doc: Document::new(h, band_cells),
             out_dir: out_dir.into(),
+            model_path: None,
             next_artifact: 0,
         }
     }
@@ -127,6 +132,7 @@ impl Session {
         Self {
             doc,
             out_dir: out_dir.into(),
+            model_path: None,
             next_artifact: 0,
         }
     }
@@ -1333,6 +1339,25 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     })
                 })
                 .collect();
+            let refs_list: Vec<Value> = doc
+                .refs
+                .all()
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": r.id,
+                        "view": r.view,
+                        "width": r.width,
+                        "height": r.height,
+                        "has_image": r.rgb.is_some(),
+                        "world_rect_mm": {
+                            "origin": v3_json(r.rect.origin, 2),
+                            "u_mm": v3_json(r.rect.u_mm, 2),
+                            "v_mm": v3_json(r.rect.v_mm, 2),
+                        },
+                    })
+                })
+                .collect();
             let data = json!({
                 "rev": doc.current_id(),
                 "cell_mm": g.h,
@@ -1344,6 +1369,8 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 "volume_mm3": round(mp.volume_mm3, 1),
                 "regions": regions,
                 "region_count": g.regions.len(),
+                "refs": refs_list,
+                "ref_count": doc.refs.len(),
                 "criteria_count": doc.criteria.len(),
             });
             let summary = format!(
@@ -3354,6 +3381,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             // criteria of the previous model must not linger.
             session.doc.criteria.clear();
             session.doc.refs = refs::RefStore::new();
+            session.model_path = Some(path.clone());
             edited("load_model", grid, data, summary)
         }
         "save_model" => {
@@ -3374,6 +3402,7 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 .map_err(|e| ToolError::new("IO", format!("{}: {e}", path.display())))?;
             std::fs::rename(&tmp, &path)
                 .map_err(|e| ToolError::new("IO", format!("{}: {e}", path.display())))?;
+            session.model_path = Some(path.clone());
             let id = format!(
                 "models/{}.field",
                 crate::library::sanitize_name(&a.name).unwrap_or_default()

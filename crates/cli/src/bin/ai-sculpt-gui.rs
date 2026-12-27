@@ -5,8 +5,11 @@
 //! The window shows the UI server hosted in this process (`ui::start`): the
 //! server owns a local session (open/save models from the library, edit
 //! colours) and also displays snapshots published by MCP workers (agent
-//! edits) — whichever changed last. The local model is saved back
-//! automatically whenever its revision changes.
+//! edits) — whichever changed last; newer published snapshots are adopted into
+//! the local document as revisions, so the studio's undo history covers agent
+//! edits too. The local model is saved back automatically whenever its
+//! revision changes. `agent::start_runner` answers chat messages when a
+//! built-in agent profile is selected in the window.
 //!
 //! ```text
 //! ai-sculpt-gui [--doc model.field] [--port 8765] [--out out]
@@ -143,6 +146,11 @@ fn main() {
         eprintln!("не удалось открыть {}: {e}", p.display());
         std::process::exit(1);
     }
+    // Studio runner: adopts newer published agent snapshots into the undo
+    // history and answers chat messages when a built-in agent is selected in
+    // the window (the choice is stored in <out>/ui_agent.json; default is the
+    // external MCP agent through the inbox).
+    sculpt_mcp::agent::start_runner(handle.clone());
     let url = handle.url();
     println!("ai-sculpt studio: {url}");
     println!("каталог: {}", out.display());

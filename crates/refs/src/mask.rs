@@ -146,6 +146,40 @@ pub fn extract_mask_from_image(img: &image::DynamicImage) -> Result<Mask, RefErr
     Ok(mask)
 }
 
+/// Decodes PNG/JPEG/BMP bytes (EXIF orientation applied) and downscales the
+/// image so its longer side is at most `max_side` pixels (`0` = keep the
+/// original size). Returns RGB8 pixels `(width, height, rgb)` and the
+/// silhouette mask when the object separates from the background (`None` when
+/// extraction fails, e.g. a busy photo background).
+pub fn image_from_bytes(
+    bytes: &[u8],
+    max_side: usize,
+) -> Result<(usize, usize, Vec<u8>, Option<Mask>), RefError> {
+    use image::ImageDecoder as _;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| RefError::Image(e.to_string()))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| RefError::Image(e.to_string()))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| RefError::Image(e.to_string()))?;
+    img.apply_orientation(orientation);
+    if max_side > 0 && (img.width() as usize > max_side || img.height() as usize > max_side) {
+        img = img.thumbnail(max_side as u32, max_side as u32);
+    }
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 {
+        return Err(RefError::Image("изображение пустое".into()));
+    }
+    let mask = extract_mask_from_image(&img).ok();
+    let rgb = img.to_rgb8().into_raw();
+    Ok((w, h, rgb, mask))
+}
+
 /// Loads an image file (PNG/JPEG/BMP) and extracts its silhouette mask.
 pub fn load_mask(path: &Path) -> Result<Mask, RefError> {
     let img = image::open(path)

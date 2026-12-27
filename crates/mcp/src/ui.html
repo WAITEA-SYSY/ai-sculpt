@@ -127,6 +127,45 @@
   #status { flex: none; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
   #status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; margin-right: 4px; }
   #status .dot.wait { background: var(--accent); }
+  /* photo references */
+  .reflist { display: flex; flex-direction: column; gap: 5px; margin-top: 7px; max-height: 158px; overflow-y: auto; padding-right: 2px; }
+  .refitem { display: flex; align-items: center; gap: 7px; padding: 4px 5px; border: 1px solid var(--line); border-radius: 8px; background: #14171c; cursor: pointer; }
+  .refitem:hover { border-color: #4a5568; background: #171b22; }
+  .refitem.active { border-color: rgba(255,154,60,.7); box-shadow: 0 0 0 1px rgba(255,154,60,.25) inset; }
+  .refitem img { width: 40px; height: 40px; object-fit: contain; border-radius: 5px; background: #1d222a; flex: none; }
+  .refitem .rinfo { flex: 1; min-width: 0; font-size: 12px; }
+  .refitem .rinfo b { font-weight: 600; }
+  .refitem .rinfo small { display: block; color: var(--muted); font-size: 10.5px; margin-top: 1px; }
+  .refitem .rdel { padding: 1px 7px; font-size: 13px; line-height: 1.2; }
+  #dropHint { position: absolute; inset: 12px; border: 2px dashed var(--accent); border-radius: 14px; background: rgba(255,154,60,.10); color: var(--text); display: none; align-items: center; justify-content: center; font-size: 16px; pointer-events: none; z-index: 5; }
+  #dropHint.on { display: flex; }
+
+  /* history panel */
+  .panel { position: absolute; top: 52px; right: 12px; width: 336px; max-height: calc(100% - 76px); overflow-y: auto; background: rgba(20,23,28,.97); border: 1px solid var(--line2); border-radius: 12px; padding: 10px 11px; z-index: 6; box-shadow: 0 12px 34px rgba(0,0,0,.45); backdrop-filter: blur(6px); }
+  .panelhead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+  .panelhead b { font-size: 13px; }
+  .panelhead .ghost { padding: 1px 8px; font-size: 14px; line-height: 1.2; }
+  .hrow { display: flex; gap: 7px; padding: 6px 7px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; align-items: flex-start; }
+  .hrow + .hrow { margin-top: 2px; }
+  .hrow:hover { background: #1d222b; border-color: var(--line2); }
+  .hrow.cur { background: rgba(255,154,60,.12); border-color: rgba(255,154,60,.45); cursor: default; }
+  .hrow.cur:hover { background: rgba(255,154,60,.12); border-color: rgba(255,154,60,.45); }
+  .hrow.future { opacity: .62; }
+  .hrow .hrev { font-size: 11px; color: var(--muted); min-width: 32px; font-family: ui-monospace, Consolas, monospace; padding-top: 1px; }
+  .hrow .hbody { flex: 1; min-width: 0; }
+  .hrow .hsum { font-size: 12px; word-break: break-word; }
+  .hrow .hmeta { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+  .hrow .hcurtag { color: var(--accent); font-weight: 650; }
+  .hrow .hfuturetag { color: var(--blue); }
+  .hrow .hrestore { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line2); border-radius: 6px; padding: 0 5px; margin-left: 5px; white-space: nowrap; }
+  .hrow:hover .hrestore { color: var(--text); border-color: #566072; }
+
+  /* chat agent picker */
+  .agentbar { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border-bottom: 1px solid var(--line); flex: none; }
+  .agentbar label { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .agentbar select { flex: 1; min-width: 0; }
+  #statusText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  #status > span { min-width: 0; display: flex; align-items: center; }
   @media (max-width: 1180px) { #left { width: 240px; } #right { width: 300px; } }
 </style>
 <script type="importmap">
@@ -147,6 +186,9 @@
     <span class="badge" id="revBadge">ревизия —</span>
     <span class="badge" id="meshBadge">—</span>
     <span class="spacer"></span>
+    <button id="undoBtn" class="ghost" title="Отменить последний шаг (Ctrl+Z)" disabled>↶ Отменить</button>
+    <button id="redoBtn" class="ghost" title="Вернуть отменённый шаг (Ctrl+Y)" disabled>↷</button>
+    <button id="histBtn" class="ghost" title="История изменений — вернуться к любому шагу">История</button>
     <button id="shotBtn" class="ghost" title="Сохранить снимок текущего вида (PNG, 1920 px)">Снимок</button>
     <button id="saveBtn" class="primary" title="Сохранить модель в библиотеку (Ctrl+S)">Сохранить</button>
     <span class="badge" id="connBadge">подключение…</span>
@@ -168,6 +210,21 @@
           <input id="openPath" type="text" placeholder="путь к файлу .field" spellcheck="false" autocomplete="off">
           <button id="openPathBtn" class="ghost">Открыть</button>
         </div>
+      </section>
+      <section class="card" id="refsCard">
+        <div class="cardhead"><h2>Референсы (фото)</h2><span class="muted" id="refCount"></span></div>
+        <div class="row" style="margin-top:0">
+          <select id="refView" title="Вид, с которого сделано фото (откуда смотрит камера)">
+            <option value="front">Спереди</option>
+            <option value="right">Справа</option>
+            <option value="back">Сзади</option>
+            <option value="left">Слева</option>
+            <option value="top">Сверху</option>
+          </select>
+          <button id="refAddBtn" class="ghost" title="Загрузить фото (PNG/JPEG/BMP) как референс — или перетащите файл в окно">＋ Фото</button>
+          <input id="refFile" type="file" accept="image/png,image/jpeg,image/bmp,.png,.jpg,.jpeg,.bmp" style="display:none">
+        </div>
+        <div id="refList" class="reflist"><div class="muted">Фото-референсов пока нет. Перетащите картинку в окно или нажмите «＋ Фото».</div></div>
       </section>
       <section class="card grow">
         <div class="cardhead"><h2>Регионы и цвета</h2><span class="muted" id="regionCount"></span></div>
@@ -215,6 +272,12 @@
         <button data-view="iso">Изо</button>
       </div>
       <div id="hint">ЛКМ — вращение · колесо — масштаб · ПКМ — сдвиг · клик по детали — выделить</div>
+      <div id="dropHint">Отпустите фото — оно станет референсом</div>
+      <div id="histPanel" class="panel" style="display:none">
+        <div class="panelhead"><b>История изменений</b><button class="ghost" id="histClose" title="Закрыть">×</button></div>
+        <div class="muted" style="margin-bottom:6px">Нажмите на шаг, чтобы вернуть модель к этому состоянию. Откат сохраняет историю — его тоже можно отменить.</div>
+        <div id="histList"></div>
+      </div>
       <div id="toast"></div>
     </div>
     <aside id="right">
@@ -242,6 +305,11 @@
         <textarea id="text" placeholder="Что изменить? Например: «сделай зубы крупнее», «покрась рога в золото»…"></textarea>
         <button id="send">Отправить агенту</button>
         <div id="err"></div>
+      </div>
+      <div class="agentbar">
+        <label for="agentSel">Агент</label>
+        <select id="agentSel" title="Кто отвечает в чате: внешний агент (OpenCode / MCP через инбокс) или встроенный агент студии"></select>
+        <span class="muted" id="agentHint" style="font-size:11px"></span>
       </div>
       <div id="chat"><div class="empty" id="chatEmpty">Здесь появится переписка с агентом.<br>Он читает ваши комментарии через MCP-инструмент <b>ui_messages</b>.</div></div>
       <div id="status"><span><i class="dot" id="statusDot"></i><span id="statusText">агент: ожидание</span></span></div>
@@ -301,6 +369,10 @@ const state = {
   // brush selection
   brushMode: false, brushRadius: 6, brushErase: false,
   brushMask: null, brushCount: 0, brushDirty: false, vgrid: null, brushPoints: [],
+  // photo references, undo history, chat agent
+  refs: [], texRefId: null, refsKey: '',
+  history: null, histOpen: false,
+  agents: null, agentId: 'external', agentSig: '',
 };
 
 // ---------- three.js scene ----------
@@ -479,6 +551,7 @@ function setSurface(mode) {
   state.surface = mode;
   uClayMix.value = mode === 'clay' ? 1.0 : 0.0;
   for (const b of $('surfaceSeg').querySelectorAll('button')) b.classList.toggle('on', b.dataset.surface === mode);
+  renderRefs(); // the highlighted reference follows the «Текстура» mode
   if (mode === 'texture' && !state.texColor) {
     rebuildTexture().then(() => { rebuildBase(); applyColors(); updateToolbarHints(); });
   } else {
@@ -629,8 +702,12 @@ async function rebuildTexture() {
     out[i * 3] = c[0]; out[i * 3 + 1] = c[1]; out[i * 3 + 2] = c[2];
   }
   state.texColor = out;
-  const ref = refs.find((r) => r.has_image && r.view === 'front') || refs.find((r) => r.has_image);
+  const ref = refs.find((r) => r.id === state.texRefId && r.has_image)
+    || refs.find((r) => r.has_image && r.view === 'front') || refs.find((r) => r.has_image);
+  renderRefs();
   if (!ref) return;
+  state.texRefId = ref.id;
+  renderRefs();
   const loadImg = async (url) => {
     try {
       const img = new Image();
@@ -640,8 +717,8 @@ async function rebuildTexture() {
     } catch (e) { return null; }
   };
   const [img, msk] = await Promise.all([
-    loadImg(`/api/ref/image?view=${encodeURIComponent(ref.view)}`),
-    loadImg(`/api/ref/mask?view=${encodeURIComponent(ref.view)}`),
+    loadImg(`/api/ref/image?id=${ref.id}`),
+    loadImg(`/api/ref/mask?id=${ref.id}`),
   ]);
   if (!img) return;
   const w = img.naturalWidth, h = img.naturalHeight;
@@ -1303,6 +1380,9 @@ async function refreshMeta() {
     if (key !== prevKey) {
       $('connBadge').textContent = 'обновление…';
       await loadModel();
+      refreshRefs();
+      refreshHistory();
+      if (meta.agent && state.agents && meta.agent.id !== state.agents.current && !agentSwitching) refreshAgents();
       $('connBadge').textContent = 'онлайн';
     }
   } catch (e) {
@@ -1495,6 +1575,289 @@ async function takeShot() {
 }
 $('shotBtn').addEventListener('click', takeShot);
 
+// ---------- photo references ----------
+const REF_VIEW_LABELS = { front: 'спереди', right: 'справа', back: 'сзади', left: 'слева', top: 'сверху' };
+async function refreshRefs() {
+  try {
+    const r = await (await fetch('/api/refs', { cache: 'no-store' })).json();
+    state.refs = r.refs || [];
+    renderRefs();
+  } catch (e) { /* server restarted; next tick */ }
+}
+function renderRefs() {
+  const list = $('refList');
+  if (!list) return;
+  list.innerHTML = '';
+  $('refCount').textContent = state.refs.length ? `${state.refs.length} шт.` : '';
+  if (!state.refs.length) {
+    const d = document.createElement('div');
+    d.className = 'muted';
+    d.textContent = 'Фото-референсов пока нет. Перетащите картинку в окно или нажмите «＋ Фото».';
+    list.appendChild(d);
+    return;
+  }
+  for (const r of state.refs) {
+    const item = document.createElement('div');
+    item.className = 'refitem' + (state.surface === 'texture' && state.texRefId === r.id ? ' active' : '');
+    item.dataset.id = String(r.id);
+    const img = document.createElement('img');
+    img.alt = r.view;
+    img.loading = 'lazy';
+    if (r.has_image) img.src = `/api/ref/image?id=${r.id}`;
+    else img.style.visibility = 'hidden';
+    const info = document.createElement('div');
+    info.className = 'rinfo';
+    const title = document.createElement('b');
+    title.textContent = `${REF_VIEW_LABELS[r.view] || r.view} · ${r.width}×${r.height}`;
+    const sub = document.createElement('small');
+    const frac = Math.round((r.foreground_frac || 0) * 100);
+    sub.textContent = `${r.has_image ? (frac >= 99 ? 'фото целиком' : 'силуэт ' + frac + '%') : 'без картинки'} · клик — проекция на модель`;
+    info.append(title, sub);
+    const del = document.createElement('button');
+    del.className = 'ghost rdel';
+    del.title = 'Удалить референс';
+    del.textContent = '×';
+    del.addEventListener('click', (ev) => { ev.stopPropagation(); deleteRef(r.id); });
+    item.append(img, info, del);
+    item.title = 'Показать фото в режиме «Текстура» (проекция на модель)';
+    item.addEventListener('click', () => {
+      state.texRefId = r.id;
+      state.texColor = null;
+      setSurface('texture');
+    });
+    list.appendChild(item);
+  }
+}
+async function uploadRef(file) {
+  if (!file) return;
+  if (file.size > 48 * 1024 * 1024) { toast('Файл слишком большой (больше 48 МБ)', true); return; }
+  if (!/^image\//.test(file.type || '') && !/\.(png|jpe?g|bmp)$/i.test(file.name || '')) {
+    toast('Нужно изображение PNG, JPEG или BMP', true); return;
+  }
+  const view = $('refView').value;
+  try {
+    const buf = await file.arrayBuffer();
+    const resp = await fetch(`/api/refs/add?view=${encodeURIComponent(view)}&fit=silhouette`, {
+      method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: buf,
+    });
+    const res = await resp.json();
+    if (!res.ok) throw new Error(res.error || 'ошибка сервера');
+    state.texRefId = res.ref.id;
+    state.texColor = null;
+    await refreshRefs();
+    await refreshMeta();
+    toast(`Фото «${REF_VIEW_LABELS[view] || view}» добавлено как референс: ${res.ref.width}×${res.ref.height} px` + (res.mask_auto ? `, силуэт ${Math.round(res.ref.foreground_frac * 100)}%` : ', силуэт не выделился — фото целиком') + (res.replaced ? ' (старый заменён)' : ''));
+    setSurface('texture');
+  } catch (e) {
+    toast('Не удалось добавить фото: ' + (e.message || e), true);
+  }
+}
+async function deleteRef(id) {
+  const res = await api('/api/refs/delete', { id });
+  if (!res.ok) { toast('Не удалось удалить референс: ' + (res.error || '?'), true); return; }
+  if (state.texRefId === id) { state.texRefId = null; state.texColor = null; }
+  await refreshRefs();
+  if (state.surface === 'texture') rebuildTexture().then(() => { rebuildBase(); applyColors(); updateToolbarHints(); });
+  toast('Референс удалён');
+}
+$('refAddBtn').addEventListener('click', () => $('refFile').click());
+$('refFile').addEventListener('change', async () => {
+  const f = $('refFile').files && $('refFile').files[0];
+  $('refFile').value = '';
+  if (f) await uploadRef(f);
+});
+// Drag & drop a photo onto the viewport (or anywhere in the window).
+let dragDepth = 0;
+const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+$('view').addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; $('dropHint').classList.add('on'); });
+$('view').addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+$('view').addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('dropHint').classList.remove('on'); });
+$('view').addEventListener('drop', async (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $('dropHint').classList.remove('on');
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) await uploadRef(f);
+});
+window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener('drop', (e) => { if (hasFiles(e)) e.preventDefault(); });
+
+// ---------- undo history ----------
+let histBusy = false;
+async function refreshHistory() {
+  try { state.history = await (await fetch('/api/history', { cache: 'no-store' })).json(); } catch (e) { return; }
+  renderHistory();
+}
+function renderHistory() {
+  const h = state.history;
+  if (!h) return;
+  $('undoBtn').disabled = !h.can_undo || histBusy;
+  $('redoBtn').disabled = !h.can_redo || histBusy;
+  $('undoBtn').title = h.can_undo ? 'Отменить последний шаг (Ctrl+Z)' : 'Отменять нечего (Ctrl+Z)';
+  $('redoBtn').title = h.can_redo ? 'Вернуть отменённый шаг (Ctrl+Y)' : 'Возвращать нечего (Ctrl+Y)';
+  if (!state.histOpen) return;
+  const list = $('histList');
+  list.innerHTML = '';
+  if (!h.entries.length) {
+    const d = document.createElement('div'); d.className = 'muted'; d.textContent = 'История пуста';
+    list.appendChild(d);
+    return;
+  }
+  for (let i = h.entries.length - 1; i >= 0; i--) {
+    const e = h.entries[i];
+    const row = document.createElement('div');
+    row.className = 'hrow' + (i === h.cursor ? ' cur' : '') + (i > h.cursor ? ' future' : '');
+    row.dataset.index = String(i);
+    const rev = document.createElement('span');
+    rev.className = 'hrev';
+    rev.textContent = '#' + e.rev;
+    const body = document.createElement('div');
+    body.className = 'hbody';
+    const sum = document.createElement('div');
+    sum.className = 'hsum';
+    if (i === h.cursor) {
+      const t = document.createElement('span'); t.className = 'hcurtag'; t.textContent = 'сейчас · ';
+      sum.appendChild(t);
+    }
+    sum.appendChild(document.createTextNode(e.summary || e.tool || 'изменение'));
+    const meta = document.createElement('div');
+    meta.className = 'hmeta';
+    const d = e.delta;
+    const delta = d ? ` · Δ ${d.volume_delta_mm3 >= 0 ? '+' : ''}${Math.round(d.volume_delta_mm3)} мм³ · IoU ${Number(d.iou_prev).toFixed(3)}` : '';
+    const when = e.created_ms ? ' · ' + fmtTime(e.created_ms) : '';
+    const op = document.createElement('span');
+    op.textContent = `${e.tool || '?'}${when}${delta}`;
+    meta.appendChild(op);
+    if (i > h.cursor) {
+      const f = document.createElement('span'); f.className = 'hfuturetag'; f.textContent = ' · отменено';
+      meta.appendChild(f);
+    }
+    body.append(sum, meta);
+    if (i !== h.cursor) {
+      const act = document.createElement('span');
+      act.className = 'hrestore';
+      act.textContent = 'вернуть';
+      body.appendChild(act);
+    }
+    row.append(rev, body);
+    row.title = i === h.cursor ? 'Текущее состояние' : 'Вернуть модель к этому шагу (откат сохраняет историю)';
+    if (i !== h.cursor) row.addEventListener('click', () => restoreHistory(i));
+    list.appendChild(row);
+  }
+}
+async function restoreHistory(index) {
+  if (histBusy) return;
+  histBusy = true;
+  renderHistory();
+  try {
+    const res = await api('/api/history/restore', { index });
+    if (!res.ok) throw new Error(res.error || 'server error');
+    state.texColor = null;
+    await refreshMeta();
+    await refreshHistory();
+    if (state.surface === 'texture') rebuildTexture().then(() => { rebuildBase(); applyColors(); updateToolbarHints(); });
+    toast(res.unchanged ? 'Модель уже в этом состоянии' : `Возвращено: шаг ${res.index + 1}, ревизия ${res.rev}`);
+  } catch (e) {
+    toast('Не удалось вернуть состояние: ' + (e.message || e), true);
+  } finally {
+    histBusy = false;
+    renderHistory();
+  }
+}
+function historyStep(delta) {
+  const h = state.history;
+  if (!h || histBusy) return;
+  const idx = h.cursor + delta;
+  if (idx < 0) { toast('Отменять нечего'); return; }
+  if (idx >= h.entries.length) { toast('Возвращать нечего'); return; }
+  restoreHistory(idx);
+}
+$('undoBtn').addEventListener('click', () => historyStep(-1));
+$('redoBtn').addEventListener('click', () => historyStep(1));
+$('histBtn').addEventListener('click', async () => {
+  state.histOpen = !state.histOpen;
+  $('histPanel').style.display = state.histOpen ? '' : 'none';
+  $('histBtn').classList.toggle('on', state.histOpen);
+  if (state.histOpen) { await refreshHistory(); renderHistory(); }
+});
+$('histClose').addEventListener('click', () => {
+  state.histOpen = false;
+  $('histPanel').style.display = 'none';
+  $('histBtn').classList.remove('on');
+});
+window.addEventListener('keydown', (e) => {
+  const t = e.target;
+  if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.tagName === 'SELECT')) return;
+  if (!(e.ctrlKey || e.metaKey)) return;
+  const k = e.key.toLowerCase();
+  if (k === 'z' && !e.shiftKey) { e.preventDefault(); historyStep(-1); }
+  else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); historyStep(1); }
+});
+
+// ---------- chat agent picker ----------
+let agentSwitching = false;
+async function refreshAgents() {
+  try {
+    const r = await (await fetch('/api/agents', { cache: 'no-store' })).json();
+    if (!r.ok) return;
+    state.agents = r;
+    state.agentId = r.current || 'external';
+    renderAgents();
+    updateStatus();
+  } catch (e) { /* server restarted; next tick */ }
+}
+function renderAgents() {
+  const sel = $('agentSel'), a = state.agents;
+  if (!a) return;
+  sel.innerHTML = '';
+  const ext = document.createElement('option');
+  ext.value = 'external';
+  ext.textContent = 'Внешний агент (OpenCode / MCP)';
+  sel.appendChild(ext);
+  const groups = new Map();
+  for (const ag of a.agents || []) {
+    const gk = (ag.source === 'opencode' ? 'oc|' : 'cu|') + (ag.provider || 'другие');
+    let og = groups.get(gk);
+    if (!og) {
+      og = document.createElement('optgroup');
+      og.label = ag.source === 'opencode' ? `${ag.provider} (OpenCode)` : (ag.provider || 'Свои агенты');
+      groups.set(gk, og);
+      sel.appendChild(og);
+    }
+    const o = document.createElement('option');
+    o.value = ag.id;
+    o.textContent = ag.source === 'custom' ? ag.label : (ag.model || ag.label);
+    o.title = ag.label || ag.id;
+    og.appendChild(o);
+  }
+  sel.value = a.current || 'external';
+  if (sel.value !== (a.current || 'external')) sel.value = 'external';
+  const hint = $('agentHint');
+  if (!a.builtin_available) {
+    hint.textContent = 'встроенные — в окне студии';
+    hint.title = 'Встроенные агенты работают в окне ai-sculpt-gui; здесь доступен только внешний агент через инбокс';
+  } else {
+    hint.textContent = `${(a.agents || []).length} встроен.`;
+    hint.title = 'Встроенные агенты: <out>/agents.json и провайдеры из opencode.json';
+  }
+}
+$('agentSel').addEventListener('change', async () => {
+  const id = $('agentSel').value;
+  agentSwitching = true;
+  try {
+    const r = await api('/api/agent', { id });
+    if (!r.ok) { toast('Не удалось сменить агента: ' + (r.error || '?'), true); await refreshAgents(); return; }
+    state.agents = r;
+    state.agentId = r.current;
+    renderAgents();
+    toast('Агент: ' + (r.selected_label || id));
+    await refreshMeta();
+  } finally {
+    agentSwitching = false;
+  }
+});
+
 // ---------- chat ----------
 function fmtTime(ms) {
   const d = new Date(ms);
@@ -1511,7 +1874,8 @@ function addMessage(m) {
   div.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
   const meta = document.createElement('span');
   meta.className = 'meta';
-  meta.textContent = (m.role === 'user' ? 'Вы' : 'Агент') + ' · ' + fmtTime(m.ts_ms) + (m.rev !== undefined ? ' · ревизия ' + m.rev : '');
+  const who = m.role === 'user' ? 'Вы' : ('Агент' + (m.agent ? ' · ' + m.agent : ''));
+  meta.textContent = who + ' · ' + fmtTime(m.ts_ms) + (m.rev !== undefined ? ' · ревизия ' + m.rev : '');
   div.appendChild(meta);
   if (m.selection) {
     const chip = document.createElement('span');
@@ -1527,13 +1891,19 @@ function addMessage(m) {
 
 function updateStatus() {
   const dot = $('statusDot'), txt = $('statusText');
-  if (state.pending > 0) {
+  const a = (state.meta && state.meta.agent) || null;
+  const label = a ? a.label : 'внешний (OpenCode / MCP)';
+  if (a && a.busy) {
     dot.className = 'dot wait';
-    txt.textContent = `агент: ${state.pending} сообщ. ожидает ответа`;
+    txt.textContent = `агент: ${label} · думает…`;
+  } else if (state.pending > 0) {
+    dot.className = 'dot wait';
+    txt.textContent = `агент: ${label} · ${state.pending} сообщ. ждёт ответа`;
   } else {
     dot.className = 'dot';
-    txt.textContent = 'агент: ожидание';
+    txt.textContent = `агент: ${label} · ожидание`;
   }
+  txt.title = txt.textContent;
 }
 
 async function pollMessages() {
@@ -1583,7 +1953,10 @@ $('text').addEventListener('keydown', (e) => {
   setSelMode('click');
   await refreshMeta();
   await refreshModels();
+  await refreshAgents();
   await pollMessages();
+  await refreshRefs();
+  await refreshHistory();
   setInterval(refreshMeta, 1500);
   setInterval(pollMessages, 1200);
   setInterval(refreshModels, 12000);
