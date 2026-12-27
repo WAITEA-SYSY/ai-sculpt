@@ -215,7 +215,9 @@ pub fn inside_points(grid: &Grid) -> Vec<Vec3> {
                         continue;
                     }
                     let c = origin + glam::IVec3::new(lx as i32, ly as i32, lz as i32);
-                    pts.push((c.as_vec3() + Vec3::splat(0.5)) * h);
+                    // Lattice point c holds phi at world `c * h` (see Grid::sample_cell); the
+                    // cell's footprint is a cube of edge h centred on it.
+                    pts.push(c.as_vec3() * h);
                 }
             }
         }
@@ -308,7 +310,9 @@ pub(crate) fn projected_mask_with(
         )
     };
     for &key in solids {
-        let o = key.origin_cell().as_vec3() * grid.h;
+        // Solid block = cells origin..origin+15, each a cube of edge h centred on its lattice
+        // point, so the block hull spans [origin*h - h/2, origin*h + 15.5*h].
+        let o = key.origin_cell().as_vec3() * grid.h - Vec3::splat(0.5 * grid.h);
         let mut pts = [(0.0f32, 0.0f32); 8];
         for (i, pt) in pts.iter_mut().enumerate() {
             let p = o + Vec3::new(

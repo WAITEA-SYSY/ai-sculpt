@@ -133,6 +133,36 @@ fn silhouette_mask_png_roundtrip_and_iou() {
 }
 
 #[test]
+fn silhouette_mask_is_centred_on_the_field_lattice_on_a_coarse_grid() {
+    // h = 2 mm on a 1 mm/px reference: a sphere centred at the origin must stay centred in the
+    // image (the projection used to place cells at (c + 0.5) * h, shifting the mask by half a cell).
+    let mut g = Grid::new(2.0, 4.0);
+    g.add_primitive(&Primitive::sphere(Vec3::ZERO, 20.0));
+    let rect = WorldRect {
+        origin: Vec3::new(-32.0, 0.0, 32.0),
+        u_mm: Vec3::new(64.0, 0.0, 0.0),
+        v_mm: Vec3::new(0.0, 0.0, -64.0),
+    };
+    let ref_img = ref_image(1, "front", rect, Mask::filled(64, 64, false));
+    let model = model_mask(&g, &ref_img, 1);
+    let [x0, y0, x1, y1] = model.bbox().expect("non-empty silhouette");
+    // Inside lattice points reach ±18 mm (±10 are on the surface, phi == 0) and every cell is a
+    // cube of edge h = 2 mm, so the footprint spans ±19 mm → pixel centres 0.5..63.5 → cols 13..=50.
+    assert_eq!((x0, x1), (13, 50), "x bbox must be centred on the sphere");
+    assert_eq!((y0, y1), (13, 50), "y bbox must be centred on the sphere");
+    // Mirror-symmetric about the image centre.
+    for y in 0..64 {
+        for x in 0..64 {
+            assert_eq!(
+                model.get(x, y),
+                model.get(63 - x, y),
+                "asymmetric at ({x},{y})"
+            );
+        }
+    }
+}
+
+#[test]
 fn landmarks_two_views_intersect_and_single_view_hits_surface() {
     let g = sphere(Vec3::ZERO, 10.0);
     let empty = Mask::filled(60, 60, false);
