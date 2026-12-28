@@ -310,16 +310,12 @@ pub fn run(
     }
     let mut grid = refined_grid.unwrap_or(raw_grid);
 
-    // 1c. photo colour projection in Rust: albedo, region styles, palette fallback (M4)
-    let paint_requested = job
-        .params
-        .get("params")
-        .and_then(|p| p.get("paint"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    // 1c. photo colour projection in Rust: albedo, region styles, palette fallback (M4) and the
+    // evidence map (M5). Always runs: `params.paint` is the optional worker paintpbr flag only.
     let mut paint_outcome: Option<paint::PaintOutcome> = None;
     let mut albedo_path: Option<PathBuf> = None;
-    if paint_requested {
+    let mut evidence_path: Option<PathBuf> = None;
+    {
         manager.update(job_id, |j| {
             j.stage = "paint".into();
             j.message = "проекция цветов фото на поверхность (Rust)".into();
@@ -383,6 +379,27 @@ pub fn run(
                     Ok(_) => albedo_path = Some(ap),
                     Err(e) => manager.log_line(job_id, format!("albedo.bin не записан: {e}")),
                 }
+                let ep = out_dir.join(format!("{name}_evidence.bin"));
+                match paint::write_evidence_bin(&ep, &out.evidence, &out.evidence_summary) {
+                    Ok(_) => {
+                        let em = out.evidence_summary.json(&[]);
+                        manager.log_line(
+                            job_id,
+                            format!(
+                                "карта доказательств: подтверждено {:.1} % (видно {:.1} %), спорно {:.1} %, синтетика {:.1} %, скрыто {:.1} %, поддержано силуэтами {:.1} %; не хватает видов: {}",
+                                em["fracs"]["confirmed"].as_f64().unwrap_or(0.0) * 100.0,
+                                em["visible_frac"].as_f64().unwrap_or(0.0) * 100.0,
+                                em["fracs"]["disputed"].as_f64().unwrap_or(0.0) * 100.0,
+                                em["fracs"]["synthetic"].as_f64().unwrap_or(0.0) * 100.0,
+                                em["fracs"]["hidden"].as_f64().unwrap_or(0.0) * 100.0,
+                                em["supported_frac"].as_f64().unwrap_or(0.0) * 100.0,
+                                em["views_missing"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                            ),
+                        );
+                        evidence_path = Some(ep);
+                    }
+                    Err(e) => manager.log_line(job_id, format!("evidence.bin не записан: {e}")),
+                }
                 paint_outcome = Some(out);
             }
             Err(e) => {
@@ -434,6 +451,15 @@ pub fn run(
     if let Some(a) = albedo_path.as_deref().and_then(|p| artifact("albedo", p)) {
         artifacts.push(a);
     }
+    let mut evidence_lib: Option<PathBuf> = None;
+    if let Some(ep) = &evidence_path
+        && ep.is_file()
+    {
+        let dst = library_dir.join(format!("{name}_evidence.bin"));
+        if fs::copy(ep, &dst).is_ok() {
+            evidence_lib = Some(dst);
+        }
+    }
     manager.progress(
         job_id,
         "publish",
@@ -441,6 +467,13 @@ pub fn run(
         overall_progress("publish", 0.15),
         "поле в библиотеке",
     );
+
+    if let Some(a) = evidence_lib
+        .as_deref()
+        .and_then(|p| artifact("evidence", p))
+    {
+        artifacts.push(a);
+    }
 
     // GLB export from the field (Dual Contouring, the same mesh the studio exports)
     manager.progress(
@@ -675,6 +708,7 @@ pub fn run(
         "worker_iou_targets_mean": pick("iou_targets_mean"),
         "smooth_refine": sr_summary,
         "paint": paint_summary(paint_outcome.as_ref().map(|p| &p.report)),
+        "evidence_map": report.pointer("/paint/evidence_map").cloned().unwrap_or(Value::Null),
         "detail": detail_metrics,
         "detail_worker": detail_summary(report.get("detail")),
         "paintpbr": paintpbr_summary(&report, &textured_info),

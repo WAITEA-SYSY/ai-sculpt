@@ -183,6 +183,14 @@ The Rust orchestrator (`crates/pipeline`) then refines, paints and publishes the
   surface back onto the sheet and comparing colour classes with the photo (`accuracy.overall` vs raw photo
   class map, `majority_overall`, per-class recall/precision, confusion matrix; `style_accuracy` is the
   diagnostic with flat region styles); sparse `albedo.bin` sidecar + `COLOR_0` vertex colours in GLBs;
+* **evidence map (M5)** inside the same Rust paint pass: every surface cell gets a state (`confirmed` /
+  `disputed` / `synthetic` / `hidden`), canonical view bitmasks (front=1, left=2, right=4, back=8) and a
+  confidence; written as `<name>_evidence.bin` (`EVID0001`, 40-byte header + 16 bytes/cell) to the job dir and
+  copied to `<out>/models/<name>_evidence.bin`; `report.json` gets `paint.evidence_map` (states/fracs,
+  `supported_frac`, `unsupported_frac`, `occluded_frac`, `views_observed/synthetic/missing`, `hints`), the job
+  record `metrics.evidence_map`, artifact kind `evidence`. The studio serves `/api/evidence.bin` (one byte per
+  mesh vertex) and `local_model.evidence` in `/api/meta` for the «Доказательства» surface mode. The worker
+  itself does not need to change: it already exports `views_present`/`views_mirrored` and the reference sheets;
 * the **head patch** (if `<name>_head.field` exists) is published as `<out>/models/<name>_head.field` with
   the main model's region styles, GLB with `COLOR_0`, 512 px clay/styled previews;
 * `.field` → `<out>/models/<name>.field`, GLB export by Dual Contouring (watertight check, `COLOR_0` vertex

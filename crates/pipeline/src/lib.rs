@@ -4,8 +4,11 @@
 //!   they are present;
 //! * [`neuro`] — client of the Python worker process (one job per process, JSON lines over stdio);
 //! * [`job`] — job queue with a single GPU slot, progress, cancellation and persistence;
+//! * [`refine`] — smooth silhouette refinement of the worker's raw field (coarse + fine cage passes);
+//! * [`paint`] — photo colour projection (albedo, region styles, palette, accuracy) and the
+//!   evidence map (confirmed / disputed / synthetic / hidden per surface cell + view bitmasks);
 //! * [`photo`] — the `photo_to_3d` job: prepare the worker request, relay progress, publish the
-//!   resulting model (`.field` in the library, GLB, previews, report).
+//!   resulting model (`.field` in the library, GLB, previews, evidence sidecar, report).
 //!
 //! The Rust side owns the pipeline state and the deterministic post-processing; heavy neural
 //! inference runs in the worker process (see `tools/worker/sculpt_worker.py`).

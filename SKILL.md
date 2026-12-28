@@ -176,7 +176,7 @@ id референса или имя вида, либо `args.view`), `region.iou
 `region.iou` рта 0.901, глаз 0.768/0.767, max ошибка лендмарков на лучах/роге/
 глазах 1.34 мм; остаточное расхождение — угол рта справа 7.14 мм.
 
-## Фото → 3D (пайплайн, M4)
+## Фото → 3D (пайплайн, M5)
 
 Локальный пайплайн «фото → модель»: Rust-оркестратор (`crates/pipeline`) ставит задачу в очередь,
 запускает Python-воркер `tools/worker/sculpt_worker.py` (Hunyuan3D-2mv на GPU; JSON-строки
@@ -219,13 +219,26 @@ id референса или имя вида, либо `args.view`), `region.iou
      кейджем в два прохода — coarse (кейдж 22 мм, 3 раунда) и fine (кейдж 16 мм, 2 раунда, плотные
      пиксельные контурные ограничения, redistance) — с 2D-SDF целей, ретрагенцией, симметрией и выбором
      лучшего раунда по mean target IoU; сырое поле сохраняется как `<name>_raw.field`;
-   * Rust-раскраска (`crates/pipeline/src/paint.rs`, ~1.3 с): проекция поверхностных ячеек в листы
-     `refs/<view>.png` (видимость, нормаль, маска), альбедо = линейный бленд близких по Lab видов; статусы
-     ячеек `confirmed / disputed (ΔE>26 или конфликт классов >14) / synthetic / unseen`; спорные → палитра
-     `palette_<class>` (k-means по классам, ≤ 10 цветов); стили регионов пересчитываются по доминирующему
-     фото-классу (guard: тот же класс и ΔE ≤ 30); точность раскраски измеряется по видимым пикселям
-     (splat обратно в листы, классы цвета против фото): `paint.accuracy.overall` (≥ 0.95), `per_class`,
-     `per_view`, `confusion`, диагностический `style_accuracy`; спарс `albedo.bin` + `COLOR_0` в GLB;
+   * Rust-раскраска (`crates/pipeline/src/paint.rs`, ~1.3 с, выполняется всегда): проекция поверхностных
+     ячеек в листы `refs/<view>.png` (видимость, нормаль, маска), альбедо = линейный бленд близких по Lab
+     видов; статусы ячеек `confirmed / disputed (ΔE>26 или конфликт классов >14) / synthetic / hidden`; спорные →
+     палитра `palette_<class>` (k-means по классам, ≤ 10 цветов); стили регионов пересчитываются по
+     доминирующему фото-классу (guard: тот же класс и ΔE ≤ 30); точность раскраски измеряется по видимым
+     пикселям (splat обратно в листы, классы цвета против фото): `paint.accuracy.overall` (≥ 0.95),
+     `per_class`, `per_view`, `confusion`, диагностический `style_accuracy`; спарс `albedo.bin` + `COLOR_0`
+     в GLB; **карта доказательств (M5)**: на каждую ячейку — состояние (`confirmed` — видна в ≥1 наблюдённом
+     фото; `disputed` — фото расходятся; `synthetic` — видна только в зеркальном листе; `hidden` — скрыта
+     от всех камер, додумано), битовые маски видов (front=1,left=2,right=4,back=8), уверенность 30–255;
+     сайдкар `EVID0001` `<name>_evidence.bin` в `out/` и `out/models/` (40-байтный заголовок + 16 байт/ячейка);
+     `paint.evidence_map` в `report.json` и `metrics.evidence_map` (`states/fracs/visible_frac/supported_frac/
+     unsupported_frac/occluded_frac/views_observed/synthetic/missing/hints`). Как читать: `unsupported_frac` —
+     доля поверхности без поддержки силуэтом ни одного наблюдённого фото (4 вида Drifter — 0.29 %, 1 фото —
+     59 %); `hidden` (30.5 % при 4 видах) — окклюзия во всех ортогональных видах (внутри плаща, под руками,
+     между ног), это честно «додумано (скрыто)»; `synthetic` — зеркало. Подсказки: «вид left зеркалирован —
+     доснимите», «вид right не снят — додумано». В студии кнопка «Доказательства» (рядом Глина/Цвета/Текстура):
+     подтверждено — приглушённые реальные цвета, спорно — янтарный, синтетика — оранжевый, скрыто — фиолетовый;
+     легенда с долями и подсказками. Сервер: `/api/evidence.bin` (по байту на вершину) и `local_model.evidence`
+     в `/api/meta`; сайдкар читается, только если модель открыта из библиотеки и лежит рядом с `.field`;
    * публикация: `.field` в `out/models/<name>.field`, GLB (Dual Contouring, watertight, `COLOR_0`),
      clay/styled превью; головной патч → `out/models/<name>_head.field` (h=1, стили основного поля,
      GLB `_head.glb`, превью 512px clay/styled `preview_head_*.png`); опционально `_textured.glb` от paintpbr.
@@ -235,14 +248,15 @@ id референса или имя вида, либо `args.view`), `region.iou
    `iou_raw/iou_targets` + `*_before`, `smooth_refine`, `paint` {overall_accuracy, macro_recall, per_class,
    per_view, confirmed/disputed/inferred_frac, styles_updated, palette, seconds}, `detail` {h_mm, glb,
    library_model}, `detail_worker` {front_iou, side_iou, patch_shape, graft_applied, …}, `paintpbr`,
-   `library_model`, `glb` {triangles, watertight, vertex_colors}, `timings_s`, `rust_refine_s`, `rust_paint_s`)
-   и `artifacts` (`field`, `field_raw`, `glb`, `preview`, `report`, `albedo`, `detail_field`, `detail_glb`,
-   `detail_preview`, при успехе paintpbr — `textured_glb`). `pipeline_status {}` — все задачи.
+   `library_model`, `glb` {triangles, watertight, vertex_colors}, `evidence_map` {states, fracs, visible_frac,
+   supported_frac, unsupported_frac, occluded_frac, views_missing, hints}, `timings_s`, `rust_refine_s`,
+   `rust_paint_s`) и `artifacts` (`field`, `field_raw`, `glb`, `preview`, `report`, `albedo`, `evidence`,
+   `detail_field`, `detail_glb`, `detail_preview`, при успехе paintpbr — `textured_glb`). `pipeline_status {}` — все задачи.
 5. `pipeline_cancel {"job_id":"…"}` — снять из очереди или убить воркер (GPU освобождается сразу).
 6. Готовая модель лежит в `<out>/models/<name>.field`; её можно открыть `load_model {"model":"models/<name>.field"}`
    и дальше править инструментами скульптинга. Рядом в `<out>/pipeline/<id>/`: `report.json` (роли и IoU,
    `smooth_refine`, `paint` с точностями по классам/видам и обновлёнными стилями, `detail`/`publish_detail`,
-   `paintpbr`), `<name>.field`, `<name>_raw.field`, `<name>_albedo.bin`, `<name>.glb`, `<name>_head.field`/
+   `paintpbr`), `<name>.field`, `<name>_raw.field`, `<name>_albedo.bin`, `<name>_evidence.bin`, `<name>.glb`, `<name>_head.field`/
    `_head.glb`, превью (`preview_front/iso[_styled].png`, `preview_head_*.png` 512px), `refs/`, `views/`.
 
 Ограничения: один активный GPU-джоб на процесс (очередь в памяти процесса); отсутствующие виды —

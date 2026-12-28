@@ -15,5 +15,6 @@ sculpt-sdf = { path = "../sdf" }
 sculpt-refs = { path = "../refs" }
 sculpt-render = { path = "../render" }
 sculpt-measure = { path = "../measure" }
+sculpt-pipeline = { path = "../pipeline" }
 glam = "0.30"
 serde_json = "1"

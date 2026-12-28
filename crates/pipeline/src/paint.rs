@@ -633,6 +633,153 @@ pub struct PaintOutcome {
     pub albedo_cells: usize,
     /// Cell size (mm) of the grid the albedo map belongs to.
     pub cell_h: f32,
+    /// Per-surface-cell evidence (confirmed / disputed / synthetic / hidden + view bitmasks).
+    pub evidence: HashMap<IVec3, EvidenceCell>,
+    /// Header summary of the evidence map.
+    pub evidence_summary: EvidenceSummary,
+}
+
+/// Evidence state of a surface cell (also used as the colour index in the studio's evidence mode).
+pub const ST_CONFIRMED: u8 = 0;
+pub const ST_DISPUTED: u8 = 1;
+pub const ST_SYNTHETIC: u8 = 2;
+pub const ST_UNSEEN: u8 = 3;
+/// Names of the four evidence states in the canonical view order.
+pub const STATE_NAMES: [&str; 4] = ["confirmed", "disputed", "synthetic", "hidden"];
+/// Canonical reference order used for the evidence view bitmask (front=1, left=2, right=4, back=8).
+pub const VIEW_BITS: [&str; 4] = ["front", "left", "right", "back"];
+
+/// Canonical evidence bit of a view name (`0` for an unknown name). The bit does not depend on
+/// which sheets are actually present: a job with only front+back sheets still sets bit 8 for back.
+pub fn view_bit(name: &str) -> u8 {
+    VIEW_BITS
+        .iter()
+        .position(|v| *v == name)
+        .map(|i| 1u8 << i)
+        .unwrap_or(0)
+}
+
+/// One cell of the evidence map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvidenceCell {
+    /// [`ST_CONFIRMED`], [`ST_DISPUTED`], [`ST_SYNTHETIC`] or [`ST_UNSEEN`] (hidden from all views).
+    pub state: u8,
+    /// Observed views that actually see the cell (bits: front=1, left=2, right=4, back=8).
+    pub obs: u8,
+    /// Mirrored/fallback sheets that see the cell.
+    pub syn: u8,
+    /// Confidence 0..=255: confirmed 165/215/255 for 1/2/3+ observed views, disputed 110,
+    /// synthetic 70, hidden 30.
+    pub conf: u8,
+}
+
+/// Header of the evidence sidecar (`EVID0001`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EvidenceSummary {
+    pub cell_h: f32,
+    pub observed_mask: u8,
+    pub synthetic_mask: u8,
+    /// Surface cells whose projection lies inside at least one observed photo silhouette with a
+    /// compatible normal (regardless of occlusion).
+    pub supported: u32,
+    /// Cell counts per state (confirmed, disputed, synthetic, hidden).
+    pub counts: [u32; 4],
+    pub cells: u32,
+}
+
+impl EvidenceSummary {
+    pub fn frac(&self, state: usize) -> f64 {
+        if self.cells == 0 {
+            0.0
+        } else {
+            (self.counts[state] as f64 / self.cells as f64 * 10_000.0).round() / 10_000.0
+        }
+    }
+    pub fn supported_frac(&self) -> f64 {
+        if self.cells == 0 {
+            0.0
+        } else {
+            (self.supported as f64 / self.cells as f64 * 10_000.0).round() / 10_000.0
+        }
+    }
+    pub fn visible_frac(&self) -> f64 {
+        if self.cells == 0 {
+            0.0
+        } else {
+            (((self.counts[0] + self.counts[1]) as f64 / self.cells as f64) * 10_000.0).round()
+                / 10_000.0
+        }
+    }
+    pub fn view_names(mask: u8) -> Vec<&'static str> {
+        VIEW_BITS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, n)| *n)
+            .collect()
+    }
+    /// Hints for views that are not directly observed: mirrored sheets are flagged as synthetic,
+    /// views without any sheet are flagged as missing.
+    pub fn default_hints(&self) -> Vec<Value> {
+        let mut hints: Vec<Value> = Vec::new();
+        for (i, name) in VIEW_BITS.iter().enumerate() {
+            if self.observed_mask & (1 << i) != 0 {
+                continue;
+            }
+            if self.synthetic_mask & (1 << i) != 0 {
+                hints.push(json!({
+                    "view": name,
+                    "kind": "mirrored",
+                    "text": format!("вид «{name}» зеркалирован с противоположного — доснимите его для реальных деталей"),
+                }));
+            } else {
+                hints.push(json!({
+                    "view": name,
+                    "kind": "missing",
+                    "text": format!("вид «{name}» не снят — эта сторона додумана генератором"),
+                }));
+            }
+        }
+        hints
+    }
+    /// JSON block `evidence_map` of `report.json` (counts, fractions, view masks, hints).
+    pub fn json(&self, hints: &[Value]) -> Value {
+        let hidden_frac = self.frac(3);
+        let synthetic_frac = self.frac(2);
+        let supported = self.supported_frac();
+        let observed = Self::view_names(self.observed_mask);
+        let synthetic_views = Self::view_names(self.synthetic_mask);
+        let missing: Vec<&str> = VIEW_BITS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.observed_mask & (1 << i) == 0)
+            .map(|(_, n)| *n)
+            .collect();
+        json!({
+            "cells": self.cells,
+            "cell_h_mm": self.cell_h,
+            "states": {
+                "confirmed": self.counts[0],
+                "disputed": self.counts[1],
+                "synthetic": self.counts[2],
+                "hidden": self.counts[3],
+            },
+            "fracs": {
+                "confirmed": self.frac(0),
+                "disputed": self.frac(1),
+                "synthetic": synthetic_frac,
+                "hidden": hidden_frac,
+            },
+            "visible_frac": self.visible_frac(),
+            "supported_frac": supported,
+            "unsupported_frac": ((1.0 - supported) * 10_000.0).round() / 10_000.0,
+            "occluded_frac": ((synthetic_frac + hidden_frac) * 10_000.0).round() / 10_000.0,
+            "views_observed": observed,
+            "views_synthetic": synthetic_views,
+            "views_missing": missing,
+            "hints": hints,
+        })
+    }
 }
 
 impl PaintOutcome {
@@ -682,12 +829,13 @@ struct SurfRec {
     photo_cls: u8,
     /// Index in `views` of the best-facing contributing view (-1 = none).
     best_view: i8,
+    /// Observed views that see the cell (bit per view index in canonical order).
+    obs_mask: u8,
+    /// Synthetic sheets that see the cell.
+    syn_mask: u8,
+    /// Observed views whose photo silhouette covers the cell's projection & facing (even if occluded).
+    face_obs: u8,
 }
-
-const ST_CONFIRMED: u8 = 0;
-const ST_DISPUTED: u8 = 1;
-const ST_SYNTHETIC: u8 = 2;
-const ST_UNSEEN: u8 = 3;
 
 /// Projects the photo colours onto the field: updates region styles, adds palette regions for
 /// disputed cells and returns the sparse albedo + report. `report` is the worker job report
@@ -745,12 +893,12 @@ pub fn paint_job_field(
                     };
                     let p = c.as_vec3() * h;
                     let mut samples: Vec<Sample> = Vec::with_capacity(4);
+                    let mut obs_mask = 0u8;
+                    let mut syn_mask = 0u8;
+                    let mut face_obs = 0u8;
                     for (vi, v) in views.iter().enumerate() {
                         let facing = n.dot(facing_dir(&v.name));
                         if facing <= 0.05 {
-                            continue;
-                        }
-                        if !dense.visible(&v.name, c, tol_c) {
                             continue;
                         }
                         let (col, row) = project(&v.name, p, v.w);
@@ -762,6 +910,19 @@ pub fn paint_job_field(
                         let pi = px as usize + py as usize * v.w;
                         if !v.mask[pi] {
                             continue;
+                        }
+                        // silhouette-level support: the photo region covers this cell's projection
+                        let bit = view_bit(&v.name);
+                        if v.observed {
+                            face_obs |= bit;
+                        }
+                        if !dense.visible(&v.name, c, tol_c) {
+                            continue; // occluded from this camera
+                        }
+                        if v.observed {
+                            obs_mask |= bit;
+                        } else {
+                            syn_mask |= bit;
                         }
                         let srgb = v.rgb[pi];
                         let w = facing.clamp(0.0, 1.0).powf(1.2) * v.weight;
@@ -872,6 +1033,9 @@ pub fn paint_job_field(
                         state,
                         photo_cls,
                         best_view: best.map(|b| b.view).unwrap_or(-1),
+                        obs_mask,
+                        syn_mask,
+                        face_obs,
                     });
                 }
             }
@@ -1096,18 +1260,68 @@ pub fn paint_job_field(
         }
     }
 
-    // ---- 5. final albedo map (disputed -> palette, unseen -> region style) --------------------
+    // ---- 5. final albedo map (disputed -> palette, unseen -> region style) + evidence map ---------
     let mut albedo: HashMap<IVec3, [u8; 3]> = HashMap::with_capacity(recs.len());
+    let mut evidence: HashMap<IVec3, EvidenceCell> = HashMap::with_capacity(recs.len());
     let mut counts = [0u64; 4];
+    let mut supported = 0u64;
     for r in recs.iter_mut() {
         counts[r.state as usize] += 1;
+        if r.face_obs != 0 {
+            supported += 1;
+        }
         if r.state == ST_UNSEEN {
             // no sheet sees the cell: fall back to the style colour of its region
             r.albedo = grid.style(r.label).color;
             r.lab = lab_of_u8(r.albedo);
         }
         albedo.insert(r.c, r.albedo);
+        let conf = match r.state {
+            ST_CONFIRMED => match r.obs_mask.count_ones() {
+                0 | 1 => 165,
+                2 => 215,
+                _ => 255,
+            },
+            ST_DISPUTED => 110,
+            ST_SYNTHETIC => 70,
+            _ => 30,
+        };
+        evidence.insert(
+            r.c,
+            EvidenceCell {
+                state: r.state,
+                obs: r.obs_mask,
+                syn: r.syn_mask,
+                conf,
+            },
+        );
     }
+    let observed_mask = views.iter().fold(
+        0u8,
+        |m, v| if v.observed { m | view_bit(&v.name) } else { m },
+    );
+    let synthetic_mask = views.iter().fold(0u8, |m, v| {
+        if !v.observed {
+            m | view_bit(&v.name)
+        } else {
+            m
+        }
+    });
+    let evidence_summary = EvidenceSummary {
+        cell_h: h,
+        observed_mask,
+        synthetic_mask,
+        supported: supported as u32,
+        counts: [
+            counts[0] as u32,
+            counts[1] as u32,
+            counts[2] as u32,
+            counts[3] as u32,
+        ],
+        cells: recs.len() as u32,
+    };
+    let hints = evidence_summary.default_hints();
+    let evidence_json = evidence_summary.json(&hints);
 
     // ---- 6. colouring accuracy per observed view ----------------------------------------------
     // Primary metric: the painted surface (albedo colours, palette colours on disputed cells) is
@@ -1357,6 +1571,8 @@ pub fn paint_job_field(
         "disputed": counts[ST_DISPUTED as usize],
         "synthetic_cells": counts[ST_SYNTHETIC as usize],
         "unseen": counts[ST_UNSEEN as usize],
+        "hidden": counts[ST_UNSEEN as usize],
+        "evidence_map": evidence_json,
         "confirmed_frac": frac(counts[ST_CONFIRMED as usize]),
         "disputed_frac": frac(counts[ST_DISPUTED as usize]),
         "inferred_frac": frac(counts[ST_SYNTHETIC as usize] + counts[ST_UNSEEN as usize]),
@@ -1394,6 +1610,8 @@ pub fn paint_job_field(
         report: report_json,
         seconds,
         cell_h: h,
+        evidence,
+        evidence_summary,
     })
 }
 
@@ -1459,6 +1677,127 @@ pub fn read_albedo_bin(path: &Path) -> io::Result<HashMap<IVec3, [u8; 3]>> {
     Ok(out)
 }
 
+/// Sparse evidence sidecar (`EVID0001`): 40-byte header (cell size, view masks, supported count,
+/// state counts, cell count) followed by 16-byte cells: `(i32 x, y, z, u8 state, u8 obs, u8 syn,
+/// u8 conf)`.
+pub fn write_evidence_bin(
+    path: &Path,
+    cells: &HashMap<IVec3, EvidenceCell>,
+    summary: &EvidenceSummary,
+) -> io::Result<usize> {
+    let mut keys: Vec<IVec3> = cells.keys().copied().collect();
+    keys.sort_by_key(|k| (k.z, k.y, k.x));
+    let mut out: Vec<u8> = Vec::with_capacity(40 + keys.len() * 16);
+    out.extend_from_slice(EVIDENCE_MAGIC);
+    out.extend_from_slice(&summary.cell_h.to_le_bytes());
+    out.push(summary.observed_mask);
+    out.push(summary.synthetic_mask);
+    out.extend_from_slice(&[0u8, 0u8]);
+    out.extend_from_slice(&summary.supported.to_le_bytes());
+    for c in summary.counts {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    debug_assert_eq!(out.len(), 40);
+    for k in keys {
+        let c = cells[&k];
+        out.extend_from_slice(&k.x.to_le_bytes());
+        out.extend_from_slice(&k.y.to_le_bytes());
+        out.extend_from_slice(&k.z.to_le_bytes());
+        out.extend_from_slice(&[c.state, c.obs, c.syn, c.conf]);
+    }
+    std::fs::write(path, &out)?;
+    Ok(out.len())
+}
+
+/// Reads an evidence sidecar written by [`write_evidence_bin`].
+pub fn read_evidence_bin(
+    path: &Path,
+) -> io::Result<(EvidenceSummary, HashMap<IVec3, EvidenceCell>)> {
+    let data = std::fs::read(path)?;
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+    if data.len() < 40 || &data[..8] != EVIDENCE_MAGIC {
+        return Err(bad("not an evidence sidecar"));
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+    let summary = EvidenceSummary {
+        cell_h: f32::from_le_bytes(data[8..12].try_into().unwrap()),
+        observed_mask: data[12],
+        synthetic_mask: data[13],
+        supported: u32_at(16),
+        counts: [u32_at(20), u32_at(24), u32_at(28), u32_at(32)],
+        cells: u32_at(36),
+    };
+    let n = summary.cells as usize;
+    if data.len() != 40 + n * 16 {
+        return Err(bad("truncated evidence sidecar"));
+    }
+    let mut cells = HashMap::with_capacity(n);
+    for i in 0..n {
+        let b = &data[40 + i * 16..40 + (i + 1) * 16];
+        let x = i32::from_le_bytes(b[0..4].try_into().unwrap());
+        let y = i32::from_le_bytes(b[4..8].try_into().unwrap());
+        let z = i32::from_le_bytes(b[8..12].try_into().unwrap());
+        cells.insert(
+            IVec3::new(x, y, z),
+            EvidenceCell {
+                state: b[12],
+                obs: b[13],
+                syn: b[14],
+                conf: b[15],
+            },
+        );
+    }
+    Ok((summary, cells))
+}
+
+/// Reads only the 40-byte header of an evidence sidecar (cheap summary for `/api/meta`).
+pub fn read_evidence_header(path: &Path) -> io::Result<EvidenceSummary> {
+    use std::io::Read;
+    let mut buf = [0u8; 40];
+    std::fs::File::open(path)?.read_exact(&mut buf)?;
+    if &buf[..8] != EVIDENCE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not an evidence sidecar",
+        ));
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+    Ok(EvidenceSummary {
+        cell_h: f32::from_le_bytes(buf[8..12].try_into().unwrap()),
+        observed_mask: buf[12],
+        synthetic_mask: buf[13],
+        supported: u32_at(16),
+        counts: [u32_at(20), u32_at(24), u32_at(28), u32_at(32)],
+        cells: u32_at(36),
+    })
+}
+
+/// Magic of the evidence sidecar.
+pub const EVIDENCE_MAGIC: &[u8; 8] = b"EVID0001";
+
+/// Evidence state of the nearest surface cell to a world point (mm); [`ST_UNSEEN`] when none of
+/// the 27 surrounding cells is in the map.
+pub fn evidence_state_at(cells: &HashMap<IVec3, EvidenceCell>, p: Vec3, cell_h: f32) -> u8 {
+    let q = p / cell_h;
+    let c = q.round().as_ivec3();
+    let mut best: Option<(u8, f32)> = None;
+    for dz in -1i32..=1 {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let k = c + IVec3::new(dx, dy, dz);
+                if let Some(ev) = cells.get(&k) {
+                    let d = (k.as_vec3() - q).length_squared();
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((ev.state, d));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(s, _)| s).unwrap_or(ST_UNSEEN)
+}
+
 // ----------------------------------------------------------------------------------------------
 // tests
 // ----------------------------------------------------------------------------------------------
@@ -1469,6 +1808,15 @@ mod tests {
     use sculpt_sdf::Primitive;
     use sculpt_sdf::block::BS3;
     use sculpt_sdf::field_io::write_field;
+
+    #[test]
+    fn view_bits_follow_canonical_order() {
+        assert_eq!(view_bit("front"), 1);
+        assert_eq!(view_bit("left"), 2);
+        assert_eq!(view_bit("right"), 4);
+        assert_eq!(view_bit("back"), 8);
+        assert_eq!(view_bit("top"), 0);
+    }
 
     #[test]
     fn lab_roundtrip_and_class_thresholds() {
@@ -1625,6 +1973,54 @@ mod tests {
         // accuracy was measured
         let acc = pr["accuracy"]["overall"].as_f64().unwrap();
         assert!((0.0..=1.0).contains(&acc), "accuracy {acc}");
+        // evidence map: observed views front+left, missing back -> mirrored/missing hints, the
+        // mirrored/synthetic state must not appear here (no synthetic sheets), hidden cells exist
+        let em = &pr["evidence_map"];
+        assert_eq!(em["views_observed"], json!(["front", "left"]));
+        assert_eq!(em["views_missing"], json!(["right", "back"]));
+        assert_eq!(em["states"]["confirmed"], pr["confirmed"]);
+        assert_eq!(em["states"]["disputed"], pr["disputed"]);
+        assert!(
+            em["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["view"] == "right" && h["kind"] == "missing")
+        );
+        let ind = &em["fracs"];
+        let sum: f64 = ["confirmed", "disputed", "synthetic", "hidden"]
+            .iter()
+            .map(|k| ind[*k].as_f64().unwrap())
+            .sum();
+        assert!((sum - 1.0).abs() < 0.002, "evidence fracs sum {sum}: {ind}");
+        // hidden cells (back-facing, occluded from the two observed sheets) are real: the sphere
+        // back side is not seen by front or left
+        assert!(out.evidence_summary.counts[ST_UNSEEN as usize] > 0);
+        // per-cell evidence: front-only cell visible from the front sheet
+        let front_cell = out
+            .evidence
+            .iter()
+            .find(|(_, e)| e.state == ST_CONFIRMED && e.obs == 1)
+            .map(|(k, e)| (*k, *e));
+        let Some((k, cell)) = front_cell else {
+            panic!("no front-only confirmed cell in the evidence map");
+        };
+        assert_eq!(cell.obs, 1, "observed bit = front");
+        assert_eq!(cell.conf, 165);
+        assert_eq!(
+            evidence_state_at(&out.evidence, k.as_vec3() * out.cell_h, out.cell_h),
+            ST_CONFIRMED
+        );
+        // sidecar roundtrip preserves the header and every cell
+        let ep = dir.join("evid.bin");
+        let n = write_evidence_bin(&ep, &out.evidence, &out.evidence_summary).unwrap();
+        assert_eq!(n, 40 + out.evidence.len() * 16);
+        let (summ, cells) = read_evidence_bin(&ep).unwrap();
+        assert_eq!(summ, out.evidence_summary);
+        assert_eq!(read_evidence_header(&ep).unwrap(), out.evidence_summary);
+        assert_eq!(cells.len(), out.evidence.len());
+        assert_eq!(cells[&k], cell);
+        // missing-view hints: right/back missing, mirroring not applicable without synthetic sheets
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

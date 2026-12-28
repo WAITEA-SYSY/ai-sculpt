@@ -2001,6 +2001,7 @@ dependencies = [
  "glam",
  "sculpt-measure",
  "sculpt-ops",
+ "sculpt-pipeline",
  "sculpt-refs",
  "sculpt-render",
  "sculpt-sdf",

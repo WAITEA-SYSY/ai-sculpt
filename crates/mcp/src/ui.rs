@@ -14,9 +14,11 @@
 //!
 //! * `GET /api/meta` — revision, source (`local` | `published`), bounds,
 //!   regions with styles, chat counters, current local model;
-//! * `GET /api/mesh.glb`, `GET /api/labels.bin`, `GET /api/pick?x&y&z`,
-//!   `GET /api/raycast?ox&oy&oz&dx&dy&dz&max` (first SDF surface hit + normal,
-//!   used by the brush cursor and brush painting).
+//! * `GET /api/mesh.glb`, `GET /api/labels.bin`, `GET /api/evidence.bin` (per-vertex
+//!   photo-evidence states of an opened pipeline model, from `<name>_evidence.bin`;
+//!   also summarised in `/api/meta` under `local_model.evidence`),
+//!   `GET /api/pick?x&y&z`, `GET /api/raycast?ox&oy&oz&dx&dy&dz&max` (first SDF surface
+//!   hit + normal, used by the brush cursor and brush painting).
 //!
 //! Styles, references and library:
 //!
@@ -196,6 +198,9 @@ struct ViewCache {
     grid: Option<Grid>,
     mesh: Option<Arc<Mesh>>,
     labels: Option<Arc<Vec<u8>>>,
+    /// Per-vertex photo-evidence state bytes (M5) of the opened library model, if it has a
+    /// `<name>_evidence.bin` sidecar next to its `.field`.
+    evidence: Option<Arc<Vec<u8>>>,
 }
 
 /// The model currently shown by the UI.
@@ -329,6 +334,7 @@ fn current_view(state: &UiState) -> View {
             cache.grid = Some(grid);
             cache.mesh = None;
             cache.labels = None;
+            cache.evidence = None;
         }
         if cache.key == Some(key)
             && let Some(grid) = &cache.grid
@@ -350,6 +356,7 @@ fn current_view(state: &UiState) -> View {
         cache.grid = Some(s.doc.grid().clone());
         cache.mesh = None;
         cache.labels = None;
+        cache.evidence = None;
     }
     View {
         grid: cache.grid.clone().unwrap_or_else(|| s.doc.grid().clone()),
@@ -430,6 +437,17 @@ pub(crate) fn sync_published(state: &UiState) -> bool {
 
 /// Region label at a world point (mm): the most frequent non-zero label among
 /// the 3x3x3 cells around the point, or 0 (`body`) when there is none.
+/// Evidence sidecar (`<name>_evidence.bin`) next to the opened library model, if present.
+fn evidence_sidecar_path(state: &UiState, view: &View) -> Option<PathBuf> {
+    if view.published {
+        return None;
+    }
+    let path = lock_session(&state.shared).model_path.clone()?;
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let cand = path.with_file_name(format!("{stem}_evidence.bin"));
+    cand.is_file().then_some(cand)
+}
+
 fn region_label_at(grid: &Grid, p_mm: [f32; 3]) -> u16 {
     let h = grid.h;
     let c = IVec3::new(
@@ -1266,6 +1284,18 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                 .collect();
             let criteria = lock_session(&state.shared).doc.criteria.len();
             let local = lock_session(&state.shared).model_path.clone();
+            // evidence map summary of the opened library model (M5): `<name>_evidence.bin` sidecar
+            let evidence_json = if view.published {
+                Value::Null
+            } else {
+                evidence_sidecar_path(state, &view)
+                    .and_then(|p| sculpt_pipeline::paint::read_evidence_header(&p).ok())
+                    .map(|sum| {
+                        let hints = sum.default_hints();
+                        sum.json(&hints)
+                    })
+                    .unwrap_or(Value::Null)
+            };
             let local_json = local.as_ref().map(|p| {
                 let name = p
                     .file_stem()
@@ -1275,7 +1305,8 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                     .strip_prefix(&state.out_dir)
                     .map(|x| x.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/"));
-                json!({"name": name, "id": rel, "path": p.to_string_lossy().replace('\\', "/")})
+                json!({"name": name, "id": rel, "path": p.to_string_lossy().replace('\\', "/"),
+                       "evidence": evidence_json.clone()})
             });
             HttpReply::Json(json!({
                 "rev": view.rev,
@@ -1334,6 +1365,46 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
             HttpReply::Bytes {
                 content_type: "application/octet-stream",
                 body: bytes,
+                rev: Some(view.rev),
+            }
+        }
+        ("GET", "/api/evidence.bin") => {
+            // per-vertex evidence states (0 confirmed, 1 disputed, 2 synthetic, 3 hidden) of the
+            // opened photo-pipeline model; 204 when the model has no evidence sidecar
+            let view = current_view(state);
+            let Some(mesh) = current_mesh(state) else {
+                return HttpReply::Empty;
+            };
+            {
+                let cache = lock_view(state);
+                if let Some(e) = &cache.evidence {
+                    return HttpReply::Bytes {
+                        content_type: "application/octet-stream",
+                        body: e.as_ref().clone(),
+                        rev: Some(view.rev),
+                    };
+                }
+            }
+            let Some(path) = evidence_sidecar_path(state, &view) else {
+                return HttpReply::Empty;
+            };
+            let Ok((summary, cells)) = sculpt_pipeline::paint::read_evidence_bin(&path) else {
+                return HttpReply::Empty;
+            };
+            let mut bytes = Vec::with_capacity(mesh.positions.len());
+            for p in &mesh.positions {
+                bytes.push(sculpt_pipeline::paint::evidence_state_at(
+                    &cells,
+                    *p,
+                    summary.cell_h,
+                ));
+            }
+            let arc = Arc::new(bytes);
+            let mut cache = lock_view(state);
+            cache.evidence = Some(arc.clone());
+            HttpReply::Bytes {
+                content_type: "application/octet-stream",
+                body: arc.as_ref().clone(),
                 rev: Some(view.rev),
             }
         }
