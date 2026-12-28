@@ -719,7 +719,8 @@ pub struct PipelineRunArgs {
     /// Field cell size in mm (default 2.0).
     #[serde(default)]
     pub h: Option<f32>,
-    /// Silhouette refinement rounds (default 3).
+    /// Smooth silhouette refinement rounds per stage (Rust cage refinement: coarse + fine; default
+    /// 3 coarse + 2 fine rounds). 0 disables the Rust refinement and keeps the raw field.
     #[serde(default)]
     pub rounds: Option<u32>,
     /// Reuse a cached generation when inputs and generator params match (default true).
@@ -3657,7 +3658,10 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 params.insert("h".into(), json!(v));
             }
             if let Some(v) = a.rounds {
-                params.insert("rounds".into(), json!(v));
+                if v > 8 {
+                    return Err(ToolError::new("INVALID_ARGS", "rounds: от 0 до 8"));
+                }
+                params.insert("refine_rounds".into(), json!(v));
             }
             if let Some(v) = a.reuse {
                 params.insert("reuse".into(), json!(v));

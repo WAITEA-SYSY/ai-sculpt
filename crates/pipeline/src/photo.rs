@@ -1,9 +1,10 @@
-//! The `photo_to_3d` job: run the worker (generation -> alignment -> SDF -> refinement -> labels),
-//! then publish the result: `.field` into the library, GLB export, clay previews and metrics.
+//! The `photo_to_3d` job: run the worker (prep -> generation -> alignment -> raw field ->
+//! labels), refine the field smoothly in Rust (two cage passes, see [`crate::refine`]), then
+//! publish the result: `.field` into the library, GLB export, clay previews and metrics.
 //!
-//! Rust owns everything after the worker returns: field validation, mesh export (Dual Contouring),
-//! previews (the same renderer as the studio) and library placement. The worker only produces the
-//! `.field` + `report.json` in the job directory.
+//! Rust owns everything after the raw field: smooth silhouette refinement, field validation,
+//! mesh export (Dual Contouring, watertight check), previews (the same renderer as the studio)
+//! and library placement.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,18 +14,21 @@ use serde_json::{Value, json};
 
 use crate::job::{Job, JobArtifact, PipelineManager, now_ms};
 use crate::neuro::{self, WorkerConfig, WorkerLine};
+use crate::refine;
 use crate::{PipelineError, Result};
 
-/// Stage weights of the overall progress bar (sum = 1.0).
+/// Stage weights of the overall progress bar (sum = 1.0). Worker stages come first, then the
+/// Rust smooth refinement and publishing.
 pub const STAGES: &[(&str, f32)] = &[
     ("prep", 0.02),
-    ("generate", 0.48),
+    ("generate", 0.44),
     ("align", 0.04),
-    ("field", 0.14),
-    ("exact", 0.11),
-    ("refine", 0.13),
-    ("label", 0.07),
-    ("write", 0.01),
+    ("field", 0.12),
+    ("exact", 0.10),
+    ("label", 0.06),
+    ("write", 0.02),
+    ("refine", 0.16),
+    ("publish", 0.04),
 ];
 
 /// Maps a worker stage fraction to the overall job progress.
@@ -47,9 +51,10 @@ pub fn stage_title(stage: &str) -> &'static str {
         "align" => "выравнивание и выбор seed",
         "field" => "SDF-поле (EDT)",
         "exact" => "точное расстояние в band",
-        "refine" => "доводка силуэта",
+        "refine" => "гладкая доводка силуэта (Rust)",
         "label" => "раскраска регионов",
         "write" => "запись .field",
+        "publish" => "публикация модели",
         _ => "выполнение",
     }
 }
@@ -87,7 +92,11 @@ fn artifact(kind: &str, path: &Path) -> Option<JobArtifact> {
 }
 
 /// Builds the worker request from the job parameters:
-/// `{"stage", "out_dir", "photos" | "views", "primary"?, "params": {name, steps, ...}}`.
+/// `{"stage", "out_dir", "photos" | "views", "primary"?, "params": {name, steps, ..., refine}}`.
+///
+/// Since M3 the silhouette refinement is done smoothly in Rust, so the worker is asked to skip
+/// its hull/median refinement (`"refine": "none"`) unless the job explicitly requests otherwise.
+/// The worker still exports the agreed target silhouettes (`refs/<view>_target.png`) for Rust.
 pub fn worker_request(job: &Job) -> Result<Value> {
     let mut req = serde_json::Map::new();
     req.insert("stage".into(), json!("photo_to_3d"));
@@ -102,8 +111,8 @@ pub fn worker_request(job: &Job) -> Result<Value> {
     if let Some(v) = views {
         req.insert("views".into(), v.clone());
     }
-    if let Some(v) = photos {
-        req.insert("photos".into(), v.clone());
+    if let Some(p) = photos {
+        req.insert("photos".into(), p.clone());
     }
     if let Some(p) = job.params.get("primary").filter(|v| !v.is_null()) {
         req.insert("primary".into(), p.clone());
@@ -120,6 +129,7 @@ pub fn worker_request(job: &Job) -> Result<Value> {
     // the worker builds `<name>.field` inside its out_dir: never pass a raw (path-like) name through
     if let Some(m) = params.as_object_mut() {
         m.insert("name".into(), json!(sanitize_name(&job.name)));
+        m.entry("refine").or_insert_with(|| json!("none"));
     }
     req.insert("params".into(), params);
     Ok(Value::Object(req))
@@ -141,7 +151,7 @@ pub fn run(
         serde_json::to_string_pretty(&request)?,
     )?;
 
-    // 1. worker (generation ... field + report)
+    // 1. worker (prep ... raw field + targets + labels)
     let mut result: Option<Value> = None;
     let mut last_stage = String::new();
     {
@@ -177,13 +187,7 @@ pub fn run(
         return Err(PipelineError::Cancelled);
     }
     let result = result.ok_or_else(|| PipelineError::Worker("worker returned no result".into()))?;
-    let report = result.get("report").cloned().unwrap_or(Value::Null);
-
-    // 2. publish: validate field, export GLB, render previews, copy into the library
-    manager.update(job_id, |j| {
-        j.stage = "publish".into();
-        j.message = "публикация модели".into();
-    });
+    let mut report = result.get("report").cloned().unwrap_or(Value::Null);
     let field_src = PathBuf::from(
         result
             .get("field")
@@ -196,12 +200,123 @@ pub fn run(
             field_src.display()
         )));
     }
-    let grid = sculpt_sdf::field_io::read_field(&field_src).map_err(|e| {
+    let raw_grid = sculpt_sdf::field_io::read_field(&field_src).map_err(|e| {
         PipelineError::Worker(format!("field {} is unreadable: {e}", field_src.display()))
     })?;
+    let name = sanitize_name(&job.name);
+
+    // 1b. smooth silhouette refinement in Rust (coarse + fine cage passes)
+    let mut refined_grid: Option<sculpt_sdf::Grid> = None;
+    let mut smooth_json: Option<Value> = None;
+    let mut raw_field_path: Option<PathBuf> = None;
+    let rounds = refine::rounds_override(&job.params);
+    if rounds == Some(0) {
+        manager.log_line(job_id, "гладкая доводка Rust отключена (refine_rounds = 0)");
+    } else {
+        manager.update(job_id, |j| {
+            j.stage = "refine".into();
+            j.message = "гладкая доводка силуэта (Rust)".into();
+        });
+        let mut last_log = String::new();
+        let mut cb = |frac: f32, msg: &str| {
+            let ov = overall_progress("refine", frac);
+            manager.progress(
+                job_id,
+                "refine",
+                frac,
+                ov,
+                &format!("гладкая доводка: {msg}"),
+            );
+            if msg != last_log {
+                if msg.contains("round") || msg.ends_with("done") {
+                    manager.log_line(job_id, format!("[гладкая доводка] {msg}"));
+                }
+                last_log = msg.to_string();
+            }
+            let _ = cancel;
+        };
+        let (cr, fr) = match rounds {
+            Some(n) => (Some(n), Some(n)),
+            None => (None, None),
+        };
+        let outcome = refine::refine_job_field(&raw_grid, &out_dir, &report, cr, fr, &mut cb);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PipelineError::Cancelled);
+        }
+        let sr = refine::outcome_json(&outcome);
+        match &outcome.skipped {
+            Some(why) => manager.log_line(job_id, format!("гладкая доводка: пропуск ({why})")),
+            None => {
+                manager.log_line(
+                    job_id,
+                    format!(
+                        "гладкая доводка (Rust, {}): IoU по целям {:.4} → {:.4}, по сырым маскам {:.4} → {:.4} за {:.1} с",
+                        outcome.chosen,
+                        outcome.coarse.before_mean_target,
+                        outcome.report.after_mean_target,
+                        outcome.coarse.before_mean_raw,
+                        outcome.report.after_mean_raw,
+                        outcome.total_s
+                    ),
+                );
+                if outcome.chosen != "none" && outcome.report.after_mean_target > 0.0 {
+                    // keep the raw worker field next to the refined one, then overwrite the job field
+                    let rp = out_dir.join(format!("{name}_raw.field"));
+                    fs::copy(&field_src, &rp)?;
+                    let written = sculpt_sdf::field_io::write_field(&field_src, &outcome.grid)
+                        .map_err(|e| {
+                            PipelineError::Worker(format!("cannot write refined field: {e}"))
+                        })?;
+                    manager.log_line(
+                        job_id,
+                        format!(
+                            "поле после доводки: {} ({:.1} МБ); сырое поле: {}",
+                            field_src.display(),
+                            written as f64 / 1e6,
+                            rp.display()
+                        ),
+                    );
+                    refined_grid = Some(outcome.grid);
+                    raw_field_path = Some(rp);
+                }
+            }
+        }
+        if let Some(obj) = report.as_object_mut() {
+            obj.insert("smooth_refine".into(), sr.clone());
+            if refined_grid.is_some() {
+                obj.insert("field_bytes".into(), json!(file_bytes(&field_src)));
+            }
+        }
+        let report_path = out_dir.join("report.json");
+        fs::write(&report_path, serde_json::to_string_pretty(&report)?)?;
+        smooth_json = Some(sr);
+        manager.progress(
+            job_id,
+            "refine",
+            1.0,
+            overall_progress("refine", 1.0),
+            "гладкая доводка завершена",
+        );
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PipelineError::Cancelled);
+    }
+    let grid = refined_grid.unwrap_or(raw_grid);
+
+    // 2. publish: validate field, export GLB, render previews, copy into the library
+    manager.update(job_id, |j| {
+        j.stage = "publish".into();
+        j.message = "публикация модели".into();
+    });
+    manager.progress(
+        job_id,
+        "publish",
+        0.02,
+        overall_progress("publish", 0.02),
+        "поле готово",
+    );
     let stats = grid.stats();
     let bounds = grid.bounds_mm();
-    let name = sanitize_name(&job.name);
     let library_dir = manager.out_root().join("models");
     fs::create_dir_all(&library_dir)?;
     let library_path = library_dir.join(format!("{name}.field"));
@@ -212,8 +327,28 @@ pub fn run(
     if let Some(a) = artifact("field", &library_path) {
         artifacts.push(a);
     }
+    if let Some(a) = raw_field_path
+        .as_deref()
+        .and_then(|p| artifact("field_raw", p))
+    {
+        artifacts.push(a);
+    }
+    manager.progress(
+        job_id,
+        "publish",
+        0.15,
+        overall_progress("publish", 0.15),
+        "поле в библиотеке",
+    );
 
     // GLB export from the field (Dual Contouring, the same mesh the studio exports)
+    manager.progress(
+        job_id,
+        "publish",
+        0.25,
+        overall_progress("publish", 0.25),
+        "экспорт GLB",
+    );
     let mut glb_info = json!({});
     let glb_path = out_dir.join(format!("{name}.glb"));
     match export_glb(&grid, &glb_path) {
@@ -232,6 +367,13 @@ pub fn run(
         }
         Err(e) => manager.log_line(job_id, format!("GLB не экспортирован: {e}")),
     }
+    manager.progress(
+        job_id,
+        "publish",
+        0.75,
+        overall_progress("publish", 0.75),
+        "превью",
+    );
 
     // clay previews with the studio renderer
     for (view, file) in [("front", "preview_front.png"), ("iso", "preview_iso.png")] {
@@ -253,23 +395,72 @@ pub fn run(
         artifacts.push(a);
     }
 
-    // 3. metrics snapshot for the job list
+    // 3. metrics snapshot for the job list (final = refined field; before = raw field)
     let pick = |k: &str| report.get(k).cloned().unwrap_or(Value::Null);
+    let sr = smooth_json.clone().unwrap_or(Value::Null);
+    let after_t = sr
+        .get("after_iou_target")
+        .cloned()
+        .unwrap_or_else(|| pick("iou_targets"));
+    let after_r = sr
+        .get("after_iou_raw")
+        .cloned()
+        .unwrap_or_else(|| pick("iou_raw"));
+    let after_tm = sr
+        .get("after_mean_target")
+        .cloned()
+        .unwrap_or_else(|| pick("iou_targets_mean"));
+    let after_rm = sr
+        .get("after_mean_raw")
+        .cloned()
+        .unwrap_or_else(|| pick("iou_raw_mean"));
+    let sr_summary = if sr.is_object() {
+        json!({
+            "chosen": sr.get("chosen").cloned().unwrap_or(Value::Null),
+            "skipped": sr.get("skipped").cloned().unwrap_or(Value::Null),
+            "total_s": sr.get("total_s").cloned().unwrap_or(Value::Null),
+            "coarse_s": sr.get("coarse_s").cloned().unwrap_or(Value::Null),
+            "fine_s": sr.get("fine_s").cloned().unwrap_or(Value::Null),
+            "symmetry": sr.get("symmetry").cloned().unwrap_or(Value::Null),
+            "target_asymmetry": sr.get("target_asymmetry").cloned().unwrap_or(Value::Null),
+            "before_mean_target": sr.get("before_mean_target").cloned().unwrap_or(Value::Null),
+            "after_mean_target": sr.get("after_mean_target").cloned().unwrap_or(Value::Null),
+            "before_mean_raw": sr.get("before_mean_raw").cloned().unwrap_or(Value::Null),
+            "after_mean_raw": sr.get("after_mean_raw").cloned().unwrap_or(Value::Null),
+            "max_disp_mm": sr.get("max_disp_mm").cloned().unwrap_or(Value::Null),
+            "mean_disp_mm": sr.get("mean_disp_mm").cloned().unwrap_or(Value::Null),
+            "coarse_cage_mm": sr.pointer("/coarse/cage_mm").cloned().unwrap_or(Value::Null),
+            "fine_cage_mm": sr.pointer("/fine/cage_mm").cloned().unwrap_or(Value::Null),
+            "coarse_rounds": sr.pointer("/coarse/history").and_then(Value::as_array).map(|a| a.len()),
+            "fine_rounds": sr.pointer("/fine/history").and_then(Value::as_array).map(|a| a.len()),
+        })
+    } else {
+        Value::Null
+    };
     let metrics = json!({
         "mode": pick("mode"),
+        "refine_mode": pick("refine_mode"),
         "primary": pick("primary"),
         "symmetric": pick("symmetric"),
         "views_observed": pick("views_present"),
         "views_mirrored": pick("views_mirrored"),
         "evidence": pick("evidence"),
         "seed_selection": pick("seed_selection"),
-        "iou_raw": pick("iou_raw"),
-        "iou_raw_mean": pick("iou_raw_mean"),
-        "iou_targets": pick("iou_targets"),
-        "iou_targets_mean": pick("iou_targets_mean"),
-        "iou_raw_before_refine": pick("iou_raw_before_refine"),
+        "iou_raw": after_r,
+        "iou_raw_mean": after_rm,
+        "iou_targets": after_t,
+        "iou_targets_mean": after_tm,
+        "iou_raw_before_refine": sr
+            .get("before_iou_raw")
+            .cloned()
+            .unwrap_or_else(|| pick("iou_raw_before_refine")),
+        "iou_targets_before": sr.get("before_iou_target").cloned().unwrap_or(Value::Null),
+        "worker_iou_raw": pick("iou_raw"),
+        "worker_iou_targets_mean": pick("iou_targets_mean"),
+        "smooth_refine": sr_summary,
         "timings_s": pick("timings_s"),
         "total_s": pick("total_s"),
+        "rust_refine_s": sr.get("total_s").cloned().unwrap_or(Value::Null),
         "generate": report.get("generate").map(|g| json!({
             "verts": g.get("verts").cloned().unwrap_or(Value::Null),
             "faces": g.get("faces").cloned().unwrap_or(Value::Null),
@@ -292,13 +483,26 @@ pub fn run(
         "worker_seconds": result.get("seconds").cloned().unwrap_or(Value::Null),
     });
 
+    let tgt_mean = metrics
+        .get("iou_targets_mean")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
     let raw_mean = metrics
         .get("iou_raw_mean")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
+    manager.progress(
+        job_id,
+        "publish",
+        1.0,
+        overall_progress("publish", 1.0),
+        "модель опубликована",
+    );
     manager.log_line(
         job_id,
-        format!("модель опубликована: models/{name}.field (IoU сырой силуэт {raw_mean:.4})"),
+        format!(
+            "модель опубликована: models/{name}.field (IoU по целям {tgt_mean:.4}, по сырым маскам {raw_mean:.4})"
+        ),
     );
     manager.update(job_id, |j| {
         j.artifacts = artifacts;
@@ -348,8 +552,13 @@ mod tests {
             }
             let _ = w;
         }
-        assert!((overall_progress("write", 1.0) - 1.0).abs() < 1e-6);
+        assert!((overall_progress("publish", 1.0) - 1.0).abs() < 1e-6);
         assert!(overall_progress("unknown", 1.0) <= 0.99);
+        // worker stages come before the Rust refinement and publishing
+        let pos = |name: &str| STAGES.iter().position(|(s, _)| *s == name).unwrap();
+        assert!(pos("write") < pos("refine"));
+        assert!(pos("refine") < pos("publish"));
+        assert!(pos("label") < pos("write"));
     }
 
     #[test]
@@ -361,9 +570,8 @@ mod tests {
         assert_eq!(sanitize_name(""), "model");
     }
 
-    #[test]
-    fn worker_request_requires_views() {
-        let job = Job {
+    fn test_job() -> Job {
+        Job {
             id: "x".into(),
             kind: "photo_to_3d".into(),
             name: "x".into(),
@@ -382,38 +590,46 @@ mod tests {
             error: None,
             log: vec![],
             out_dir: "x".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn worker_request_requires_views() {
+        let job = test_job();
         assert!(worker_request(&job).is_err());
         let mut job2 = job.clone();
         job2.params = json!({"views": {"front": {"image": "a.png"}}, "params": {"steps": 8}});
         let req = worker_request(&job2).unwrap();
         assert_eq!(req["stage"], "photo_to_3d");
         assert_eq!(req["params"]["steps"], 8);
+        // the hull refinement is skipped in favour of the Rust smooth refinement
+        assert_eq!(req["params"]["refine"], "none");
         assert!(req["views"]["front"]["image"].is_string());
     }
 
     #[test]
+    fn worker_request_respects_explicit_refine_mode() {
+        let mut job = test_job();
+        job.params = json!({
+            "views": {"front": {"image": "a.png"}},
+            "params": {"steps": 8, "refine": "hull"}
+        });
+        let req = worker_request(&job).unwrap();
+        assert_eq!(req["params"]["refine"], "hull");
+        job.params = json!({
+            "photos": ["a.png"],
+            "params": {"refine_rounds": 4}
+        });
+        let req = worker_request(&job).unwrap();
+        assert_eq!(req["params"]["refine"], "none");
+        assert_eq!(req["params"]["refine_rounds"], 4);
+    }
+
+    #[test]
     fn worker_request_auto_photos_with_primary() {
-        let mut job = Job {
-            id: "x".into(),
-            kind: "photo_to_3d".into(),
-            name: "drifter m2".into(),
-            status: crate::JobStatus::Queued,
-            created_ms: 0,
-            started_ms: None,
-            finished_ms: None,
-            progress: 0.0,
-            stage: String::new(),
-            message: String::new(),
-            events: vec![],
-            params: json!({"photos": ["a.png", {"path": "b.png", "view": "left"}], "primary": "left", "params": {"seed_count": 2}}),
-            inputs: vec![],
-            artifacts: vec![],
-            metrics: json!({}),
-            error: None,
-            log: vec![],
-            out_dir: "x".into(),
-        };
+        let mut job = test_job();
+        job.name = "drifter m2".into();
+        job.params = json!({"photos": ["a.png", {"path": "b.png", "view": "left"}], "primary": "left", "params": {"seed_count": 2}});
         let req = worker_request(&job).unwrap();
         assert!(req.get("views").is_none());
         assert_eq!(req["photos"].as_array().map(|a| a.len()), Some(2));
@@ -421,6 +637,7 @@ mod tests {
         assert_eq!(req["primary"], "left");
         assert_eq!(req["params"]["seed_count"], 2);
         assert_eq!(req["params"]["name"], "drifter m2");
+        assert_eq!(req["params"]["refine"], "none");
         job.params = json!({"photos": [], "primary": 1, "params": {}});
         let req = worker_request(&job).unwrap();
         assert_eq!(req["primary"], 1);
@@ -429,27 +646,43 @@ mod tests {
 
     #[test]
     fn worker_request_sanitizes_the_model_name() {
-        let job = Job {
-            id: "x".into(),
-            kind: "photo_to_3d".into(),
-            name: "../evil name".into(),
-            status: crate::JobStatus::Queued,
-            created_ms: 0,
-            started_ms: None,
-            finished_ms: None,
-            progress: 0.0,
-            stage: String::new(),
-            message: String::new(),
-            events: vec![],
-            params: json!({"views": {"front": {"image": "a.png"}}, "params": {"name": "../evil name", "steps": 8}}),
-            inputs: vec![],
-            artifacts: vec![],
-            metrics: json!({}),
-            error: None,
-            log: vec![],
-            out_dir: "x".into(),
-        };
+        let mut job = test_job();
+        job.name = "../evil name".into();
+        job.params = json!({"views": {"front": {"image": "a.png"}}, "params": {"name": "../evil name", "steps": 8}});
         let req = worker_request(&job).unwrap();
         assert_eq!(req["params"]["name"], "_evil name");
+    }
+
+    #[test]
+    fn refine_rounds_override_parses_params() {
+        assert_eq!(
+            refine::rounds_override(&json!({"params": {"steps": 8}})),
+            None
+        );
+        assert_eq!(
+            refine::rounds_override(&json!({"params": {"refine_rounds": 0}})),
+            Some(0)
+        );
+        assert_eq!(
+            refine::rounds_override(&json!({"params": {"refine_rounds": 4}})),
+            Some(4)
+        );
+        assert_eq!(refine::rounds_override(&json!({})), None);
+    }
+
+    #[test]
+    fn target_views_are_ordered_and_include_mirrors() {
+        let rep = json!({"views_geom": ["front", "left", "right", "back"]});
+        assert_eq!(
+            refine::target_views(&rep),
+            vec!["front", "left", "right", "back"]
+        );
+        let rep = json!({"views_present": ["back", "front"], "views_mirrored": {"left": "right", "right": "left"}});
+        assert_eq!(
+            refine::target_views(&rep),
+            vec!["front", "left", "right", "back"]
+        );
+        let rep = json!({});
+        assert!(refine::target_views(&rep).is_empty());
     }
 }

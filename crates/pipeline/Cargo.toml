@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 glam = "0.30"
+sculpt-refs = { path = "../refs" }
 sculpt-sdf = { path = "../sdf" }
 sculpt-render = { path = "../render" }
 serde = { version = "1", features = ["derive"] }

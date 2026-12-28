@@ -1,5 +1,6 @@
 //! `sculpt-refs` — reference silhouettes, landmarks and silhouette fitting.
 
+pub mod deform;
 pub mod fit;
 pub mod landmark;
 pub mod mask;
@@ -7,6 +8,11 @@ pub mod overlay;
 pub mod region;
 pub mod shading;
 pub mod store;
+
+pub use deform::{
+    CanonicalView, LandmarkErrors, MaskSdf, RefineOptions, RefineOutput, RefineReport, RefineView,
+    RoundLog, Symmetry, ViewMetrics, canonical_view, smooth_refine,
+};
 
 pub use fit::{
     MorphParams, SilhouetteMetrics, apply_morph, default_pivot, fit_morphs, fit_silhouette,

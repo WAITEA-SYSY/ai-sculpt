@@ -13,6 +13,8 @@ path = "src/lib.rs"
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 png = "0.18"
+rayon = "1"
 sculpt-measure = { path = "../measure" }
 sculpt-sdf = { path = "../sdf" }
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"

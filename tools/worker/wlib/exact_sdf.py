@@ -111,19 +111,30 @@ def exact_band(phi_edt, lo, h, V, F, band_mm=6.0, workers=10, chunk=25000, emit=
     chunks = [pts[i:i + chunk] for i in range(0, total, chunk)]
     signed = np.empty(total, dtype=np.float32)
     inside = np.empty(total, dtype=bool)
-    t = time.time()
-    done = 0
     workers = max(1, min(int(workers), len(chunks) or 1))
-    with ProcessPoolExecutor(max_workers=workers, initializer=_init, initargs=(V, F, k_nn)) as ex:
-        for ci, (sd, ins) in enumerate(ex.map(_work, chunks, chunksize=1)):
-            a = ci * chunk
-            b = a + len(sd)
-            signed[a:b] = sd
-            inside[a:b] = ins
-            done += len(sd)
-            if emit and ci % 40 == 0:
-                el = max(time.time() - t, 1e-6)
-                emit("exact", 0.05 + 0.9 * done / max(total, 1), f"{done}/{total} ({done / el:.0f} pts/s)")
+
+    def run_pool(n_workers):
+        t = time.time()
+        done = 0
+        with ProcessPoolExecutor(max_workers=n_workers, initializer=_init, initargs=(V, F, k_nn)) as ex:
+            for ci, (sd, ins) in enumerate(ex.map(_work, chunks, chunksize=1)):
+                a = ci * chunk
+                b = a + len(sd)
+                signed[a:b] = sd
+                inside[a:b] = ins
+                done += len(sd)
+                if emit and ci % 40 == 0:
+                    el = max(time.time() - t, 1e-6)
+                    emit("exact", 0.05 + 0.9 * done / max(total, 1), f"{done}/{total} ({done / el:.0f} pts/s)")
+
+    try:
+        run_pool(workers)
+    except Exception as e:  # noqa: BLE001 - a pool worker can be killed by the OS (memory pressure)
+        if workers <= 1:
+            raise
+        if emit:
+            emit("exact", 0.05, f"pool failed ({type(e).__name__}: {e}); retrying with fewer workers")
+        run_pool(max(1, min(2, workers // 4)))
     edt_sign = np.sign(phi_edt[band])
     flips = int(((edt_sign > 0) != (~inside)).sum())
     phi = phi_edt.copy()

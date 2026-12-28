@@ -14,6 +14,7 @@ pub mod job;
 pub mod models;
 pub mod neuro;
 pub mod photo;
+pub mod refine;
 
 pub use job::{Job, JobArtifact, JobStatus, PipelineManager, StageEvent, now_ms};
 pub use models::{Manifest, ModelEntry, ModelFile, ModelStatus};

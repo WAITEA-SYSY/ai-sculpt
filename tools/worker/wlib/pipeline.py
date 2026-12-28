@@ -77,11 +77,19 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     seed = int(params.get("seed", 1234))
     octree = int(params.get("octree", 384))
     cfg = float(params.get("cfg", 7.5))
+    refine_mode = str(params.get("refine", "hull")).strip().lower()
+    if refine_mode not in ("hull", "none"):
+        raise ValueError("refine must be 'hull' or 'none'")
     rounds = int(params.get("rounds", 3))
     relax = int(params.get("relax", 1))
     sweeps = int(params.get("sweeps", 8))
     blur = float(params.get("blur", 3.0))
     median = int(params.get("median", 3))
+    if refine_mode == "none":
+        # the Rust pipeline does the smooth silhouette refinement on this raw field
+        rounds = 0
+        sweeps = 0
+        median = 0
     workers = int(params.get("workers", max(1, min(10, (os.cpu_count() or 4) - 2))))
     align_sample = int(params.get("align_sample", 300_000))
     align_rounds = int(params.get("align_rounds", 4))
@@ -180,29 +188,37 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     t = time.time()
     T, _, _ = targets.build(geom_masks, verbose=False, views=geom)
     tmasks = {v: np.asarray(T[v], dtype=bool) for v in geom}
+    # canonical agreed targets for the Rust smooth refinement (bool masks, 255 = inside)
+    from PIL import Image as _PILImage
+    for _v in geom:
+        _PILImage.fromarray(np.asarray(T[_v], dtype=np.uint8) * 255).save(
+            os.path.join(refs_dir, _v + "_target.png"))
     raw0 = residuals.report((phi, lo, h), geom_masks, views=geom)
-    emit_stage("refine", 0.03, f"targets built for {geom}; refining")
-    sdfs = refine_field.fine_sdfs(phi.shape, lo, h, geom_masks, blur=blur, views=geom)
-    emit_stage("refine", 0.05, "target SDFs sampled")
-    cache = {}
-    for rnd in range(rounds):
-        check_cancel()
-        phi, _ = refine_field.refine(phi, lo, h, geom_masks, rounds=1, pad_mm=4.0, verbose=False, smax_k=0.0,
-                                     sdfs=sdfs, views=geom, edt_each_round=False, cache=cache)
-        emit_stage("refine", 0.05 + 0.62 * (rnd + 1) / max(1, rounds), f"round {rnd + 1}/{rounds}")
-    raw_ref = residuals.report((phi, lo, h), geom_masks, views=geom)
-    if sweeps > 0:
-        emit_stage("refine", 0.70, "silhouette repair")
-        sil_repair.repair(phi, lo, h, tmasks, sweeps=sweeps, verbose=False, relax_px=relax, views=geom)
-        refine_field.keep_main(phi, verbose=False)
-    emit_stage("refine", 0.82, "median denoise")
-    if median >= 3:
-        from scipy import ndimage
-        phi = ndimage.median_filter(phi, size=median).astype(np.float32)
-        refine_field.keep_main(phi, verbose=False)
+    if refine_mode == "hull":
+        emit_stage("refine", 0.03, f"targets built for {geom}; refining")
+        sdfs = refine_field.fine_sdfs(phi.shape, lo, h, geom_masks, blur=blur, views=geom)
+        emit_stage("refine", 0.05, "target SDFs sampled")
+        cache = {}
+        for rnd in range(rounds):
+            check_cancel()
+            phi, _ = refine_field.refine(phi, lo, h, geom_masks, rounds=1, pad_mm=4.0, verbose=False, smax_k=0.0,
+                                         sdfs=sdfs, views=geom, edt_each_round=False, cache=cache)
+            emit_stage("refine", 0.05 + 0.62 * (rnd + 1) / max(1, rounds), f"round {rnd + 1}/{rounds}")
+        raw_ref = residuals.report((phi, lo, h), geom_masks, views=geom)
+        if sweeps > 0:
+            emit_stage("refine", 0.70, "silhouette repair")
+            sil_repair.repair(phi, lo, h, tmasks, sweeps=sweeps, verbose=False, relax_px=relax, views=geom)
+            refine_field.keep_main(phi, verbose=False)
+        emit_stage("refine", 0.82, "median denoise")
+        if median >= 3:
+            from scipy import ndimage
+            phi = ndimage.median_filter(phi, size=median).astype(np.float32)
+            refine_field.keep_main(phi, verbose=False)
+        emit_stage("refine", 1.0, "refinement done")
+    else:
+        raw_ref = raw0
     raw_fin = residuals.report((phi, lo, h), geom_masks, views=geom)
     tgt_fin = residuals.report((phi, lo, h), tmasks, views=geom)
-    emit_stage("refine", 1.0, "refinement done")
     timings["refine"] = round(time.time() - t, 1)
     check_cancel()
 
@@ -268,7 +284,7 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
                    for sd in seeds}
     report = {
         "name": name, "field": field_path, "field_bytes": int(nbytes), "h_mm": h, "band": band,
-        "mode": pr["mode"],
+        "mode": pr["mode"], "refine_mode": refine_mode,
         "views_present": observed, "views_mirrored": mirrored, "views_fallback": mirrored, "views_geom": geom,
         "symmetric": bool(assignment.get("symmetric")),
         "primary": {"index": assignment.get("primary"), "photo": assignment.get("primary_photo"),
@@ -278,8 +294,8 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
         "rejected": rejected, "evidence": ev_rows,
         "seed_selection": seed_selection, "generate_seeds": gen_summary,
         "prep": pr["info"],
-        "params": {"steps": steps, "seed": seed, "seeds": seeds, "octree": octree, "cfg": cfg, "rounds": rounds,
-                   "relax": relax, "sweeps": sweeps, "blur": blur, "median": median, "workers": workers,
+        "params": {"steps": steps, "seed": seed, "seeds": seeds, "octree": octree, "cfg": cfg, "refine": refine_mode,
+                   "rounds": rounds, "relax": relax, "sweeps": sweeps, "blur": blur, "median": median, "workers": workers,
                    "h": h, "band": band, "align_sample": align_sample, "align_rounds": align_rounds},
         "generate": meta_w, "orientation": oinfo, "fit": fitinfo, "exact": einfo,
         "timings_s": timings, "total_s": round(time.time() - t_all, 1),

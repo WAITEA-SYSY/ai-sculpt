@@ -229,7 +229,12 @@ pub fn inside_points(grid: &Grid) -> Vec<Vec3> {
 /// `points`) lands on a pixel, and every solid block fills the convex hull of
 /// its projected corners. `morph` (if given) is applied to points before
 /// projection, so the morph search never rebuilds the field.
-fn projected_mask(grid: &Grid, points: &[Vec3], r: &RefImage, morph: Option<&MorphParams>) -> Mask {
+pub(crate) fn projected_mask(
+    grid: &Grid,
+    points: &[Vec3],
+    r: &RefImage,
+    morph: Option<&MorphParams>,
+) -> Mask {
     let solids: Vec<BlockKey> = grid.solid.iter_set().collect();
     projected_mask_with(grid, points, &solids, r, morph)
 }

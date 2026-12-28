@@ -2038,6 +2038,7 @@ name = "sculpt-pipeline"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "sculpt-refs",
  "sculpt-render",
  "sculpt-sdf",
  "serde",
@@ -2052,8 +2053,10 @@ dependencies = [
  "glam",
  "image",
  "png",
+ "rayon",
  "sculpt-measure",
  "sculpt-sdf",
+ "serde",
  "thiserror 2.0.24",
 ]
 
