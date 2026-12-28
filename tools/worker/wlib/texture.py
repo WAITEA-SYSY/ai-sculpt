@@ -57,8 +57,9 @@ def available(deep=True, root=None, timeout=90):
     ext_ok, ext_detail = False, "not checked"
     if deep and has_code:
         try:
+            # torch must be imported first: the extensions link against torch's DLLs (c10, torch_python)
             r = subprocess.run([sys.executable, "-s", "-c",
-                                "import custom_rasterizer_kernel, mesh_inpaint_processor; print('ok')"],
+                                "import torch; import custom_rasterizer; import custom_rasterizer_kernel, mesh_inpaint_processor; print('ok')"],
                                cwd=code_dir, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
             ext_ok = r.returncode == 0 and "ok" in (r.stdout or "")
             if not ext_ok:
@@ -77,13 +78,31 @@ def _reason(checks):
     if not checks.get("weights"):
         return "hunyuan3d-paintpbr-v2-1 weights not found in HuggingFaceHub"
     if not checks.get("compiled_extensions"):
-        return ("compiled CUDA extensions custom_rasterizer/mesh_inpaint_processor are missing "
-                "(needs CUDA toolkit nvcc + MSVC to build; " + str(checks.get("extensions_detail", "")) + ")")
+        return ("compiled CUDA extensions custom_rasterizer/mesh_inpaint_processor cannot be imported "
+                "(rebuild with a CUDA 13.x toolkit + MSVC; " + str(checks.get("extensions_detail", "")) + ")")
     return ""
 
 
-def run_paint(mesh_obj, image_path, out_dir, timeout=600, cancel=None, root=None, python=None, emit=None):
-    """Runs paintpbr if available; never raises for a missing environment (returns mode=unavailable)."""
+def _kill_tree(proc):
+    try:
+        import subprocess as _sp
+        if os.name == "nt":
+            _sp.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=15)
+        else:
+            proc.kill()
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def run_paint(mesh_obj, image_path, out_dir, timeout=600, cancel=None, root=None, python=None, emit=None, options=None):
+    """Runs paintpbr if available; never raises for a missing environment (returns mode=unavailable).
+
+    `options` (all optional): `views` (selected views, default 6), `render_size` (default 1024 for
+    12 GB cards), `texture_size` (default 2048), `remesh_faces` (default 40000).
+    """
     t0 = time.time()
     os.makedirs(out_dir, exist_ok=True)
     ok, checks = available(deep=True, root=root)
@@ -99,22 +118,33 @@ def run_paint(mesh_obj, image_path, out_dir, timeout=600, cancel=None, root=None
     env["HY3DGEN_MODELS"] = os.path.join(root, "HuggingFaceHub")
     env["PYTHONPYCACHEPREFIX"] = os.path.join(root, "pycache")
     env.setdefault("SCULPT_HY3D_ROOT", root)
+    # the CUDA toolkit used to build the extensions (see setup_paintpbr_cuda.ps1); its DLLs are
+    # found through PATH if the extension needs them at runtime
+    cuda_home = os.environ.get("SCULPT_CUDA_HOME") or os.path.join(os.path.dirname(root), "cuda134", "cuda")
+    if os.path.isdir(os.path.join(cuda_home, "bin")):
+        env["CUDA_HOME"] = cuda_home
+        env["PATH"] = os.path.join(cuda_home, "bin") + os.pathsep + env.get("PATH", "")
+    opts = dict(options or {})
     cmd = [py, "-s", "-u", script, "--mesh", os.path.abspath(mesh_obj), "--image", os.path.abspath(image_path),
            "--out", os.path.abspath(out_dir)]
+    for key, flag in (("views", "--views"), ("render_size", "--render-size"), ("texture_size", "--texture-size"),
+                      ("remesh_faces", "--remesh-faces"), ("resolution", "--resolution")):
+        if opts.get(key) is not None:
+            cmd += [flag, str(int(opts[key]))]
     log_path = os.path.join(out_dir, "paint.log")
     if emit:
         emit("texture", 0.05, "paintpbr: загрузка моделей и генерация текстуры")
     try:
         with open(log_path, "w", encoding="utf-8", errors="replace") as log:
-            proc = subprocess.Popen(cmd, cwd=os.path.join(root, "Hunyuan3D-2.1"), env=env, stdout=log,
+            proc = subprocess.Popen(cmd, cwd=os.path.join(root, "Hunyuan3D-2.1", "hy3dpaint"), env=env, stdout=log,
                                     stderr=subprocess.STDOUT, text=True)
             result = None
             while proc.poll() is None:
                 if cancel is not None and cancel():
-                    proc.kill()
+                    _kill_tree(proc)
                     return {"requested": True, "mode": "cancelled", "reason": "cancelled", "seconds": round(time.time() - t0, 2)}
                 if time.time() - t0 > timeout:
-                    proc.kill()
+                    _kill_tree(proc)
                     return {"requested": True, "mode": "error", "reason": f"paintpbr timeout after {timeout}s",
                             "seconds": round(time.time() - t0, 2), "log": log_path}
                 time.sleep(0.5)
@@ -132,7 +162,8 @@ def run_paint(mesh_obj, image_path, out_dir, timeout=600, cancel=None, root=None
                         "seconds": round(time.time() - t0, 2), "log": log_path}
             if emit:
                 emit("texture", 1.0, "paintpbr: текстура готова")
-            return {"requested": True, "mode": "paintpbr", "glb": result["glb"], "log": log_path,
+            return {"requested": True, "mode": "paintpbr", "glb": result["glb"], "obj": result.get("obj"),
+                    "glb_info": result.get("glb_info"), "log": log_path, "options": opts,
                     "seconds": round(time.time() - t0, 2), "checks": checks}
     except Exception as e:  # noqa: BLE001
         return {"requested": True, "mode": "error", "reason": f"{type(e).__name__}: {e}",

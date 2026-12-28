@@ -732,9 +732,11 @@ pub struct PipelineRunArgs {
     #[serde(default)]
     pub detail: Option<bool>,
     /// Optional Hunyuan3D-2.1 paintpbr texture pass in the worker (default false). Needs the compiled
-    /// CUDA rasterizer (`custom_rasterizer`, `mesh_inpaint_processor`) in the portable Hunyuan3D
-    /// install; without it the job keeps the photo-projected albedo/vertex colours and reports
-    /// `paintpbr.mode = "unavailable"`.
+    /// CUDA rasterizer (`custom_rasterizer_kernel`, `mesh_inpaint_processor`) in the portable Hunyuan3D
+    /// install — `tools/worker/setup_paintpbr_cuda.ps1` installs CUDA 13.x (micromamba, no admin) and
+    /// builds them. On this machine they are built (CUDA 13.5, D:\3D\cuda134); without them the job
+    /// keeps the photo-projected albedo/vertex colours and reports `paintpbr.mode = "unavailable"`.
+    /// Adds ~4.8 min (model load ~150 s + 512 px six-view diffusion/bake) and up to ~11.7 GB VRAM.
     #[serde(default)]
     pub paint: Option<bool>,
 }

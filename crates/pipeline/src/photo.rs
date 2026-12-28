@@ -847,6 +847,7 @@ fn paintpbr_summary(report: &Value, textured: &Value) -> Value {
         "mode": p.get("mode").cloned().unwrap_or(Value::Null),
         "reason": p.get("reason").cloned().unwrap_or(Value::Null),
         "seconds": p.get("seconds").cloned().unwrap_or(Value::Null),
+        "glb_info": p.get("glb_info").cloned().unwrap_or(Value::Null),
         "textured_glb": textured,
     })
 }

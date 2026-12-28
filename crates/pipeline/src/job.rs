@@ -372,7 +372,7 @@ impl PipelineManager {
         };
         // Mark the job finished and free the GPU slot in the same critical section so a poller
         // that sees a finished status never observes the slot still occupied by this job.
-        let snap = {
+        {
             let mut st = self.lock();
             let snap = st.jobs.iter_mut().find(|j| j.id == id).map(|j| {
                 j.status = status;
@@ -395,11 +395,12 @@ impl PipelineManager {
                 st.active = None;
             }
             st.cancel.remove(id);
+            if let Some(job) = &snap {
+                // write job.json before the slot becomes visible as free, so a poller that sees a
+                // finished job always finds its final snapshot on disk
+                self.persist(job);
+            }
             self.cv.notify_all();
-            snap
-        };
-        if let Some(snap) = snap {
-            self.persist(&snap);
         }
     }
 

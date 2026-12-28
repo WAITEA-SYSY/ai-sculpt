@@ -102,9 +102,23 @@ Auto mode fields:
 * `paint` (M4, default false) — optional Hunyuan3D-2.1 **paintpbr** texture pass (`wlib/texture.py`,
   subprocess `paintpbr_run.py` in `Hunyuan3D-2.1/hy3dpaint`). `available()` checks the code, the
   `hunyuan3d-paintpbr-v2-1` weights and the compiled CUDA extensions `custom_rasterizer` /
-  `mesh_inpaint_processor` (the latter need the CUDA toolkit `nvcc` + MSVC). On a machine without them the
-  pass does not fail the job: `report.paintpbr = {"requested": true, "mode": "unavailable", "reason": ...}`
-  and the Rust paint pass below still provides photo-projected albedo / vertex colours.
+  `mesh_inpaint_processor`. They are not shipped as wheels: `tools/worker/setup_paintpbr_cuda.ps1`
+  installs a CUDA 13.x toolkit with micromamba (no admin; MSVC 14.52 needs CUDA ≥ 13.4) and builds both
+  extensions. On a machine without them the pass does not fail the job:
+  `report.paintpbr = {"requested": true, "mode": "unavailable", "reason": ...}` and the Rust paint pass
+  below still provides photo-projected albedo / vertex colours.
+  `paintpbr_run.py` works around three upstream issues without editing Hunyuan3D: the config's relative
+  paths (`cfgs/…`, `ckpt/…`) are resolved explicitly; the upstream `remesh_mesh()` calls the old trimesh
+  positional API (we pre-simplify with `face_count=` and pass `use_remesh=False`); `save_glb=True` uses
+  Blender `bpy` (absent) so we pack the OBJ+MTL+JPEG maps into a PBR GLB ourselves (`wlib/glb_pack.py`:
+  baseColor + metallicRoughness = G roughness / B metallic). For a 12 GB card the defaults are
+  `render_size 1024`, `texture_size 1024` (override with `paint_render_size`, `paint_texture_size`,
+  `paint_remesh_faces`, `paint_timeout`); the 2mv CUDA cache is emptied before the subprocess starts.
+  Measured on the RTX 5070 (standalone, 1024/1024): model load 138 s + bake/pack 103 s = 241 s, ~11.4 GB
+  VRAM peak during the 512 px six-view diffusion, output 40k-face mesh + 512² base-colour / roughness /
+  metallic maps (1024² for `paint_texture_size 2048`) + PBR GLB. Full M4 job with paintpbr (job
+  `179847786065701`): texture stage 291.7 s (model load ~150 s), wall 770 s = 12.8 min; without paintpbr
+  the same job takes 479 s. `setup_paintpbr_cuda.ps1` reproduces the CUDA 13.x + extension build.
 
 Labelled mode fields:
 

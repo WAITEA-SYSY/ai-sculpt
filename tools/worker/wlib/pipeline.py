@@ -378,6 +378,16 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
             in_obj = os.path.join(paint_dir, "input.obj")
             import trimesh as _trimesh
             _trimesh.Trimesh(Vw, Fw, process=False).export(in_obj)
+            # release the 2mv pipeline's cached GPU blocks before the paintpbr subprocess starts
+            try:
+                import gc as _gc
+                _gc.collect()
+                import torch as _torch
+                if _torch.cuda.is_available():
+                    _torch.cuda.empty_cache()
+                    _torch.cuda.synchronize()
+            except Exception:  # noqa: BLE001
+                pass
             prim_slot = next((v for v, i in assignment["slot_indices"].items() if i == assignment.get("primary")), None)
             prim_img = None
             if prim_slot is not None:
@@ -386,8 +396,14 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
                     prim_img = cand
             if prim_img is None:
                 prim_img = assignment.get("primary_photo")
+            paint_opts = {
+                "views": params.get("paint_views", 6),
+                "render_size": params.get("paint_render_size", 1024),
+                "texture_size": params.get("paint_texture_size", 1024),
+                "remesh_faces": params.get("paint_remesh_faces", 40000),
+            }
             pout = texture.run_paint(in_obj, prim_img, paint_dir, timeout=int(params.get("paint_timeout", 600)),
-                                     cancel=cancel, emit=emit_stage)
+                                     cancel=cancel, emit=emit_stage, options=paint_opts)
             if pout.get("mode") == "cancelled":
                 raise Cancelled()
         except Cancelled:
