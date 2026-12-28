@@ -49,14 +49,21 @@ def inside_mask(view, pts, mask):
 OPPOSITE = {"front": "back", "back": "front", "left": "right", "right": "left"}
 
 
-def sweep(phi, lo, h, masks, verbose=True, value=-1.2, relaxed=None):
-    """One repair sweep over all views. Returns number of added cells."""
+def _active_views(masks, views):
+    if views is None:
+        return tuple(v for v in VIEWS if v in masks)
+    return tuple(v for v in VIEWS if v in views and v in masks)
+
+
+def sweep(phi, lo, h, masks, verbose=True, value=-1.2, relaxed=None, views=None):
+    """One repair sweep over the active views. Returns number of added cells."""
     shape = phi.shape
     nx, ny, nz = shape
     if relaxed is None:
         relaxed = masks
+    active = _active_views(masks, views)
     added_total = 0
-    for view in VIEWS:
+    for view in active:
         axis = DEPTH_AXIS[view]  # depth axis
         nh_axis = 1 - axis  # the horizontal in-plane axis (x for front/back, y for left/right)
         mm = residuals.model_mask(phi, lo, h, view)
@@ -129,7 +136,7 @@ def sweep(phi, lo, h, masks, verbose=True, value=-1.2, relaxed=None):
         nbr_dil |= out_dil
         pts = np.stack([wx, wy, wz], axis=2)
         allowed = np.ones((len(ih), n_depth), dtype=bool)
-        for other in VIEWS:
+        for other in active:
             if other == view:
                 continue
             am = relaxed[other] if other == OPPOSITE[view] else masks[other]
@@ -175,19 +182,20 @@ def drop_floating(phi, before_inside, added_value=-1.2, verbose=True):
     return cnt
 
 
-def repair(phi, lo, h, masks, sweeps=6, verbose=True, relax_px=0):
-    relaxed = dict(masks)
+def repair(phi, lo, h, masks, sweeps=6, verbose=True, relax_px=0, views=None):
+    active = _active_views(masks, views)
+    relaxed = {v: masks[v] for v in active}
     if relax_px > 0:
-        for v in VIEWS:
+        for v in active:
             relaxed[v] = ndimage.binary_dilation(np.asarray(masks[v]), iterations=relax_px)
     for s in range(sweeps):
         t0 = time.time()
         before = phi < 0
-        added = sweep(phi, lo, h, masks, verbose=verbose, relaxed=relaxed)
+        added = sweep(phi, lo, h, masks, verbose=verbose, relaxed=relaxed, views=active)
         added -= drop_floating(phi, before, verbose=verbose)
-        r = residuals.report((phi, lo, h), views=VIEWS, masks=masks)
+        r = residuals.report((phi, lo, h), masks, views=active)
         if verbose:
-            print(f" sweep {s}: added {added}; " + " ".join(f"{v}={r[v]['iou']:.4f}(miss {r[v]['miss']}, extra {r[v]['extra']})" for v in VIEWS) + f"  [{time.time()-t0:.1f}s]", flush=True)
+            print(f" sweep {s}: added {added}; " + " ".join(f"{v}={r[v]['iou']:.4f}(miss {r[v]['miss']}, extra {r[v]['extra']})" for v in active) + f"  [{time.time()-t0:.1f}s]", flush=True)
         if added == 0:
             break
     return phi

@@ -17,14 +17,14 @@ use crate::{PipelineError, Result};
 
 /// Stage weights of the overall progress bar (sum = 1.0).
 pub const STAGES: &[(&str, f32)] = &[
-    ("prep", 0.03),
-    ("generate", 0.42),
-    ("align", 0.06),
-    ("field", 0.10),
-    ("exact", 0.08),
-    ("refine", 0.22),
-    ("label", 0.06),
-    ("write", 0.03),
+    ("prep", 0.02),
+    ("generate", 0.48),
+    ("align", 0.04),
+    ("field", 0.14),
+    ("exact", 0.11),
+    ("refine", 0.13),
+    ("label", 0.07),
+    ("write", 0.01),
 ];
 
 /// Maps a worker stage fraction to the overall job progress.
@@ -42,9 +42,9 @@ pub fn overall_progress(stage: &str, frac: f32) -> f32 {
 /// Human-readable stage title for logs.
 pub fn stage_title(stage: &str) -> &'static str {
     match stage {
-        "prep" => "подготовка видов",
+        "prep" => "анализ фото и подготовка видов",
         "generate" => "генерация формы (Hunyuan3D-2mv)",
-        "align" => "выравнивание",
+        "align" => "выравнивание и выбор seed",
         "field" => "SDF-поле (EDT)",
         "exact" => "точное расстояние в band",
         "refine" => "доводка силуэта",
@@ -87,13 +87,27 @@ fn artifact(kind: &str, path: &Path) -> Option<JobArtifact> {
 }
 
 /// Builds the worker request from the job parameters:
-/// `{"views": {view: {image, mask?, ref?}}, "params": {name, steps, ...}}`.
+/// `{"stage", "out_dir", "photos" | "views", "primary"?, "params": {name, steps, ...}}`.
 pub fn worker_request(job: &Job) -> Result<Value> {
-    let views = job
-        .params
-        .get("views")
-        .cloned()
-        .ok_or_else(|| PipelineError::Config("job params have no `views` map".into()))?;
+    let mut req = serde_json::Map::new();
+    req.insert("stage".into(), json!("photo_to_3d"));
+    req.insert("out_dir".into(), json!(job.out_dir));
+    let views = job.params.get("views").filter(|v| !v.is_null());
+    let photos = job.params.get("photos").filter(|v| !v.is_null());
+    if views.is_none() && photos.is_none() {
+        return Err(PipelineError::Config(
+            "job params have no `photos` or `views`".into(),
+        ));
+    }
+    if let Some(v) = views {
+        req.insert("views".into(), v.clone());
+    }
+    if let Some(v) = photos {
+        req.insert("photos".into(), v.clone());
+    }
+    if let Some(p) = job.params.get("primary").filter(|v| !v.is_null()) {
+        req.insert("primary".into(), p.clone());
+    }
     let mut params = match job
         .params
         .get("params")
@@ -107,12 +121,8 @@ pub fn worker_request(job: &Job) -> Result<Value> {
     if let Some(m) = params.as_object_mut() {
         m.insert("name".into(), json!(sanitize_name(&job.name)));
     }
-    Ok(json!({
-        "stage": "photo_to_3d",
-        "out_dir": job.out_dir,
-        "views": views,
-        "params": params,
-    }))
+    req.insert("params".into(), params);
+    Ok(Value::Object(req))
 }
 
 /// Runs a `photo_to_3d` job end to end.
@@ -246,6 +256,13 @@ pub fn run(
     // 3. metrics snapshot for the job list
     let pick = |k: &str| report.get(k).cloned().unwrap_or(Value::Null);
     let metrics = json!({
+        "mode": pick("mode"),
+        "primary": pick("primary"),
+        "symmetric": pick("symmetric"),
+        "views_observed": pick("views_present"),
+        "views_mirrored": pick("views_mirrored"),
+        "evidence": pick("evidence"),
+        "seed_selection": pick("seed_selection"),
         "iou_raw": pick("iou_raw"),
         "iou_raw_mean": pick("iou_raw_mean"),
         "iou_targets": pick("iou_targets"),
@@ -373,6 +390,41 @@ mod tests {
         assert_eq!(req["stage"], "photo_to_3d");
         assert_eq!(req["params"]["steps"], 8);
         assert!(req["views"]["front"]["image"].is_string());
+    }
+
+    #[test]
+    fn worker_request_auto_photos_with_primary() {
+        let mut job = Job {
+            id: "x".into(),
+            kind: "photo_to_3d".into(),
+            name: "drifter m2".into(),
+            status: crate::JobStatus::Queued,
+            created_ms: 0,
+            started_ms: None,
+            finished_ms: None,
+            progress: 0.0,
+            stage: String::new(),
+            message: String::new(),
+            events: vec![],
+            params: json!({"photos": ["a.png", {"path": "b.png", "view": "left"}], "primary": "left", "params": {"seed_count": 2}}),
+            inputs: vec![],
+            artifacts: vec![],
+            metrics: json!({}),
+            error: None,
+            log: vec![],
+            out_dir: "x".into(),
+        };
+        let req = worker_request(&job).unwrap();
+        assert!(req.get("views").is_none());
+        assert_eq!(req["photos"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(req["photos"][1]["view"], "left");
+        assert_eq!(req["primary"], "left");
+        assert_eq!(req["params"]["seed_count"], 2);
+        assert_eq!(req["params"]["name"], "drifter m2");
+        job.params = json!({"photos": [], "primary": 1, "params": {}});
+        let req = worker_request(&job).unwrap();
+        assert_eq!(req["primary"], 1);
+        assert!(req.get("views").is_none());
     }
 
     #[test]

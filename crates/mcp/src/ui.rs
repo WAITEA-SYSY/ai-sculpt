@@ -208,6 +208,9 @@ struct View {
     stamp: u64,
 }
 
+/// Monotonic suffix for uploaded files (several photos can be uploaded in the same millisecond).
+static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1605,12 +1608,13 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
         ("POST", "/api/pipeline/upload") => {
             let view = params
                 .get("view")
-                .map(String::as_str)
-                .unwrap_or("front")
-                .to_ascii_lowercase();
-            if !matches!(view.as_str(), "front" | "left" | "right" | "back") {
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && s != "auto");
+            if let Some(v) = &view
+                && !matches!(v.as_str(), "front" | "left" | "right" | "back")
+            {
                 return HttpReply::Json(
-                    json!({"ok": false, "error": {"code": "INVALID_ARGS", "message": "view must be front|left|right|back"}}),
+                    json!({"ok": false, "error": {"code": "INVALID_ARGS", "message": "view must be front|left|right|back (or omitted in auto mode)"}}),
                 );
             }
             let ext = if body.starts_with(&[0x89, b'P', b'N', b'G']) {
@@ -1642,7 +1646,9 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                     json!({"ok": false, "error": {"code": "IO", "message": e.to_string()}}),
                 );
             }
-            let file = dir.join(format!("{}_{}.{ext}", now_ms(), view));
+            let tag = view.clone().unwrap_or_else(|| "photo".to_string());
+            let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let file = dir.join(format!("{}_{}_{}.{ext}", now_ms(), seq, tag));
             match fs::write(&file, body) {
                 Ok(()) => HttpReply::Json(json!({
                     "ok": true,

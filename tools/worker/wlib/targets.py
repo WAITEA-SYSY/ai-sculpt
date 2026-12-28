@@ -1,16 +1,17 @@
-"""Build mutually consistent target silhouettes from the (slightly inconsistent) 4 reference views."""
+"""Build mutually consistent target silhouettes from the observed reference views.
+
+Only views present in `masks` (optionally restricted by `views`) constrain the targets: a missing view
+leaves its direction unconstrained instead of being filled with an invented silhouette. When both views
+of a mirror pair (front/back or left/right) are observed the usual max-min IoU compromise is used; when
+only one view of the pair is observed its fine-plane silhouette is taken directly.
+"""
 from __future__ import annotations
 
-import itertools
-import json
-import os
-import sys
-
 import numpy as np
-from PIL import Image
 
 S = 3.7
 H = 1850.0
+VIEWS = ("front", "left", "right", "back")
 SHAPES = {"front": (500, 254), "back": (500, 251), "left": (500, 136), "right": (500, 136)}
 
 
@@ -75,12 +76,10 @@ def hash01(shape, seed):
     return rng.random(shape, dtype=np.float32)
 
 
-def build(masks, verbose=False):
-    masks = {v: np.asarray(masks[v], dtype=bool) for v in SHAPES}
-    # ---------- x plane: front vs back
+def _compromise_x(mf, mb):
     hc, z = fine_grid("x")
-    F = sample_fine(masks["front"], "front", hc, z)
-    B = sample_fine(masks["back"], "back", hc, z)
+    F = sample_fine(mf, "front", hc, z)
+    B = sample_fine(mb, "back", hc, z)
     common = F & B
     fonly = F & ~B
     bonly = B & ~F
@@ -92,21 +91,20 @@ def build(masks, verbose=False):
             Sx = common | (fonly & (hf < tf)) | (bonly & (hb < tb))
             Tf = sample_view(Sx, "x", "front")
             Tb = sample_view(Sx, "x", "back")
-            Fm, Bm = masks["front"], masks["back"]
-            iou_f = (Tf & Fm).sum() / (Tf | Fm).sum()
-            iou_b = (Tb & Bm).sum() / (Tb | Bm).sum()
+            iou_f = (Tf & mf).sum() / (Tf | mf).sum()
+            iou_b = (Tb & mb).sum() / (Tb | mb).sum()
             score = min(iou_f, iou_b)
             if best is None or score > best[0]:
                 best = (score, tf, tb, float(iou_f), float(iou_b), float((iou_f + iou_b) / 2))
-    if verbose:
-        print("x-plane best compromise (max min IoU):", best, flush=True)
     _, tf, tb, _, _, _ = best
     Sx = common | (fonly & (hf < tf)) | (bonly & (hb < tb))
+    return Sx, best
 
-    # ---------- y plane: left vs right
+
+def _compromise_y(ml, mr):
     hc, z = fine_grid("y")
-    L = sample_fine(masks["left"], "left", hc, z)
-    R = sample_fine(masks["right"], "right", hc, z)
+    L = sample_fine(ml, "left", hc, z)
+    R = sample_fine(mr, "right", hc, z)
     common_y = L & R
     lonly = L & ~R
     ronly = R & ~L
@@ -118,27 +116,57 @@ def build(masks, verbose=False):
             Sy = common_y | (lonly & (hl < tl)) | (ronly & (hr < tr))
             Tl = sample_view(Sy, "y", "left")
             Tr = sample_view(Sy, "y", "right")
-            Lm, Rm = masks["left"], masks["right"]
-            iou_l = (Tl & Lm).sum() / (Tl | Lm).sum()
-            iou_r = (Tr & Rm).sum() / (Tr | Rm).sum()
+            iou_l = (Tl & ml).sum() / (Tl | ml).sum()
+            iou_r = (Tr & mr).sum() / (Tr | mr).sum()
             score = min(iou_l, iou_r)
             if besty is None or score > besty[0]:
                 besty = (score, tl, tr, float(iou_l), float(iou_r), float((iou_l + iou_r) / 2))
-    if verbose:
-        print("y-plane best compromise (max min IoU):", besty)
     _, tl, tr, _, _, _ = besty
     Sy = common_y | (lonly & (hl < tl)) | (ronly & (hr < tr))
+    return Sy, besty
 
-    T = {
-        "front": sample_view(Sx, "x", "front"),
-        "back": sample_view(Sx, "x", "back"),
-        "left": sample_view(Sy, "y", "left"),
-        "right": sample_view(Sy, "y", "right"),
-    }
-    for v in T:
-        iou = (T[v] & masks[v]).sum() / (T[v] | masks[v]).sum()
+
+def build(masks, verbose=False, views=None):
+    """masks: view -> bool canonical mask. views: optional active subset (default: keys of masks).
+
+    Returns (T, {"x": Sx or None, "y": Sy or None}, masks); T has entries only for active views.
+    `x`/`y` are the fine-grid silhouettes (shared by front/back and left/right respectively).
+    """
+    masks = {v: np.asarray(masks[v], dtype=bool) for v in SHAPES if v in masks}
+    active = tuple(v for v in VIEWS if v in masks) if views is None else tuple(v for v in VIEWS if v in views and v in masks)
+    if not active:
+        raise ValueError("targets.build: no active views")
+    Sx = Sy = None
+    if "front" in active and "back" in active:
+        Sx, best = _compromise_x(masks["front"], masks["back"])
         if verbose:
-            print(f"  T_{v}: px {int(T[v].sum())} vs raw ref IoU {iou:.4f} (miss {int((masks[v] & ~T[v]).sum())}, extra {int((T[v] & ~masks[v]).sum())})")
-    # realizability check: every T pixel must have some inside depth in the other plane
-    # (x-plane pixel at (x,z) needs row z of Sy non-empty; y-plane similar)
+            print("x-plane best compromise (max min IoU):", best, flush=True)
+    elif "front" in active:
+        Sx = sample_fine(masks["front"], "front", *fine_grid("x"))
+    elif "back" in active:
+        Sx = sample_fine(masks["back"], "back", *fine_grid("x"))
+
+    if "left" in active and "right" in active:
+        Sy, besty = _compromise_y(masks["left"], masks["right"])
+        if verbose:
+            print("y-plane best compromise (max min IoU):", besty, flush=True)
+    elif "left" in active:
+        Sy = sample_fine(masks["left"], "left", *fine_grid("y"))
+    elif "right" in active:
+        Sy = sample_fine(masks["right"], "right", *fine_grid("y"))
+
+    T = {}
+    if Sx is not None:
+        for v in ("front", "back"):
+            if v in active:
+                T[v] = sample_view(Sx, "x", v)
+    if Sy is not None:
+        for v in ("left", "right"):
+            if v in active:
+                T[v] = sample_view(Sy, "y", v)
+    if verbose:
+        for v in active:
+            iou = (T[v] & masks[v]).sum() / (T[v] | masks[v]).sum()
+            print(f"  T_{v}: px {int(T[v].sum())} vs raw ref IoU {iou:.4f} "
+                  f"(miss {int((masks[v] & ~T[v]).sum())}, extra {int((T[v] & ~masks[v]).sum())})")
     return T, {"x": Sx, "y": Sy}, masks

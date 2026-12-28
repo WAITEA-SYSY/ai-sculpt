@@ -317,14 +317,28 @@
         </div>
         <div class="edbody">
           <div class="edcontent">
-            <div class="pipeviews" id="pipeViews"></div>
+            <div class="row2" id="pipeModeRow">
+              <button id="pipeModeAuto" class="ghost on" type="button" title="Неупорядоченные фото: программа сама определит главное и виды">Авто по фото</button>
+              <button id="pipeModeViews" class="ghost" type="button" title="Явно указать вид каждого фото">По видам</button>
+            </div>
+            <div class="pipeviews" id="pipeViews" style="display:none"></div>
+            <div class="pipeviews" id="pipeAuto"></div>
+            <div class="row2" id="pipeAddRow">
+              <button id="pipeAddBtn" class="ghost" type="button" title="Добавить одно или несколько фото">Добавить фото…</button>
+              <input id="pipeFiles" type="file" accept="image/png,image/jpeg,image/bmp,.png,.jpg,.jpeg,.bmp" multiple style="display:none">
+            </div>
+            <div class="row2" id="pipePrimRow" style="display:none">
+              <label class="muted" style="flex:none;font-size:11px">Главное</label>
+              <select id="pipePrimary" style="flex:1;min-width:0" title="Какое фото считать главным (по умолчанию — по оценке качества и вида)"></select>
+            </div>
             <div class="saverow">
               <input id="pipeName" type="text" placeholder="имя модели" maxlength="64" spellcheck="false" autocomplete="off">
             </div>
             <details class="pipeopts">
               <summary>Параметры генерации</summary>
-              <div class="row2"><label>Шаги</label><input id="pipeSteps" type="number" min="10" max="100" value="50"></div>
+              <div class="row2"><label>Шаги</label><input id="pipeSteps" type="number" min="10" max="100" value="30"></div>
               <div class="row2"><label>Seed</label><input id="pipeSeed" type="number" value="1234"></div>
+              <div class="row2"><label>Сидов</label><input id="pipeSeedCount" type="number" min="1" max="8" value="1" title="Сколько seed сгенерировать и сравнить по силуэтам (модель грузится один раз)"></div>
               <div class="row2"><label>Octree</label><select id="pipeOctree"><option>256</option><option selected>384</option><option>512</option></select></div>
             </details>
             <div class="row2">
@@ -2640,8 +2654,60 @@ window.addEventListener('resize', () => { if (state.agentOpen) positionAgentPop(
 
 // ---------- Фото → 3D (pipeline) ----------
 const PIPE_VIEWS = [['front', 'Спереди'], ['left', 'Слева'], ['right', 'Справа'], ['back', 'Сзади']];
-state.pipe = { views: {}, jobId: null, busy: false, doneId: null, failId: null, started: false };
+state.pipe = { mode: 'auto', photos: [], views: {}, jobId: null, busy: false, doneId: null, failId: null, started: false };
 function pipeErr(e) { return e && e.message ? e.message : (e || '?'); }
+function pipeCount() { return state.pipe.mode === 'auto' ? state.pipe.photos.length : Object.keys(state.pipe.views).length; }
+function pipeBadgeUpdate() {
+  const n = pipeCount();
+  const auto = state.pipe.mode === 'auto';
+  $('pipeBadge').textContent = n ? (auto ? `фото: ${n} (авто)` : `видов: ${n}`) : 'фото не выбраны';
+  $('pipeRunBtn').disabled = state.pipe.busy || n === 0;
+}
+async function pipeUpload(file, view) {
+  const buf = await file.arrayBuffer();
+  const m = /\.(png|jpe?g|bmp)$/i.exec(file.name || '');
+  const ext = m ? m[1].toLowerCase() : 'png';
+  const qs = view ? `view=${encodeURIComponent(view)}&ext=${ext}` : `ext=${ext}`;
+  const resp = await fetch(`/api/pipeline/upload?${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
+  const res = await resp.json();
+  if (!res.ok) throw new Error(pipeErr(res.error));
+  return res;
+}
+function pipeRenderAuto() {
+  const host = $('pipeAuto');
+  if (!host) return;
+  host.innerHTML = '';
+  state.pipe.photos.forEach((ph, i) => {
+    const row = document.createElement('div'); row.className = 'pvrow';
+    const name = document.createElement('span'); name.className = 'pvname'; name.textContent = '#' + (i + 1);
+    const file = document.createElement('span'); file.className = 'pvfile muted';
+    file.textContent = ph.path.split(/[\\/]/).pop(); file.title = ph.path;
+    const sel = document.createElement('select'); sel.title = 'Подсказка вида (авто — определить по фото)';
+    for (const [v, label] of [['', 'авто'], ...PIPE_VIEWS.map(([v, l]) => [v, l])]) {
+      const o = document.createElement('option'); o.value = v; o.textContent = label;
+      if ((ph.view || '') === v) o.selected = true;
+      sel.appendChild(o);
+    }
+    sel.style.cssText = 'flex:none;font-size:11px;padding:1px 4px;max-width:96px';
+    sel.addEventListener('change', () => { ph.view = sel.value || undefined; pipeRenderAuto(); });
+    const clr = document.createElement('button'); clr.className = 'ghost pvx'; clr.textContent = '×'; clr.title = 'Убрать фото';
+    clr.addEventListener('click', () => { state.pipe.photos.splice(i, 1); pipeRenderAuto(); });
+    row.append(name, file, sel, clr);
+    host.appendChild(row);
+  });
+  const ps = $('pipePrimary'); const cur = ps.value;
+  ps.innerHTML = '<option value="">авто</option>';
+  state.pipe.photos.forEach((ph, i) => {
+    const o = document.createElement('option'); o.value = String(i);
+    o.textContent = '#' + (i + 1) + ' ' + ph.path.split(/[\\/]/).pop();
+    ps.appendChild(o);
+  });
+  for (const [v, l] of [['front', 'вид: спереди'], ['left', 'вид: слева'], ['right', 'вид: справа'], ['back', 'вид: сзади']]) {
+    const o = document.createElement('option'); o.value = 'view:' + v; o.textContent = l; ps.appendChild(o);
+  }
+  if ([...ps.options].some((o) => o.value === cur)) ps.value = cur;
+  pipeBadgeUpdate();
+}
 function pipeRenderViews() {
   const host = $('pipeViews');
   if (!host) return;
@@ -2660,12 +2726,7 @@ function pipeRenderViews() {
     inp.addEventListener('change', async () => {
       const f = inp.files && inp.files[0]; if (!f) return;
       try {
-        const buf = await f.arrayBuffer();
-        const m = /\.(png|jpe?g|bmp)$/i.exec(f.name || '');
-        const ext = m ? m[1].toLowerCase() : 'png';
-        const resp = await fetch(`/api/pipeline/upload?view=${v}&ext=${ext}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
-        const res = await resp.json();
-        if (!res.ok) throw new Error(pipeErr(res.error));
+        const res = await pipeUpload(f, v);
         state.pipe.views[v] = res.path;
         pipeRenderViews();
         toast(`Фото «${label}» загружено (${Math.round(res.bytes / 1024)} КБ)`);
@@ -2678,9 +2739,27 @@ function pipeRenderViews() {
     row.append(name, file, btn, clr, inp);
     host.appendChild(row);
   }
-  const n = Object.keys(state.pipe.views).length;
-  $('pipeBadge').textContent = n ? `видов: ${n}` : 'фото не выбраны';
-  $('pipeRunBtn').disabled = state.pipe.busy || n === 0;
+  pipeBadgeUpdate();
+}
+function pipeApplyMode() {
+  const auto = state.pipe.mode === 'auto';
+  $('pipeViews').style.display = auto ? 'none' : '';
+  $('pipeAuto').style.display = auto ? '' : 'none';
+  $('pipeAddRow').style.display = auto ? '' : 'none';
+  $('pipePrimRow').style.display = auto ? '' : 'none';
+  $('pipeModeAuto').classList.toggle('on', auto);
+  $('pipeModeViews').classList.toggle('on', !auto);
+  if (auto) pipeRenderAuto(); else pipeRenderViews();
+}
+async function pipeAddFiles(files) {
+  const list = Array.from(files || []); if (!list.length) return;
+  let ok = 0;
+  for (const f of list) {
+    try { const res = await pipeUpload(f, null); state.pipe.photos.push({ path: res.path }); ok++; }
+    catch (e) { toast('Не удалось загрузить фото: ' + (e.message || e), true); }
+  }
+  pipeRenderAuto();
+  if (ok) toast(`Загружено фото: ${ok}`);
 }
 async function pipeRefresh() {
   try {
@@ -2691,13 +2770,13 @@ async function pipeRefresh() {
     if (!job) {
       $('pipeStage').textContent = 'очередь свободна';
       $('pipeFill').style.width = '0%'; $('pipePct').textContent = ''; $('pipeLog').textContent = '';
-      state.pipe.busy = false; $('pipeCancelBtn').disabled = true; pipeRenderViews();
+      state.pipe.busy = false; $('pipeCancelBtn').disabled = true; pipeBadgeUpdate();
       return;
     }
     state.pipe.jobId = job.id;
     const running = job.status === 'running' || job.status === 'queued';
     state.pipe.busy = running;
-    $('pipeRunBtn').disabled = running || Object.keys(state.pipe.views).length === 0;
+    pipeBadgeUpdate();
     $('pipeCancelBtn').disabled = !running;
     const pct = Math.round((job.progress || 0) * 100);
     $('pipeFill').style.width = pct + '%'; $('pipePct').textContent = pct + '%';
@@ -2707,8 +2786,18 @@ async function pipeRefresh() {
     if (job.status === 'done' && state.pipe.doneId !== job.id) {
       state.pipe.doneId = job.id;
       const mm = job.metrics || {};
-      const iou = mm.iou_raw ? PIPE_VIEWS.map(([v]) => `${v} ${Number(mm.iou_raw[v] ?? 0).toFixed(3)}`).join(' · ') : '';
-      toast(`Модель «${job.name}» готова` + (iou ? ` · IoU ${iou}` : ''));
+      const iou = mm.iou_raw ? Object.keys(mm.iou_raw).map((v) => `${v} ${Number(mm.iou_raw[v] ?? 0).toFixed(3)}`).join(' · ') : '';
+      const pr = mm.primary && mm.primary.photo ? String(mm.primary.photo).split(/[\\/]/).pop() : '';
+      toast(`Модель «${job.name}» готова` + (pr ? ` · главное ${pr}` : '') + (iou ? ` · IoU ${iou}` : ''));
+      if (Array.isArray(mm.evidence) && mm.evidence.length) {
+        const lines = mm.evidence.map((e) => {
+          const nm = String(e.photo || '').split(/[\\/]/).pop();
+          const iq = e.iou_raw == null ? '' : ` IoU ${Number(e.iou_raw).toFixed(3)}`;
+          const rj = e.reject_reason ? ` (${e.reject_reason})` : '';
+          return `${nm}: ${e.role}${e.slot ? ' ' + e.slot : ''} q=${Number(e.quality ?? 0).toFixed(2)}${iq}${rj}`;
+        });
+        $('pipeLog').textContent = lines.join('\n') + '\n' + $('pipeLog').textContent;
+      }
       await refreshModels();
       if (mm.library_model) await openModel(mm.library_model);
     }
@@ -2719,12 +2808,22 @@ async function pipeRefresh() {
   } catch (e) { /* server restarting */ }
 }
 async function pipeRun() {
-  const views = Object.assign({}, state.pipe.views);
-  if (!Object.keys(views).length) { toast('Выберите хотя бы одно фото', true); return; }
+  const auto = state.pipe.mode === 'auto';
   const body = {
-    views, steps: Number($('pipeSteps').value) || 50, seed: Number($('pipeSeed').value) || 1234,
+    steps: Number($('pipeSteps').value) || 30, seed: Number($('pipeSeed').value) || 1234,
+    seed_count: Math.max(1, Math.min(8, Number($('pipeSeedCount').value) || 1)),
     octree: Number($('pipeOctree').value) || 384,
   };
+  if (auto) {
+    if (!state.pipe.photos.length) { toast('Добавьте хотя бы одно фото', true); return; }
+    body.photos = state.pipe.photos.map((p) => (p.view ? { path: p.path, view: p.view } : p.path));
+    const pr = $('pipePrimary').value;
+    if (pr) body.primary = pr.startsWith('view:') ? pr.slice(5) : Number(pr);
+  } else {
+    const views = Object.assign({}, state.pipe.views);
+    if (!Object.keys(views).length) { toast('Выберите хотя бы одно фото', true); return; }
+    body.views = views;
+  }
   const nm = $('pipeName').value.trim(); if (nm) body.name = nm;
   const r = await api('/api/pipeline/run', body);
   if (!r.ok) { toast('Не удалось запустить: ' + pipeErr(r.error), true); return; }
@@ -2740,7 +2839,11 @@ async function pipeCancel() {
 function pipeInit() {
   if (state.pipe.started) return;
   state.pipe.started = true;
-  pipeRenderViews();
+  pipeApplyMode();
+  $('pipeModeAuto').addEventListener('click', () => { state.pipe.mode = 'auto'; pipeApplyMode(); });
+  $('pipeModeViews').addEventListener('click', () => { state.pipe.mode = 'views'; pipeApplyMode(); });
+  $('pipeAddBtn').addEventListener('click', () => $('pipeFiles').click());
+  $('pipeFiles').addEventListener('change', async () => { await pipeAddFiles($('pipeFiles').files); $('pipeFiles').value = ''; });
   $('pipeRunBtn').addEventListener('click', pipeRun);
   $('pipeCancelBtn').addEventListener('click', pipeCancel);
   pipeRefresh();

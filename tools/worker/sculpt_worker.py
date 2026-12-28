@@ -71,7 +71,8 @@ def main():
             def emit(st, frac, msg=""):
                 _emit({"type": "progress", "stage": st, "frac": float(frac), "message": str(msg)})
 
-            report = pipeline.run_photo_to_3d(req.get("views") or {}, out_dir, req.get("params") or {}, emit=emit)
+            report = pipeline.run_photo_to_3d(req.get("views") or None, out_dir, req.get("params") or {},
+                                              emit=emit, photos=req.get("photos"), primary=req.get("primary"))
             _emit({"type": "result", "ok": True, "seconds": round(time.time() - t0, 1), "field": report.get("field"),
                    "report": report})
         elif stage == "hello":

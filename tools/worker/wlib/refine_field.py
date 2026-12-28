@@ -74,9 +74,13 @@ def ref_sdfs_2d(phi_shape, lo, h, masks=None):
     return out
 
 
-def fine_sdfs(phi_shape, lo, h, masks, verbose=False, blur=3.0):
-    """Smooth per-view SDFs (mm) from the fine-grid target silhouettes S_x (front/back) and S_y (left/right)."""
-    T, fines, masks = targets.build(masks, verbose=verbose)
+def fine_sdfs(phi_shape, lo, h, masks, verbose=False, blur=3.0, views=None):
+    """Smooth per-view SDFs (mm) from the fine-grid target silhouettes S_x (front/back) and S_y (left/right).
+
+    Only active (evidence-backed) views get an entry; missing axes are left unconstrained.
+    """
+    T, fines, masks = targets.build(masks, verbose=verbose, views=views)
+    active = [v for v in ("front", "left", "right", "back") if v in T]
     Sx, Sy = fines["x"], fines["y"]
 
     def sdf2d(fine):
@@ -90,8 +94,8 @@ def fine_sdfs(phi_shape, lo, h, masks, verbose=False, blur=3.0):
         s = ndimage.gaussian_filter(s, sigma=float(blur), mode="nearest")
         return s.astype(np.float32)
 
-    sx = sdf2d(Sx).T  # (nz, nx_fine)
-    sy = sdf2d(Sy).T  # (nz, ny_fine)
+    sx = sdf2d(Sx).T if Sx is not None else None  # (nz, nx_fine)
+    sy = sdf2d(Sy).T if Sy is not None else None  # (nz, ny_fine)
     nx, ny, nz = phi_shape
     xs = (lo[0] + np.arange(nx)) * h
     ys = (lo[1] + np.arange(ny)) * h
@@ -110,17 +114,27 @@ def fine_sdfs(phi_shape, lo, h, masks, verbose=False, blur=3.0):
         val[:, ~h_ok] = 50.0
         return val.T.astype(np.float32).copy()
 
-    fx = sample(sx, xs, -480.0)
-    fy = sample(sy, ys, -256.0)
-    return {"front": fx, "back": fx, "left": fy, "right": fy}
+    fx = sample(sx, xs, -480.0) if sx is not None else None
+    fy = sample(sy, ys, -256.0) if sy is not None else None
+    out = {}
+    for v in active:
+        out[v] = fx if v in ("front", "back") else fy
+    return out
 
 
 def hull_volume(sdfs, shape):
-    nx, ny, nz = shape
-    hull = np.broadcast_to(sdfs["front"][:, None, :], shape).astype(np.float32).copy()
-    np.maximum(hull, sdfs["back"][:, None, :], out=hull)
-    np.maximum(hull, sdfs["left"][None, :, :], out=hull)
-    np.maximum(hull, sdfs["right"][None, :, :], out=hull)
+    """Intersection (max) of the view SDF planes of the active views only."""
+    views = [v for v in ("front", "back", "left", "right") if v in sdfs]
+    if not views:
+        raise ValueError("hull_volume: no view SDFs")
+
+    def plane(v):
+        arr = sdfs[v]
+        return arr[:, None, :] if v in ("front", "back") else arr[None, :, :]
+
+    hull = np.broadcast_to(plane(views[0]), shape).astype(np.float32).copy()
+    for v in views[1:]:
+        np.maximum(hull, plane(v), out=hull)
     return hull
 
 
@@ -175,28 +189,38 @@ def _smax(a, b, k):
 
 
 def refine(phi, lo, h, masks, rounds=4, carve_tol=0.0, pad_mm=4.0, verbose=False, grow=True, sdfs=None,
-           smax_k=0.0, blur=3.0):
-    """Iterative silhouette refinement against the target silhouettes. Returns (phi, log)."""
+           smax_k=0.0, blur=3.0, views=None, edt_each_round=False, cache=None):
+    """Iterative silhouette refinement against the target silhouettes (active views only). Returns (phi, log).
+
+    `cache` (optional dict) carries the 3D distance field `d3` between calls when the caller loops
+    `rounds=1` for progress reporting, so the expensive 3D EDT is computed at most once.
+    """
     shape = phi.shape
     if sdfs is None:
-        sdfs = fine_sdfs(shape, lo, h, masks, blur=blur)
+        sdfs = fine_sdfs(shape, lo, h, masks, blur=blur, views=views)
+    active = [v for v in ("front", "left", "right", "back") if v in sdfs]
     hull = hull_volume(sdfs, shape)
     logs = []
+    d3_cached = cache.get("d3") if cache is not None else None
     for rnd in range(rounds):
         t0 = time.time()
         # 1) carve: intersect with the visual hull (+ tolerance), soft so no hard crease appears
         phi = _smax(phi, hull + np.float32(carve_tol), smax_k)
-        # 2) grow deficits (3D-EDT constrained)
+        # 2) grow deficits (3D-EDT constrained) toward the active views only
         if grow:
-            d3 = None
-            for view, axis in (("front", 1), ("back", 1), ("left", 0), ("right", 0)):
+            d3 = None if edt_each_round else d3_cached
+            for view in active:
+                axis = 1 if view in ("front", "back") else 0
                 n_def, maxw, d3 = grow_view(phi, axis, sdfs[view], h, d3=d3, pad_mm=pad_mm)
                 if verbose and n_def:
                     print(f"  round {rnd} {view}: deficit cells {n_def} maxw {maxw:.1f}mm", flush=True)
+            d3_cached = d3
         # 3) carve again: trim growth that violates the other views' silhouettes
         phi = _smax(phi, hull + np.float32(carve_tol), smax_k)
         keep_main(phi, verbose=verbose)
         logs.append(round(time.time() - t0, 1))
         if verbose:
             print(f"  round {rnd} done in {logs[-1]}s; phi range [{phi.min():.1f},{phi.max():.1f}]", flush=True)
+    if cache is not None:
+        cache["d3"] = d3_cached
     return phi, logs

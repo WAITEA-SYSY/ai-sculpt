@@ -21,6 +21,8 @@ def sample_all(cls_maps, pts, n, h):
     # Lab at the chosen view's pixel (centre pixel, median filtered)
     lab_out = np.zeros((len(pts), 3), dtype=np.float32)
     for vi, v in enumerate(VIEWS):
+        if v not in cls_maps:
+            continue
         m = view_out == vi
         if not m.any():
             continue
@@ -140,15 +142,19 @@ def map_regions(pts, cls, view, labs, R):
     return out
 
 
-def compute_labels(phi, lo, h, refs_dir, regions, styles, verbose=True):
-    """Label every surface cell, fill band + solid cells. Returns (labels dense, stats dict)."""
+def compute_labels(phi, lo, h, refs_dir, regions, styles, verbose=True, views=None):
+    """Label every surface cell, fill band + solid cells. Returns (labels dense, stats dict).
+
+    Only the reference views in `views` (default: all 4 present in refs_dir) are sampled; cells that are
+    only visible from unobserved sides get labels from the 3D nearest labelled surface cell fallback.
+    """
     t0 = time.time()
-    regions, styles = regions, styles
     R = {r["name"]: r["id"] for r in regions}
 
-    cls_maps = label_ref.ref_classes(refs_dir)
+    active = tuple(v for v in VIEWS if v in views) if views is not None else VIEWS
+    cls_maps = label_ref.ref_classes(refs_dir, views=active)
     # 2D majority filter (3x3) on the class maps, and median-filtered Lab maps
-    for v in label_ref.VIEWS:
+    for v in list(cls_maps.keys()):
         cm = cls_maps[v]
         cnt = np.zeros((7,) + cm.shape, dtype=np.float32)
         for k in range(1, 7):

@@ -43,9 +43,10 @@ def signed_permutations():
     return out
 
 
-def splat_iou(V, F, masks, scale=2, npts=120_000):
+def splat_iou(V, F, masks, scale=2, npts=120_000, pts=None):
     """Fast approximate silhouette IoU via point splats (scale=2 -> half res)."""
-    pts, _ = trimesh.sample.sample_surface(trimesh.Trimesh(V, F, process=False), npts, seed=1)
+    if pts is None:
+        pts, _ = trimesh.sample.sample_surface(trimesh.Trimesh(V, F, process=False), npts, seed=1)
     res = {}
     for view, ref in masks.items():
         hh, ww = ref.shape
@@ -63,16 +64,21 @@ def splat_iou(V, F, masks, scale=2, npts=120_000):
     return res
 
 
-def align_orientation(V, F, masks, verbose=False):
-    """Pick the upright axis permutation + signs with the best mean splat IoU over the given views."""
-    ext = V.max(axis=0) - V.min(axis=0)
+def align_orientation(V, F, masks, verbose=False, n_sample=80_000):
+    """Pick the upright axis permutation + signs with the best mean splat IoU over the given views.
+
+    Surface points are sampled ONCE and transformed with the normalisation for each candidate
+    (the previous version resampled the mesh for every one of the 24 candidates).
+    """
+    mesh = trimesh.Trimesh(V, F, process=False)
+    pts, _ = trimesh.sample.sample_surface(mesh, int(n_sample), seed=1)
     best = None
     for mi, M in enumerate(signed_permutations()):
-        Vr = normalize_initial(V @ M.T)
-        ext2 = Vr.max(axis=0) - Vr.min(axis=0)
+        P = normalize_initial(pts @ M.T)
+        ext2 = P.max(axis=0) - P.min(axis=0)
         if ext2[2] < 0.95 * max(ext2[0], ext2[1]):
             continue
-        sc = splat_iou(Vr, F, masks, scale=2)
+        sc = splat_iou(None, None, masks, scale=2, pts=P)
         score = float(np.mean(list(sc.values())))
         if best is None or score > best[0]:
             best = (score, mi, M, sc)
@@ -84,10 +90,11 @@ def align_orientation(V, F, masks, verbose=False):
                "coarse_views": {k: round(float(v), 4) for k, v in sc.items()}}
 
 
-def fit_anisotropic(V0, F, masks, n_sample=700_000, verbose=False, emit=None):
+def fit_anisotropic(V0, F, masks, n_sample=700_000, verbose=False, emit=None, rounds=6, tol=2e-5,
+                    max_iter=8):
     """Pattern search of anisotropic scale (sx, sy, sz) + shift (dx, dy, dz) to maximise mean splat IoU."""
     mesh = trimesh.Trimesh(V0, F, process=False)
-    pts, fid = trimesh.sample.sample_surface(mesh, n_sample, seed=11)
+    pts, fid = trimesh.sample.sample_surface(mesh, int(n_sample), seed=11)
     bary = np.clip(trimesh.triangles.points_to_barycentric(mesh.triangles[fid], pts), 0, 1).astype(np.float64)
     tri = F[fid].astype(np.int64)
     ref_flat = {view: (np.asarray(ref, dtype=bool).ravel(), ref.shape[0], ref.shape[1]) for view, ref in masks.items()}
@@ -114,10 +121,11 @@ def fit_anisotropic(V0, F, masks, n_sample=700_000, verbose=False, emit=None):
     best = splat_obj(p)
     steps = np.array([0.02, 0.02, 0.02, 8.0, 8.0, 8.0])
     t0 = time.time()
-    for rnd in range(6):
+    rounds = max(1, int(rounds))
+    for rnd in range(rounds):
         improved = True
         it = 0
-        while improved and it < 8:
+        while improved and it < max_iter:
             improved = False
             it += 1
             for i in range(6):
@@ -126,17 +134,17 @@ def fit_anisotropic(V0, F, masks, n_sample=700_000, verbose=False, emit=None):
                     if q[2] < 0.9 or q[2] > 1.1 or abs(q[3]) > 30 or abs(q[4]) > 30 or abs(q[5]) > 30:
                         continue
                     val = splat_obj(q)
-                    if val > best + 2e-5:
+                    if val > best + tol:
                         best = val; p = q; improved = True
                         if verbose:
                             print(f"  rnd{rnd} it{it} p[{i}]={'+' if sgn > 0 else '-'}{steps[i]} -> {best:.4f}", flush=True)
                         break
         steps *= 0.5
         if emit:
-            emit("align", 0.55 + 0.4 * (rnd + 1) / 6, f"fit round {rnd}: splat {best:.4f}")
+            emit("align", 0.55 + 0.4 * (rnd + 1) / rounds, f"fit round {rnd}: splat {best:.4f}")
     Vw = (V0 * p[:3] + p[3:]).astype(np.float32)
     info = {"params": [round(float(x), 5) for x in p], "splat": round(float(best), 4),
-            "seconds": round(time.time() - t0, 1)}
+            "seconds": round(time.time() - t0, 1), "n_sample": int(n_sample), "rounds": rounds}
     return Vw, F.astype(np.int32), info
 
 

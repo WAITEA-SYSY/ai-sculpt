@@ -18,10 +18,10 @@ NONE, DARK, RED, SKIN, TEETH, OLIVE, GREY = 0, 1, 2, 3, 4, 5, 6
 CLS_NAMES = {0: "none", 1: "dark", 2: "red", 3: "skin", 4: "teeth", 5: "olive", 6: "grey"}
 
 
-def ref_classes(refs_dir):
-    """Colour class maps (uint8, [rows, cols]) of the 4 reference views from median-filtered Lab."""
+def ref_classes(refs_dir, views=VIEWS):
+    """Colour class maps (uint8, [rows, cols]) of the active reference views from median-filtered Lab."""
     out = {}
-    for v in VIEWS:
+    for v in (v for v in VIEWS if v in views):
         ref = np.asarray(Image.open(os.path.join(refs_dir, v + ".png")).convert("RGB")).astype(np.float32) / 255.0
         msk = np.asarray(Image.open(os.path.join(refs_dir, v + "_mask.png")).convert("L")) > 127
         med = np.stack([ndimage.median_filter(ref[..., c], size=3) for c in range(3)], axis=-1)
@@ -73,6 +73,8 @@ def sample_classes(cls_maps, pts, n, h, tol_mm=3.0):
     cls_out = np.zeros(N, dtype=np.uint8)
     view_out = np.full(N, -1, dtype=np.int8)
     for vi, v in enumerate(VIEWS):
+        if v not in cls_maps:
+            continue
         cm = cls_maps[v]
         hh, ww = cm.shape
         uv = raster.project(v, pts)

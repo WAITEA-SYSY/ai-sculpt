@@ -116,7 +116,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `load_model` | edit | `model` (id `models/sun.field`, имя `sun` или путь к `.field`) | model, regions, cell_mm, blocks, delta — загружает снапшот новой ревизией (референсы и критерии очищаются) |
 | `save_model` | read | `name` (1..64 символов: буквы, цифры, пробел, `- _ .`) | id, name, path, bytes — сохраняет документ в `<out>/models/<name>.field` |
 | `pipeline_models` | read | — | models[{id,required,present,bytes,total_bytes,missing,license,dir}], worker{ready,python,script,hello{torch,cuda,gpu,vram_*},unavailable_reason}, required_present — статус весов (Hunyuan3D-2mv, 2.1 paintpbr) и Python-воркера |
-| `pipeline_run` | state | `views?` `{front\|left\|right\|back: путь \| {image, mask?, ref?}}` или `photos?` `[front,left,right,back]`, `name?`, `steps?` (50), `seed?` (1234), `octree?` (384), `cfg?` (7.5), `h?` (2.0), `rounds?` (4), `reuse?` (true) | job{id,kind,name,status,progress,stage,message,...} — ставит задачу `photo_to_3d` в очередь (один GPU-слот), результат публикуется в `<out>/models/<name>.field` + GLB + превью + `report.json` |
+| `pipeline_run` | state | `photos?` `[путь \| {path, view?}]` (авто-режим, порядок любой) + `primary?` (`0..N-1` или `front\|left\|right\|back`) ИЛИ `views?` `{front\|left\|right\|back: путь \| {image, mask?, ref?}}` (явные метки; вместе с `photos` нельзя), `name?`, `steps?` (30), `seed?` (1234), `seed_count?` (1..8), `seeds?` (≤8), `octree?` (384), `cfg?` (7.5), `h?` (2.0), `rounds?` (3), `reuse?` (true) | job{id,kind,name,status,progress,stage,message,...} — ставит задачу `photo_to_3d` в очередь (один GPU-слот), результат публикуется в `<out>/models/<name>.field` + GLB + превью + `report.json` |
 | `pipeline_status` | read | `job_id?` | job{id,status(queued/running/done/failed/cancelled),progress(0..1),stage,message,error,log,metrics,artifacts,inputs,params,events}, active; без `job_id` — `jobs[]` (новые первыми) |
 | `pipeline_cancel` | state | `job_id` | cancelled, job — очередь снимается сразу, работающий воркер убивается вместе с дочерними процессами (≤ ~0.1 с) |
 
@@ -176,7 +176,7 @@ id референса или имя вида, либо `args.view`), `region.iou
 `region.iou` рта 0.901, глаз 0.768/0.767, max ошибка лендмарков на лучах/роге/
 глазах 1.34 мм; остаточное расхождение — угол рта справа 7.14 мм.
 
-## Фото → 3D (пайплайн, M1)
+## Фото → 3D (пайплайн, M2)
 
 Локальный пайплайн «фото → модель»: Rust-оркестратор (`crates/pipeline`) ставит задачу в очередь,
 запускает Python-воркер `tools/worker/sculpt_worker.py` (Hunyuan3D-2mv на GPU; JSON-строки
@@ -185,25 +185,32 @@ id референса или имя вида, либо `args.view`), `region.iou
 1. `pipeline_models {}` — проверить веса (по умолчанию `D:\3D\HY3D2\Hunyuan3D2_WinPortable\HuggingFaceHub`)
    и воркер (`hello`: torch/cuda/GPU/VRAM). Переменные окружения: `SCULPT_HY3D_ROOT`,
    `SCULPT_WORKER_PYTHON`, `SCULPT_WORKER_SCRIPT`, `SCULPT_MODELS_DIR`.
-2. `pipeline_run {"name":"drifter","views":{"front":{"image":"front.png"}, "left":"left.png", "right":"right.png", "back":"back.png"}}` —
-   можно просто пути к фото/вырезкам (RGBA-вырезка используется как есть, у обычного фото фон убирается
-   `rembg`), либо `{image, mask?, ref?}` с готовыми масками/референсами, либо `photos:[front,left,right,back]`
-   (порядок фиксирован). Название по умолчанию — `model`.
+2. Авто-режим (M2, рекомендуется): `pipeline_run {"name":"drifter","photos":["a.jpg","b.png",{"path":"c.png","view":"left"}],"seed_count":1}` —
+   фото неупорядоченные; воркер сам оценивает качество, угадывает ракурс, выбирает главное фото (primary),
+   остальные использует как доказательства (в генерацию идут только пригодные слоты разных видов;
+   крупные планы/дубли — только в таблицу IoU; плохие фото отбрасываются с причиной). Ручное переопределение:
+   `primary` = индекс фото (0..N-1) или имя вида. `views` (явные метки: пути или `{image, mask?, ref?}` с
+   готовыми масками/референсами) — тоже поддерживается, но вместе с `photos` его задавать нельзя.
+   `seeds`/`seed_count` — батч сидов за одну загрузку модели, победитель по IoU силуэтов против доказательств.
+   Название по умолчанию — `model`.
 3. `pipeline_status {"job_id":"…"}` — опрашивай раз в 3–5 с: стадии `prep → generate → align → field → exact →
    refine → label → write → publish`, `progress` 0..1, `log` (последние строки), по завершении `metrics`
-   (`iou_raw`, `iou_targets`, `library_model`, `glb`, `timings_s`) и `artifacts`. `pipeline_status {}` — все задачи.
+   (`mode`, `primary`, `views_observed/mirrored`, `evidence[]`, `seed_selection`, `iou_raw`, `iou_targets`,
+   `library_model`, `glb`, `timings_s`) и `artifacts`. `pipeline_status {}` — все задачи.
 4. `pipeline_cancel {"job_id":"…"}` — снять из очереди или убить воркер (GPU освобождается сразу).
 5. Готовая модель лежит в `<out>/models/<name>.field`; её можно открыть `load_model {"model":"models/<name>.field"}`
    и дальше править инструментами скульптинга (ревизии, рендер, критерии). Рядом в `<out>/pipeline/<id>/`:
-   `report.json`, `<name>.glb` (watertight), `preview_front.png`/`preview_iso.png`, `refs/` (канонические виды).
+   `report.json` (роли и IoU по каждому фото, отбор сида, зеркала видов), `<name>.glb` (watertight),
+   `preview_front.png`/`preview_iso.png`, `refs/` (канонические виды), `views/` (вход генератора).
 
-Ограничения M1: один активный GPU-джоб на процесс (очередь в памяти процесса); отсутствующие виды
-заполняются наивным зеркалом/сжатием соседнего вида (нет доказательств — будет додумывание, M2 добавит
-роли фото и оценку уверенности); качество одного фото ограничено генератором. Ожидания по времени на
-RTX 5070: ~3.5 мин генерация (50 шагов, octree 384) + ~4.5 мин геометрия/раскраска, с `reuse:true`
-повторный запуск с теми же видами и параметрами пропускает генерацию (кэш `<out>/pipeline/<id>/gen/`).
-Экран «Фото → 3D» в студии (`ui.html`, область `photo3d`): загрузка фото по видам, параметры, прогресс,
-отмена, автооткрытие готовой модели.
+Ограничения: один активный GPU-джоб на процесс (очередь в памяти процесса); отсутствующие виды —
+зеркало противоположного наблюдаемого вида (только для симметричных объектов, для геометрии и красок)
+или сжатие соседнего вида, в отчёте `views_mirrored`/`views_fallback`; качество одного фото ограничено
+генератором; авто-повтор с другим сидом не делается (батч сидов задаётся заранее). Ожидания по времени на
+RTX 5070: ~5.5–6 мин на 30 шагов, octree 384, один сид (воркер ~320 с + публикация ~15 с); повтор с
+`reuse:true` и теми же входами пропускает генерацию (кэш `<out>/pipeline/<id>/gen/seed_<seed>/`). Экран «Фото → 3D» в студии (`ui.html`, область
+`photo3d`): режимы «Авто по фото» (несколько файлов, подсказка вида, выбор главного) и «По видам»,
+параметры (шаги, seed, число сидов, octree), прогресс, отмена, отчёт по фото в логе, автооткрытие модели.
 
 ## Студия, цвета и библиотека моделей
 

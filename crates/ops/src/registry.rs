@@ -636,8 +636,8 @@ pub struct SaveModelArgs {
     pub name: String,
 }
 
-/// One view input of `pipeline_run`: a path to a photo/cutout, or an object with `image` plus
-/// optional canonical `mask` and `ref` images.
+/// One view input of `pipeline_run` in labelled mode: a path to a photo/cutout, or an object with
+/// `image` plus optional canonical `mask` and `ref` images.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ViewInput {
@@ -655,24 +655,61 @@ pub enum ViewInput {
     },
 }
 
+/// One photo of `pipeline_run` in auto mode (unordered): a path, or `{path, view?}` with an optional
+/// explicit view hint (`front`/`left`/`right`/`back`).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PhotoInput {
+    /// Path to a photo or RGBA cutout; the view is inferred from evidence.
+    Path(String),
+    /// Photo with an optional explicit view hint.
+    Hinted {
+        path: String,
+        /// View hint: `front`, `left`, `right` or `back`.
+        #[serde(default)]
+        view: Option<String>,
+    },
+}
+
+/// Manual primary-photo override: 0-based index in `photos` or a view name.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PrimaryInput {
+    /// 0-based index in `photos`.
+    Index(i64),
+    /// View name (`front`, `left`, `right`, `back`): the occupant of that slot becomes primary.
+    View(String),
+}
+
 /// Starts a photo -> 3D pipeline job (queued; one GPU job runs at a time).
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct PipelineRunArgs {
     /// Name of the resulting model in the library (default: `pipeline-<job id>`).
     #[serde(default)]
     pub name: Option<String>,
-    /// View inputs keyed by view name (`front`, `left`, `right`, `back`).
+    /// Labelled mode: view inputs keyed by view name (`front`, `left`, `right`, `back`); labels are trusted.
     #[serde(default)]
     pub views: Option<std::collections::BTreeMap<String, ViewInput>>,
-    /// Ordered photos `[front, left, right, back]` (used when `views` is omitted).
+    /// Auto mode (recommended): unordered photos (paths or `{path, view?}`); the worker assesses every
+    /// photo, picks the primary and fills view slots from evidence. Cannot be combined with `views`.
     #[serde(default)]
-    pub photos: Option<Vec<String>>,
-    /// Diffusion steps of Hunyuan3D-2mv (default 50).
+    pub photos: Option<Vec<PhotoInput>>,
+    /// Auto mode: manual primary override — 0-based photo index or view name (ignored if unusable).
+    #[serde(default)]
+    pub primary: Option<PrimaryInput>,
+    /// Diffusion steps of Hunyuan3D-2mv (default 30).
     #[serde(default)]
     pub steps: Option<u32>,
-    /// Random seed (default 1234).
+    /// Random seed of the first seed (default 1234).
     #[serde(default)]
     pub seed: Option<u64>,
+    /// Number of seeds to generate and compare against the evidence silhouettes (default 1, max 8;
+    /// the model is loaded once per batch).
+    #[serde(default)]
+    pub seed_count: Option<u32>,
+    /// Explicit seed list (overrides `seed`/`seed_count`, max 8).
+    #[serde(default)]
+    pub seeds: Option<Vec<u64>>,
     /// Mesh decoder octree resolution (default 384).
     #[serde(default)]
     pub octree: Option<u32>,
@@ -682,7 +719,7 @@ pub struct PipelineRunArgs {
     /// Field cell size in mm (default 2.0).
     #[serde(default)]
     pub h: Option<f32>,
-    /// Silhouette refinement rounds (default 4).
+    /// Silhouette refinement rounds (default 3).
     #[serde(default)]
     pub rounds: Option<u32>,
     /// Reuse a cached generation when inputs and generator params match (default true).
@@ -1230,7 +1267,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "pipeline_run",
-            description: "Start a photo -> 3D pipeline job (Hunyuan3D-2mv generation, silhouette refinement, colour-driven region labels, library publish). Views: front/left/right/back; each a photo path or {image, mask?, ref?}. Queued behind the single GPU slot; poll pipeline_status.",
+            description: "Start a photo -> 3D pipeline job (Hunyuan3D-2mv generation, evidence-driven views, silhouette refinement, colour-driven region labels, library publish). Auto mode: photos = unordered list of paths or {path, view?}; every photo is assessed (quality, view guess), the primary is picked (override with primary = index or view name) and only evidence-backed slots are generated; extra photos become evidence and the report shows IoU per photo. Labelled mode: views = {front,left,right,back: path or {image, mask?, ref?}}. seeds/seed_count generate several seeds (one model load) and keep the best against evidence masks. Queued behind the single GPU slot; poll pipeline_status.",
             kind: StateMutating,
             undoable: false,
             schema: schema_of::<PipelineRunArgs>,
@@ -3581,9 +3618,56 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             let a: PipelineRunArgs = parse(args)?;
             let out_dir = session.out_dir.clone();
             let mgr = crate::pipeline_state::manager(&out_dir);
-            let mut views = serde_json::Map::new();
+            if a.views.is_some() && a.photos.is_some() {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "укажите что-то одно: views (явные метки видов) или photos (авто-режим)",
+                ));
+            }
             let mut inputs: Vec<String> = Vec::new();
-            if let Some(vs) = &a.views {
+            let mut params = serde_json::Map::new();
+            if let Some(n) = &a.name {
+                params.insert("name".into(), json!(n));
+            }
+            if let Some(v) = a.steps {
+                params.insert("steps".into(), json!(v));
+            }
+            if let Some(v) = a.seed {
+                params.insert("seed".into(), json!(v));
+            }
+            if let Some(v) = a.seed_count {
+                if v == 0 || v > 8 {
+                    return Err(ToolError::new("INVALID_ARGS", "seed_count: от 1 до 8"));
+                }
+                params.insert("seed_count".into(), json!(v));
+            }
+            if let Some(vs) = &a.seeds {
+                if vs.is_empty() || vs.len() > 8 {
+                    return Err(ToolError::new("INVALID_ARGS", "seeds: от 1 до 8 значений"));
+                }
+                params.insert("seeds".into(), json!(vs));
+            }
+            if let Some(v) = a.octree {
+                params.insert("octree".into(), json!(v));
+            }
+            if let Some(v) = a.cfg {
+                params.insert("cfg".into(), json!(v));
+            }
+            if let Some(v) = a.h {
+                params.insert("h".into(), json!(v));
+            }
+            if let Some(v) = a.rounds {
+                params.insert("rounds".into(), json!(v));
+            }
+            if let Some(v) = a.reuse {
+                params.insert("reuse".into(), json!(v));
+            }
+            let primary_val = a.primary.as_ref().map(|p| match p {
+                PrimaryInput::Index(i) => json!(i),
+                PrimaryInput::View(s) => json!(s.trim().to_ascii_lowercase()),
+            });
+            let (job_params, summary) = if let Some(vs) = &a.views {
+                let mut views = serde_json::Map::new();
                 for (k, v) in vs {
                     let key = k.trim().to_ascii_lowercase();
                     if !matches!(key.as_str(), "front" | "left" | "right" | "back") {
@@ -3615,65 +3699,91 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     }
                     views.insert(key, Value::Object(obj));
                 }
-            } else if let Some(photos) = &a.photos {
-                let order = ["front", "left", "right", "back"];
-                for (i, p) in photos.iter().enumerate().take(4) {
-                    let key = order[i];
-                    let image = abs_input(p, &out_dir);
-                    inputs.push(image.clone());
-                    views.insert(key.to_string(), json!({ "image": image }));
+                if views.is_empty() {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        "views пуст: укажите front/left/right/back",
+                    ));
                 }
-            }
-            if views.is_empty() {
+                let mut jp =
+                    json!({ "views": Value::Object(views), "params": Value::Object(params) });
+                if let Some(p) = primary_val.clone() {
+                    jp["primary"] = p;
+                }
+                let n = vs.len();
+                (jp, format!("видов: {n} (явные метки)"))
+            } else if let Some(photos) = &a.photos {
+                if photos.is_empty() {
+                    return Err(ToolError::new(
+                        "INVALID_ARGS",
+                        "photos пуст: укажите хотя бы одно фото",
+                    ));
+                }
+                let mut list = Vec::new();
+                for (i, p) in photos.iter().enumerate() {
+                    match p {
+                        PhotoInput::Path(path) => {
+                            let path = abs_input(path, &out_dir);
+                            inputs.push(path.clone());
+                            list.push(json!(path));
+                        }
+                        PhotoInput::Hinted { path, view } => {
+                            let path = abs_input(path, &out_dir);
+                            inputs.push(path.clone());
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("path".into(), json!(path));
+                            if let Some(v) = view {
+                                let v = v.trim().to_ascii_lowercase();
+                                if !matches!(v.as_str(), "front" | "left" | "right" | "back") {
+                                    return Err(ToolError::new(
+                                        "INVALID_ARGS",
+                                        format!(
+                                            "фото #{i}: неизвестный view «{v}» (front | left | right | back)"
+                                        ),
+                                    ));
+                                }
+                                obj.insert("view".into(), json!(v));
+                            }
+                            list.push(Value::Object(obj));
+                        }
+                    }
+                }
+                let mut jp = json!({ "photos": list, "params": Value::Object(params) });
+                if let Some(p) = primary_val.clone() {
+                    let ok = match &p {
+                        Value::Number(n) => n
+                            .as_i64()
+                            .map(|i| i >= 0 && (i as usize) < photos.len())
+                            .unwrap_or(false),
+                        Value::String(s) => {
+                            matches!(s.as_str(), "front" | "left" | "right" | "back")
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            "primary: индекс фото (0..N-1) или имя вида (front|left|right|back)",
+                        ));
+                    }
+                    jp["primary"] = p;
+                }
+                let n = photos.len();
+                (jp, format!("фото: {n} (авто-режим)"))
+            } else {
                 return Err(ToolError::new(
                     "INVALID_ARGS",
-                    "нужно указать views (front/left/right/back) или photos ([front, left, right, back])",
+                    "нужно указать photos ([пути или {path, view?}]) или views (front/left/right/back)",
                 ));
-            }
-            let mut params = serde_json::Map::new();
-            if let Some(n) = &a.name {
-                params.insert("name".into(), json!(n));
-            }
-            if let Some(v) = a.steps {
-                params.insert("steps".into(), json!(v));
-            }
-            if let Some(v) = a.seed {
-                params.insert("seed".into(), json!(v));
-            }
-            if let Some(v) = a.octree {
-                params.insert("octree".into(), json!(v));
-            }
-            if let Some(v) = a.cfg {
-                params.insert("cfg".into(), json!(v));
-            }
-            if let Some(v) = a.h {
-                params.insert("h".into(), json!(v));
-            }
-            if let Some(v) = a.rounds {
-                params.insert("rounds".into(), json!(v));
-            }
-            if let Some(v) = a.reuse {
-                params.insert("reuse".into(), json!(v));
-            }
+            };
             let name = a.name.clone();
-            let job = mgr.submit(
-                "photo_to_3d",
-                name,
-                json!({ "views": Value::Object(views), "params": Value::Object(params) }),
-                inputs,
-            );
+            let job = mgr.submit("photo_to_3d", name, job_params, inputs);
             let busy = mgr.active_job().is_some();
             observed(
                 json!({ "job": job, "active": mgr.active_job(), "busy": busy }),
                 format!(
-                    "задача {} поставлена в очередь ({}, видов: {})",
-                    job.id,
-                    job.name,
-                    job.params
-                        .get("views")
-                        .and_then(Value::as_object)
-                        .map(|m| m.len())
-                        .unwrap_or(0)
+                    "задача {} поставлена в очередь ({}, {})",
+                    job.id, job.name, summary
                 ),
             )
         }

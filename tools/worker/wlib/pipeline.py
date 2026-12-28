@@ -1,14 +1,23 @@
-"""Photo -> 3D pipeline: prepare views, generate (Hunyuan3D-2mv), align, SDF, silhouette refinement, labels, field."""
+"""Photo -> 3D pipeline (M2, evidence-driven): assess photos, assign roles, generate seeds, align, SDF,
+silhouette refinement over evidence-backed views, colour labels, field.
+
+Two input modes:
+  * auto (`photos`): an unordered list of photo paths (or {path, view?} hints). Every photo is assessed,
+    assigned a role (primary / secondary / evidence / detail / rejected) and a view slot; only occupied
+    slots are generated from, and a missing view is mirrored only when the primary silhouette is symmetric.
+  * views (`views`): explicitly labelled views {front: {image, mask?, ref?}, ...} (no evidence analysis,
+    labels are trusted).
+"""
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 
 import numpy as np
-from PIL import Image
 
-from . import exact_sdf, field_io, gen, label_ref2, mesh_fields, prep, refine_field, regions, residuals, sil_repair, targets
+from . import evidence, exact_sdf, field_io, gen, label_ref2, mesh_fields, refine_field, regions, residuals, sil_repair, targets
 
 VIEWS = ("front", "left", "right", "back")
 LO = (-240, -128, -16)
@@ -19,41 +28,32 @@ class Cancelled(Exception):
     pass
 
 
-def _fill_missing_views(refs_dir, present):
-    """M1 fallback for missing views: synthesise the canonical ref + mask of every absent view from a
-    present view so targets/refinement/labels always see 4 views.
-
-    left<->right and front<->back are mirror pairs (flip horizontally); any other mapping (e.g. a side
-    view from the single front photo) squeezes the source view to the target frame, which keeps the
-    height/colour correspondence by row but is only a naive guess (M2 replaces it with evidence roles).
-    Returns (masks dict for all 4 views, fallback map dst -> src).
-    """
-    present_set = set(present)
-    masks = {v: (np.asarray(Image.open(os.path.join(refs_dir, v + "_mask.png")).convert("L")) > 127) for v in present}
-    fallback = {}
-    for v, opp in (("back", "front"), ("front", "back"), ("right", "left"), ("left", "right")):
-        if v in present_set:
-            continue
-        src = opp if opp in present_set else present[0]
-        hh, ww = prep.SHAPES[v]
-        mimg = Image.open(os.path.join(refs_dir, src + "_mask.png")).convert("L")
-        rimg = Image.open(os.path.join(refs_dir, src + ".png")).convert("RGB")
-        if {src, v} in ({"left", "right"}, {"front", "back"}):
-            mimg = mimg.transpose(Image.FLIP_LEFT_RIGHT)
-            rimg = rimg.transpose(Image.FLIP_LEFT_RIGHT)
-        if mimg.size != (ww, hh):
-            mimg = mimg.resize((ww, hh), Image.LANCZOS)
-        if rimg.size != (ww, hh):
-            rimg = rimg.resize((ww, hh), Image.LANCZOS)
-        mimg.save(os.path.join(refs_dir, v + "_mask.png"))
-        rimg.save(os.path.join(refs_dir, v + ".png"))
-        masks[v] = np.asarray(mimg) > 127
-        fallback[v] = src
-    return {v: masks[v] for v in VIEWS}, fallback
+def _iou(a, b):
+    a = np.asarray(a, dtype=bool)
+    b = np.asarray(b, dtype=bool)
+    u = int((a | b).sum())
+    return round(float((a & b).sum()) / u, 4) if u else 0.0
 
 
-def run_photo_to_3d(views_spec, out_dir, params=None, emit=None, cancel=None, worker_cfg=None):
-    """views_spec: dict view -> {"image": path, "mask": path?, "ref": path?}. Emits progress via emit(stage, frac, msg)."""
+def _seed_list(params, seed):
+    seeds_param = params.get("seeds")
+    if seeds_param:
+        lst = seeds_param if isinstance(seeds_param, (list, tuple)) else [seeds_param]
+        seeds = [int(s) for s in lst]
+        explicit = True
+    else:
+        n_seeds = max(1, int(params.get("seed_count", 1)))
+        seeds = [int(seed) + k for k in range(n_seeds)]
+        explicit = False
+    seeds = list(dict.fromkeys(seeds))
+    if len(seeds) > 8:
+        raise ValueError("too many seeds (max 8)")
+    return seeds, explicit
+
+
+def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cancel=None, worker_cfg=None,
+                    photos=None, primary=None):
+    """Run one photo_to_3d job. Emits progress via emit(stage, frac, msg); returns the report dict."""
     params = dict(params or {})
     worker_cfg = worker_cfg or {}
     t_all = time.time()
@@ -67,65 +67,100 @@ def run_photo_to_3d(views_spec, out_dir, params=None, emit=None, cancel=None, wo
         if cancel is not None and cancel():
             raise Cancelled()
 
+    if not out_dir:
+        raise ValueError("out_dir is required")
     os.makedirs(out_dir, exist_ok=True)
     name = str(params.get("name") or "model").strip().replace(" ", "_") or "model"
     h = float(params.get("h", 2.0))
     band = float(params.get("band", 4.0))
-    steps = int(params.get("steps", 50))
+    steps = int(params.get("steps", 30))
     seed = int(params.get("seed", 1234))
     octree = int(params.get("octree", 384))
     cfg = float(params.get("cfg", 7.5))
-    rounds = int(params.get("rounds", 4))
+    rounds = int(params.get("rounds", 3))
     relax = int(params.get("relax", 1))
     sweeps = int(params.get("sweeps", 8))
     blur = float(params.get("blur", 3.0))
     median = int(params.get("median", 3))
     workers = int(params.get("workers", max(1, min(10, (os.cpu_count() or 4) - 2))))
+    align_sample = int(params.get("align_sample", 300_000))
+    align_rounds = int(params.get("align_rounds", 4))
+    align_orient_sample = int(params.get("align_orient_sample", 40_000))
+    align_tol = float(params.get("align_tol", 2e-5))
+    align_max_iter = int(params.get("align_max_iter", 8))
     lo = np.array(LO, dtype=np.int64)
     hi = np.array(HI, dtype=np.int64)
+    auto = bool(photos)
+    if not auto and not views_spec:
+        raise ValueError("no photos or views supplied")
 
-    # ---------------- 1. prep ----------------
+    # ---------------- 1. prep (evidence analysis + canonical refs/cutouts) ----------------
     t = time.time()
-    emit_stage("prep", 0.05, "preparing reference views")
+    emit_stage("prep", 0.05, "analysing photos" if auto else "preparing reference views")
     refs_dir = os.path.join(out_dir, "refs")
     cut_dir = os.path.join(out_dir, "views")
-    present, cutouts, prep_info = prep.prepare(views_spec, refs_dir, cut_dir)
-    masks, fallback = _fill_missing_views(refs_dir, present)
+    for d in (refs_dir, cut_dir):
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+    if auto:
+        pr = evidence.prepare_photos(photos, refs_dir, cut_dir, primary=primary)
+    else:
+        pr = evidence.prepare_labeled(views_spec, refs_dir, cut_dir, primary=primary)
+    assignment = pr["assignment"]
+    observed = pr["observed"]
+    geom = pr["geom"]
+    mirrored = pr["mirrored"]
+    if not observed:
+        raise ValueError("no usable photos: every photo was rejected or had no usable silhouette")
+    geom_masks = {v: pr["masks"][v] for v in geom}
+    emit_stage("prep", 1.0, f"primary {os.path.basename(assignment['primary_photo'] or '?')} "
+                            f"({next((v for v, i in assignment['slot_indices'].items() if i == assignment['primary']), '?')}); "
+                            f"observed {observed}, mirrored {mirrored or 'none'}")
     timings["prep"] = round(time.time() - t, 1)
     check_cancel()
 
-    # ---------------- 2. generate ----------------
+    # ---------------- 2. generate (batch of seeds, one model load) ----------------
     t = time.time()
+    seeds, seeds_explicit = _seed_list(params, seed)
     gen_dir = os.path.join(out_dir, "gen")
-    meta_path = os.path.join(gen_dir, "meta.json")
-    old, reuse = None, False
-    if bool(params.get("reuse", True)) and os.path.exists(meta_path) and os.path.exists(os.path.join(gen_dir, "mesh.obj")):
-        try:
-            with open(meta_path, encoding="utf-8") as f:
-                old = json.load(f)
-            reuse = (old.get("steps") == steps and old.get("seed") == seed and old.get("octree") == octree
-                     and abs(float(old.get("cfg", -1)) - cfg) < 1e-9 and sorted(old.get("views", [])) == sorted(present))
-        except Exception:  # noqa: BLE001
-            reuse = False
-    if reuse:
-        meta = old
-        emit_stage("generate", 1.0, "reusing cached generation")
-    else:
-        meta = gen.generate({v: cutouts[v] for v in present}, gen_dir, steps=steps, seed=seed, octree=octree, cfg=cfg,
-                            emit=emit_stage, cancel=cancel)
+    gen_views = {v: pr["cutouts"][v] for v in observed}
+    metas = gen.generate_batch(gen_views, gen_dir, seeds, steps=steps, octree=octree, cfg=cfg,
+                               reuse=bool(params.get("reuse", True)), emit=emit_stage, cancel=cancel)
     timings["generate"] = round(time.time() - t, 1)
     check_cancel()
 
-    # ---------------- 3. align ----------------
+    # ---------------- 3. align every seed, pick the best against the evidence masks ----------------
     t = time.time()
-    emit_stage("align", 0.02, "loading generated mesh")
-    V, F = mesh_fields.load_mesh(meta["mesh_obj"])
-    M, oinfo = mesh_fields.align_orientation(V, F, masks)
-    V0 = mesh_fields.normalize_initial(V @ M.T)
-    emit_stage("align", 0.2, f"orientation {oinfo['orientation_index']} coarse mean {oinfo['coarse_mean']}")
-    Vw, Fw, fitinfo = mesh_fields.fit_anisotropic(V0, F, masks, emit=emit_stage)
+    emit_stage("align", 0.02, f"aligning {len(seeds)} seed(s) to {len(geom)} view(s)")
+    sel_rows = []
+    best = None
+    for si, sd in enumerate(seeds):
+        check_cancel()
+        meta = metas[sd]
+        ts = time.time()
+        V, F = mesh_fields.load_mesh(meta["mesh_obj"])
+        M, oinfo = mesh_fields.align_orientation(V, F, geom_masks, n_sample=align_orient_sample)
+        V0 = mesh_fields.normalize_initial(V @ M.T)
+        Vw, Fw, fitinfo = mesh_fields.fit_anisotropic(V0, F, geom_masks, n_sample=align_sample, emit=None,
+                                                      rounds=align_rounds, tol=align_tol, max_iter=align_max_iter)
+        ious = mesh_fields.splat_iou(Vw, Fw, geom_masks, npts=120_000)
+        iou = {v: round(float(ious[v]), 4) for v in geom}
+        mean = round(float(np.mean([iou[v] for v in geom])), 4)
+        row = {"seed": sd, "mean_iou": mean, "iou": iou, "cached": bool(meta.get("cached", False)),
+               "orient_index": int(oinfo["orientation_index"]), "coarse_mean": oinfo["coarse_mean"],
+               "fit_params": fitinfo["params"], "fit_splat": fitinfo["splat"],
+               "align_s": round(time.time() - ts, 1), "chosen": False}
+        sel_rows.append(row)
+        emit_stage("align", 0.05 + 0.6 * (si + 1) / len(seeds), f"seed {sd}: mean silhouette IoU {mean}")
+        if best is None or mean > best[0]:
+            best = (mean, sd, Vw, Fw, meta, oinfo, fitinfo, row)
+    mean_b, sd_b, Vw, Fw, meta_w, oinfo, fitinfo, row_b = best
+    for r in sel_rows:
+        r["chosen"] = r["seed"] == sd_b
+    seed_selection = {"seeds": seeds, "chosen": sd_b, "explicit": seeds_explicit,
+                      "criterion": "max mean splat IoU over evidence-backed geometry views", "rows": sel_rows}
     np.savez(os.path.join(out_dir, "aligned.npz"), V=Vw, F=Fw)
-    emit_stage("align", 1.0, f"alignment splat {fitinfo['splat']}")
+    emit_stage("align", 0.68, f"chosen seed {sd_b} (mean silhouette IoU {mean_b})")
     timings["align"] = round(time.time() - t, 1)
     check_cancel()
 
@@ -141,46 +176,43 @@ def run_photo_to_3d(views_spec, out_dir, params=None, emit=None, cancel=None, wo
     timings["exact"] = round(time.time() - t, 1)
     check_cancel()
 
-    # ---------------- 6. silhouette refinement ----------------
+    # ---------------- 6. silhouette refinement (evidence-backed views only) ----------------
     t = time.time()
-    T, _, _ = targets.build(masks)
-    tmasks = {v: np.asarray(T[v], dtype=bool) for v in VIEWS}
-    raw0 = residuals.report((phi, lo, h), masks)
-    emit_stage("refine", 0.03, "targets built; refining")
-
-    def round_emit(rnd):
-        def f(_stage, frac, msg=""):
-            emit_stage("refine", 0.05 + 0.65 * (rnd + frac) / max(1, rounds), msg)
-        return f
-
-    sdfs = refine_field.fine_sdfs(phi.shape, lo, h, masks, blur=blur)
+    T, _, _ = targets.build(geom_masks, verbose=False, views=geom)
+    tmasks = {v: np.asarray(T[v], dtype=bool) for v in geom}
+    raw0 = residuals.report((phi, lo, h), geom_masks, views=geom)
+    emit_stage("refine", 0.03, f"targets built for {geom}; refining")
+    sdfs = refine_field.fine_sdfs(phi.shape, lo, h, geom_masks, blur=blur, views=geom)
     emit_stage("refine", 0.05, "target SDFs sampled")
+    cache = {}
     for rnd in range(rounds):
         check_cancel()
-        phi, _ = refine_field.refine(phi, lo, h, masks, rounds=1, pad_mm=4.0, verbose=False, smax_k=0.0, sdfs=sdfs)
-        emit_stage("refine", 0.05 + 0.65 * (rnd + 1) / max(1, rounds), f"round {rnd + 1}/{rounds}")
-    raw_ref = residuals.report((phi, lo, h), masks)
+        phi, _ = refine_field.refine(phi, lo, h, geom_masks, rounds=1, pad_mm=4.0, verbose=False, smax_k=0.0,
+                                     sdfs=sdfs, views=geom, edt_each_round=False, cache=cache)
+        emit_stage("refine", 0.05 + 0.62 * (rnd + 1) / max(1, rounds), f"round {rnd + 1}/{rounds}")
+    raw_ref = residuals.report((phi, lo, h), geom_masks, views=geom)
     if sweeps > 0:
-        emit_stage("refine", 0.72, "silhouette repair")
-        sil_repair.repair(phi, lo, h, tmasks, sweeps=sweeps, verbose=False, relax_px=relax)
+        emit_stage("refine", 0.70, "silhouette repair")
+        sil_repair.repair(phi, lo, h, tmasks, sweeps=sweeps, verbose=False, relax_px=relax, views=geom)
         refine_field.keep_main(phi, verbose=False)
     emit_stage("refine", 0.82, "median denoise")
     if median >= 3:
         from scipy import ndimage
         phi = ndimage.median_filter(phi, size=median).astype(np.float32)
         refine_field.keep_main(phi, verbose=False)
-    raw_fin = residuals.report((phi, lo, h), masks)
-    tgt_fin = residuals.report((phi, lo, h), tmasks)
+    raw_fin = residuals.report((phi, lo, h), geom_masks, views=geom)
+    tgt_fin = residuals.report((phi, lo, h), tmasks, views=geom)
     emit_stage("refine", 1.0, "refinement done")
     timings["refine"] = round(time.time() - t, 1)
     check_cancel()
 
-    # ---------------- 7. labels ----------------
+    # ---------------- 7. labels (colour sampled from observed refs only) ----------------
     t = time.time()
     emit_stage("label", 0.05, "colour-class labels")
     regions_tbl = regions.default_regions()
     styles = regions.default_styles()
-    labels, lstats = label_ref2.compute_labels(phi, lo, h, refs_dir, regions_tbl, styles, verbose=False)
+    labels, lstats = label_ref2.compute_labels(phi, lo, h, refs_dir, regions_tbl, styles, verbose=False,
+                                               views=observed)
     emit_stage("label", 1.0, "labels done")
     timings["label"] = round(time.time() - t, 1)
     check_cancel()
@@ -195,25 +227,71 @@ def run_photo_to_3d(views_spec, out_dir, params=None, emit=None, cancel=None, wo
     timings["write"] = round(time.time() - t, 1)
 
     def iou_dict(r):
-        return {v: round(float(r[v]["iou"]), 4) for v in VIEWS}, round(float(np.mean([r[v]["iou"] for v in VIEWS])), 4)
+        d = {v: round(float(r[v]["iou"]), 4) for v in geom}
+        return d, round(float(np.mean([d[v] for v in geom])), 4)
 
     raw_iou, raw_mean = iou_dict(raw_fin)
     tgt_iou, tgt_mean = iou_dict(tgt_fin)
+
+    # per-photo evidence table: final model IoU and target IoU for every usable photo
+    slot_idx = assignment["slot_indices"]
+    ev_by_idx = {e["index"]: e for e in pr["evidence_masks"]}
+    needed = list(dict.fromkeys(list(geom) + [e["view"] for e in pr["evidence_masks"]]))
+    mm_cache = {v: residuals.model_mask(phi, lo, h, v) for v in needed}
+    ev_rows = []
+    for p in assignment["photos"]:
+        idx = p["index"]
+        role = p["role"]
+        row = {"photo": p["image"], "index": idx, "role": role, "view": p["view"], "slot": p.get("slot"),
+               "quality": p.get("quality"), "reject_reason": p.get("reject_reason"),
+               "used_in_generation": bool(role in ("primary", "secondary") and slot_idx.get(p.get("slot")) == idx),
+               "iou_raw": None, "iou_target": None}
+        if role in ("primary", "secondary") and p.get("slot") in observed:
+            ve = p["slot"]
+            m = pr["observed_masks"][ve]
+        elif idx in ev_by_idx:
+            ve = ev_by_idx[idx]["view"]
+            m = ev_by_idx[idx]["mask"]
+        else:
+            ve, m = None, None
+        if m is not None and ve in mm_cache:
+            row["iou_raw"] = _iou(mm_cache[ve], m)
+            row["iou_target"] = _iou(T[ve], m) if ve in T else None
+        ev_rows.append(row)
+
+    rejected = [{"photo": p["image"], "index": p["index"], "role": p["role"], "view": p["view"],
+                 "quality": p.get("quality"), "reason": p.get("reject_reason")}
+                for p in assignment["photos"] if p["role"] == "rejected"]
+    gen_summary = {str(sd): {k: metas[sd].get(k) for k in ("steps", "seed", "octree", "cfg", "views",
+                                                           "verts", "faces", "watertight", "sampling_s",
+                                                           "seconds_total", "model_load_s", "cached")}
+                   for sd in seeds}
     report = {
         "name": name, "field": field_path, "field_bytes": int(nbytes), "h_mm": h, "band": band,
-        "views_present": present, "views_fallback": fallback, "prep": prep_info,
-        "params": {"steps": steps, "seed": seed, "octree": octree, "cfg": cfg, "rounds": rounds, "relax": relax,
-                   "sweeps": sweeps, "blur": blur, "median": median, "workers": workers},
-        "generate": meta, "orientation": oinfo, "fit": fitinfo, "exact": einfo,
+        "mode": pr["mode"],
+        "views_present": observed, "views_mirrored": mirrored, "views_fallback": mirrored, "views_geom": geom,
+        "symmetric": bool(assignment.get("symmetric")),
+        "primary": {"index": assignment.get("primary"), "photo": assignment.get("primary_photo"),
+                    "quality": assignment.get("primary_quality"), "override": assignment.get("primary_override"),
+                    "override_applied": assignment.get("primary_override_applied")},
+        "slots": assignment.get("slots"), "assignments": assignment["photos"],
+        "rejected": rejected, "evidence": ev_rows,
+        "seed_selection": seed_selection, "generate_seeds": gen_summary,
+        "prep": pr["info"],
+        "params": {"steps": steps, "seed": seed, "seeds": seeds, "octree": octree, "cfg": cfg, "rounds": rounds,
+                   "relax": relax, "sweeps": sweeps, "blur": blur, "median": median, "workers": workers,
+                   "h": h, "band": band, "align_sample": align_sample, "align_rounds": align_rounds},
+        "generate": meta_w, "orientation": oinfo, "fit": fitinfo, "exact": einfo,
         "timings_s": timings, "total_s": round(time.time() - t_all, 1),
-        "silhouette_raw": raw_fin, "silhouette_targets": {v: {"iou": round(float(tgt_fin[v]["iou"]), 4),
-                                                              "miss": tgt_fin[v]["miss"], "extra": tgt_fin[v]["extra"]}
-                                                           for v in VIEWS},
+        "silhouette_raw": raw_fin,
+        "silhouette_targets": {v: {"iou": round(float(tgt_fin[v]["iou"]), 4), "miss": tgt_fin[v]["miss"],
+                                   "extra": tgt_fin[v]["extra"]} for v in geom},
         "iou_raw": raw_iou, "iou_raw_mean": raw_mean, "iou_targets": tgt_iou, "iou_targets_mean": tgt_mean,
-        "iou_raw_before_refine": {v: round(float(raw0[v]["iou"]), 4) for v in VIEWS},
-        "iou_raw_after_refine_before_repair": {v: round(float(raw_ref[v]["iou"]), 4) for v in VIEWS},
+        "iou_raw_before_refine": {v: round(float(raw0[v]["iou"]), 4) for v in geom},
+        "iou_raw_after_refine_before_repair": {v: round(float(raw_ref[v]["iou"]), 4) for v in geom},
         "labels": lstats,
-        "field_stats": {"regions": len(regions_tbl), "band_blocks": len(fld["band_blocks"]), "solid_blocks": len(fld["solid"])},
+        "field_stats": {"regions": len(regions_tbl), "band_blocks": len(fld["band_blocks"]),
+                        "solid_blocks": len(fld["solid"])},
     }
     report_path = os.path.join(out_dir, "report.json")
     with open(report_path, "w", encoding="utf-8") as f:
