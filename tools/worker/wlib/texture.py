@@ -158,7 +158,8 @@ def run_paint(mesh_obj, image_path, out_dir, timeout=600, cancel=None, root=None
                         result = None
             if proc.returncode != 0 or not result or not os.path.isfile(result.get("glb", "")):
                 tail = txt.strip().splitlines()[-3:]
-                return {"requested": True, "mode": "error", "reason": "paintpbr failed: " + " | ".join(t[-160:] for t in tail),
+                return {"requested": True, "mode": "error",
+                        "reason": f"paintpbr failed (exit code {proc.returncode}): " + " | ".join(t[-160:] for t in tail),
                         "seconds": round(time.time() - t0, 2), "log": log_path}
             if emit:
                 emit("texture", 1.0, "paintpbr: текстура готова")

@@ -96,7 +96,10 @@ Auto mode fields:
   local **h = 1 mm** field patch (EDT + exact band, ~20–25 M cells, ~25 s) and grafted into the main dense
   field (`graft_patch`: alpha blend above `z_cut = mesh bottom + 0.42·height` (upper neck/chin line) with 34 mm bottom
   feather and 22 mm lateral feather; the graft is rejected if it drops the mean target IoU by more than
-  0.012). The patch's region labels are inherited from the nearest labelled main surface cell, and the
+  0.012). A generated head mesh that is a 2D relief (depth/height < 0.12 — seen when a
+  close-up crop is near-square and single-view 2mv collapses depth) or whose side-silhouette alignment IoU is
+  below 0.10 is rejected before grafting (`align_head_mesh` raises; `detail_worker.available=false` with the
+  reason, the main field stays untouched and no head patch is published). The patch's region labels are inherited from the nearest labelled main surface cell, and the
   patch is written as `<name>_head.field` (h = 1, same region table/styles, band 4). `report.detail` carries
   photo/crop/gen/align/patch/graft details;
 * `paint` (M4, default false) — optional Hunyuan3D-2.1 **paintpbr** texture pass (`wlib/texture.py`,

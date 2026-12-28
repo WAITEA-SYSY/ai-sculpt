@@ -24,6 +24,10 @@ HEAD_CROP_BAND = 0.42
 HEAD_CROP_MARGIN = 0.08
 # local patch cell size, mm
 PATCH_H = 1.0
+# minimum depth/height ratio of a generated head mesh; flatter ones are 2D reliefs and are rejected
+MIN_DEPTH_RATIO = 0.12
+# minimum side-sheet silhouette IoU after depth alignment (a real 3D head fits the side profile far better)
+MIN_SIDE_IOU = 0.10
 # voxelisation of the crop: orientation world = (x, -z, y) (single-view 2mv output convention)
 ORIENT = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
 
@@ -107,6 +111,14 @@ def align_head_mesh(V, F, phi_main, lo_main, h_main, front_mask, side_mask=None,
     hz = float(ext[2])
     if hz <= 1e-9:
         raise ValueError("head mesh has zero height")
+    # a single-view 2mv generation of a near-square crop can collapse into a flat relief (almost no
+    # depth). Such a patch would replace the 3D head with a thin plate — reject it before alignment.
+    depth_ratio = float(ext[1]) / hz
+    if depth_ratio < MIN_DEPTH_RATIO:
+        raise ValueError(
+            f"head mesh is too flat to graft: depth/height {depth_ratio:.3f} < {MIN_DEPTH_RATIO:.2f} "
+            f"(2D-relief generation from the close-up crop); main model kept as is"
+        )
     # main model front window and top
     rows = np.where(front_mask.any(axis=1))[0]
     if len(rows) == 0:
@@ -237,6 +249,11 @@ def align_head_mesh(V, F, phi_main, lo_main, h_main, front_mask, side_mask=None,
                         sc_s, ty = sc, ty + dty
                         improved = True
         side_iou = round(float(sc_s), 4)
+        if sc_s < MIN_SIDE_IOU:
+            raise ValueError(
+                f"head alignment failed: side silhouette IoU {sc_s:.3f} < {MIN_SIDE_IOU:.2f} "
+                f"(the generated head does not match the main model side profile); main model kept as is"
+            )
     Vw = np.empty_like(V0)
     Vw[:, 0] = V0[:, 0] * s_b + tx_b
     Vw[:, 1] = V0[:, 1] * sy + ty
