@@ -1602,7 +1602,115 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                 Err(e) => HttpReply::Json(json!({"ok": false, "error": e.to_string()})),
             }
         }
+        ("POST", "/api/pipeline/upload") => {
+            let view = params
+                .get("view")
+                .map(String::as_str)
+                .unwrap_or("front")
+                .to_ascii_lowercase();
+            if !matches!(view.as_str(), "front" | "left" | "right" | "back") {
+                return HttpReply::Json(
+                    json!({"ok": false, "error": {"code": "INVALID_ARGS", "message": "view must be front|left|right|back"}}),
+                );
+            }
+            let ext = if body.starts_with(&[0x89, b'P', b'N', b'G']) {
+                "png"
+            } else if body.starts_with(&[0xFF, 0xD8]) {
+                "jpg"
+            } else if body.starts_with(b"BM") {
+                "bmp"
+            } else {
+                let e = params
+                    .get("ext")
+                    .map(|x| x.to_ascii_lowercase())
+                    .unwrap_or_default();
+                match e.as_str() {
+                    "png" => "png",
+                    "jpg" | "jpeg" => "jpg",
+                    "bmp" => "bmp",
+                    _ => "bin",
+                }
+            };
+            if ext == "bin" || body.is_empty() {
+                return HttpReply::Json(
+                    json!({"ok": false, "error": {"code": "INVALID_ARGS", "message": "PNG, JPEG or BMP image body expected"}}),
+                );
+            }
+            let dir = state.out_dir.join("pipeline").join("uploads");
+            if let Err(e) = fs::create_dir_all(&dir) {
+                return HttpReply::Json(
+                    json!({"ok": false, "error": {"code": "IO", "message": e.to_string()}}),
+                );
+            }
+            let file = dir.join(format!("{}_{}.{ext}", now_ms(), view));
+            match fs::write(&file, body) {
+                Ok(()) => HttpReply::Json(json!({
+                    "ok": true,
+                    "view": view,
+                    "path": file.to_string_lossy().replace('\\', "/"),
+                    "bytes": body.len(),
+                })),
+                Err(e) => HttpReply::Json(
+                    json!({"ok": false, "error": {"code": "IO", "message": e.to_string()}}),
+                ),
+            }
+        }
+        ("GET", "/api/pipeline/models") => {
+            HttpReply::Json(dispatch_data(state, "pipeline_models", json!({})))
+        }
+        ("GET", "/api/pipeline/status") => {
+            let args = match params.get("job_id") {
+                Some(id) if !id.is_empty() => json!({ "job_id": id }),
+                _ => json!({}),
+            };
+            HttpReply::Json(dispatch_data(state, "pipeline_status", args))
+        }
+        ("POST", "/api/pipeline/run") => {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return HttpReply::Json(json!({"ok": false, "error": "invalid JSON body"}));
+            };
+            HttpReply::Json(dispatch_data(state, "pipeline_run", v))
+        }
+        ("POST", "/api/pipeline/cancel") => {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return HttpReply::Json(json!({"ok": false, "error": "invalid JSON body"}));
+            };
+            let id = v.get("job_id").and_then(Value::as_str).unwrap_or("");
+            HttpReply::Json(dispatch_data(
+                state,
+                "pipeline_cancel",
+                json!({ "job_id": id }),
+            ))
+        }
         _ => HttpReply::Json(json!({"ok": false, "error": "not found"})),
+    }
+}
+
+/// Runs a registry command for the studio API and flattens the response into a plain JSON object:
+/// `{ok:true, ...data, summary}` or `{ok:false, error:{code,message}}`.
+fn dispatch_data(state: &UiState, name: &str, args: Value) -> Value {
+    let resp = {
+        let mut session = lock_session(&state.shared);
+        sculpt_ops::dispatch(&mut session, name, args)
+    };
+    if resp.ok {
+        match resp.data {
+            Some(Value::Object(mut m)) => {
+                m.insert("ok".into(), json!(true));
+                if let Some(s) = resp.summary {
+                    m.insert("summary".into(), json!(s));
+                }
+                Value::Object(m)
+            }
+            Some(d) => json!({"ok": true, "data": d, "summary": resp.summary}),
+            None => json!({"ok": true, "summary": resp.summary}),
+        }
+    } else {
+        let err = resp
+            .error
+            .map(|e| json!({"code": e.code, "message": e.message}))
+            .unwrap_or_else(|| json!({"code": "ERROR", "message": "failed"}));
+        json!({"ok": false, "error": err})
     }
 }
 

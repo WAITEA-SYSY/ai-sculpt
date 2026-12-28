@@ -2024,7 +2024,20 @@ dependencies = [
  "glam",
  "schemars",
  "sculpt-measure",
+ "sculpt-pipeline",
  "sculpt-refs",
+ "sculpt-render",
+ "sculpt-sdf",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "sculpt-pipeline"
+version = "0.1.0"
+dependencies = [
+ "glam",
  "sculpt-render",
  "sculpt-sdf",
  "serde",

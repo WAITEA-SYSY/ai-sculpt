@@ -239,6 +239,24 @@
   .aempty { padding: 10px 8px; }
   #statusText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   #status > span { min-width: 0; display: flex; align-items: center; }
+
+  /* photo -> 3D pipeline */
+  .pipeviews { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px 0; }
+  .pvrow { display: flex; align-items: center; gap: 6px; }
+  .pvrow .pvname { width: 54px; flex: none; font-size: 11px; color: var(--muted); }
+  .pvrow .pvfile { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+  .pvrow .ghost { padding: 2px 7px; font-size: 11px; border-radius: 6px; flex: none; }
+  .pvrow .pvx { padding: 1px 6px; }
+  .pipeopts { margin-top: 6px; font-size: 11px; color: var(--muted); }
+  .pipeopts summary { cursor: pointer; }
+  .pipeopts .row2 { align-items: center; margin-top: 4px; }
+  .pipeopts label { width: 44px; flex: none; }
+  .pipeopts input, .pipeopts select { flex: 1; min-width: 0; }
+  .pipeprog { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+  .pipebar { flex: 1; height: 6px; border-radius: 4px; background: #1d222b; overflow: hidden; }
+  .pipebar > div { height: 100%; width: 0%; background: #5b8cff; transition: width .3s; }
+  .pipelog { margin-top: 6px; max-height: 84px; overflow-y: auto; font-size: 10px; color: var(--muted); white-space: pre-wrap; line-height: 1.35; }
+  .edcontent .pipeprog + .muted { margin-top: 4px; font-size: 11px; word-break: break-word; }
 </style>
 <script type="importmap">
 {
@@ -288,6 +306,34 @@
               <input id="openPath" type="text" placeholder="путь к файлу .field" spellcheck="false" autocomplete="off">
               <button id="openPathBtn" class="ghost">Открыть</button>
             </div>
+          </div>
+        </div>
+      </section>
+      <section class="ed" data-ed="photo3d">
+        <div class="edhead">
+          <button class="edtype" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="3" width="13" height="10" rx="2"/><circle cx="5.2" cy="6.4" r="1.2"/><path d="m2 11.6 3.4-3.2 2.6 2.4 1.8-1.6 3.4 3.2"/><path d="M11 1.4 13.6 2.6 13 5.2"/></svg><span>Фото → 3D</span></button>
+          <div class="edacts"><span class="muted" id="pipeBadge"></span></div>
+          <button class="edcol" type="button" title="Свернуть область">▾</button>
+        </div>
+        <div class="edbody">
+          <div class="edcontent">
+            <div class="pipeviews" id="pipeViews"></div>
+            <div class="saverow">
+              <input id="pipeName" type="text" placeholder="имя модели" maxlength="64" spellcheck="false" autocomplete="off">
+            </div>
+            <details class="pipeopts">
+              <summary>Параметры генерации</summary>
+              <div class="row2"><label>Шаги</label><input id="pipeSteps" type="number" min="10" max="100" value="50"></div>
+              <div class="row2"><label>Seed</label><input id="pipeSeed" type="number" value="1234"></div>
+              <div class="row2"><label>Octree</label><select id="pipeOctree"><option>256</option><option selected>384</option><option>512</option></select></div>
+            </details>
+            <div class="row2">
+              <button id="pipeRunBtn" class="primary" title="Запустить генерацию 3D-модели по фото">Сгенерировать 3D</button>
+              <button id="pipeCancelBtn" class="ghost" title="Отменить задачу" disabled>Отмена</button>
+            </div>
+            <div class="pipeprog"><div class="pipebar"><div id="pipeFill"></div></div><span id="pipePct" class="muted"></span></div>
+            <div class="muted" id="pipeStage">очередь свободна</div>
+            <div class="pipelog" id="pipeLog"></div>
           </div>
         </div>
       </section>
@@ -2316,13 +2362,13 @@ $('text').addEventListener('keydown', (e) => {
 
 // ---------- Blender-like area layout: splitters, collapse, maximize, editor swap ----------
 const LAYOUT_KEY = 'ai-sculpt.layout.v2';
-const EDITOR_IDS = ['models', 'refs', 'regions', 'viewport', 'history', 'comment', 'chat'];
+const EDITOR_IDS = ['models', 'photo3d', 'refs', 'regions', 'viewport', 'history', 'comment', 'chat'];
 const mouseXY = { x: 0, y: 0 };
 window.addEventListener('pointermove', (e) => { mouseXY.x = e.clientX; mouseXY.y = e.clientY; }, { passive: true });
 
 function defaultLayout() {
   return { cols: [
-    { w: 292, eds: [{ id: 'models', h: 29 }, { id: 'refs', h: 15 }, { id: 'regions', h: 56 }] },
+    { w: 292, eds: [{ id: 'models', h: 24 }, { id: 'photo3d', h: 27 }, { id: 'refs', h: 11 }, { id: 'regions', h: 38 }] },
     { w: 0, eds: [{ id: 'viewport', h: 72 }, { id: 'history', h: 28 }] },
     { w: 354, eds: [{ id: 'comment', h: 27 }, { id: 'chat', h: 73 }] },
   ] };
@@ -2343,10 +2389,29 @@ function validLayout(L) {
   }
   return seen.size === EDITOR_IDS.length;
 }
+function migrateLayout(L) {
+  // older saved layouts: drop unknown editors, add editors introduced later (e.g. photo3d)
+  if (!L || !Array.isArray(L.cols) || L.cols.length !== 3) return null;
+  const seen = new Set();
+  for (const col of L.cols) {
+    if (!col || !Array.isArray(col.eds)) return null;
+    col.eds = col.eds.filter((e) => e && EDITOR_IDS.includes(e.id) && !seen.has(e.id) && seen.add(e.id));
+  }
+  if (L.cols.some((c) => !c.eds.length)) return null;
+  for (const id of EDITOR_IDS) {
+    if (seen.has(id)) continue;
+    const target = L.cols[0];
+    const at = id === 'photo3d' ? Math.min(1, target.eds.length) : target.eds.length;
+    target.eds.splice(at, 0, { id, h: id === 'photo3d' ? 27 : 20 });
+  }
+  return validLayout(L) ? L : null;
+}
 function loadLayout() {
   try {
     const L = JSON.parse(localStorage.getItem(LAYOUT_KEY) || 'null');
     if (validLayout(L)) return L;
+    const M = migrateLayout(L);
+    if (M) return M;
   } catch (e) { /* ignore broken storage */ }
   return defaultLayout();
 }
@@ -2573,6 +2638,115 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('resize', () => { if (state.agentOpen) positionAgentPop(); });
 
+// ---------- Фото → 3D (pipeline) ----------
+const PIPE_VIEWS = [['front', 'Спереди'], ['left', 'Слева'], ['right', 'Справа'], ['back', 'Сзади']];
+state.pipe = { views: {}, jobId: null, busy: false, doneId: null, failId: null, started: false };
+function pipeErr(e) { return e && e.message ? e.message : (e || '?'); }
+function pipeRenderViews() {
+  const host = $('pipeViews');
+  if (!host) return;
+  host.innerHTML = '';
+  for (const [v, label] of PIPE_VIEWS) {
+    const row = document.createElement('div'); row.className = 'pvrow';
+    const name = document.createElement('span'); name.className = 'pvname'; name.textContent = label;
+    const file = document.createElement('span'); file.className = 'pvfile muted';
+    const cur = state.pipe.views[v];
+    file.textContent = cur ? cur.split(/[\\/]/).pop() : 'не выбрано';
+    file.title = cur || '';
+    const btn = document.createElement('button'); btn.className = 'ghost'; btn.textContent = cur ? 'Заменить' : 'Выбрать';
+    const inp = document.createElement('input'); inp.type = 'file';
+    inp.accept = 'image/png,image/jpeg,image/bmp,.png,.jpg,.jpeg,.bmp'; inp.style.display = 'none';
+    btn.addEventListener('click', () => inp.click());
+    inp.addEventListener('change', async () => {
+      const f = inp.files && inp.files[0]; if (!f) return;
+      try {
+        const buf = await f.arrayBuffer();
+        const m = /\.(png|jpe?g|bmp)$/i.exec(f.name || '');
+        const ext = m ? m[1].toLowerCase() : 'png';
+        const resp = await fetch(`/api/pipeline/upload?view=${v}&ext=${ext}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
+        const res = await resp.json();
+        if (!res.ok) throw new Error(pipeErr(res.error));
+        state.pipe.views[v] = res.path;
+        pipeRenderViews();
+        toast(`Фото «${label}» загружено (${Math.round(res.bytes / 1024)} КБ)`);
+      } catch (e) { toast('Не удалось загрузить фото: ' + (e.message || e), true); }
+      inp.value = '';
+    });
+    const clr = document.createElement('button'); clr.className = 'ghost pvx'; clr.textContent = '×'; clr.title = 'Убрать фото';
+    clr.disabled = !cur;
+    clr.addEventListener('click', () => { delete state.pipe.views[v]; pipeRenderViews(); });
+    row.append(name, file, btn, clr, inp);
+    host.appendChild(row);
+  }
+  const n = Object.keys(state.pipe.views).length;
+  $('pipeBadge').textContent = n ? `видов: ${n}` : 'фото не выбраны';
+  $('pipeRunBtn').disabled = state.pipe.busy || n === 0;
+}
+async function pipeRefresh() {
+  try {
+    const r = await (await fetch('/api/pipeline/status', { cache: 'no-store' })).json();
+    if (!r.ok) return;
+    const jobs = r.jobs || [];
+    const job = jobs.find((j) => j.id === state.pipe.jobId) || jobs[0];
+    if (!job) {
+      $('pipeStage').textContent = 'очередь свободна';
+      $('pipeFill').style.width = '0%'; $('pipePct').textContent = ''; $('pipeLog').textContent = '';
+      state.pipe.busy = false; $('pipeCancelBtn').disabled = true; pipeRenderViews();
+      return;
+    }
+    state.pipe.jobId = job.id;
+    const running = job.status === 'running' || job.status === 'queued';
+    state.pipe.busy = running;
+    $('pipeRunBtn').disabled = running || Object.keys(state.pipe.views).length === 0;
+    $('pipeCancelBtn').disabled = !running;
+    const pct = Math.round((job.progress || 0) * 100);
+    $('pipeFill').style.width = pct + '%'; $('pipePct').textContent = pct + '%';
+    const st = { queued: 'в очереди', running: 'выполняется', done: 'готово', failed: 'ошибка', cancelled: 'отменено' }[job.status] || job.status;
+    $('pipeStage').textContent = `${job.name} · ${st}` + (job.status === 'running' ? ` · ${job.message || ''}` : '');
+    $('pipeLog').textContent = (job.log || []).slice(-10).join('\n');
+    if (job.status === 'done' && state.pipe.doneId !== job.id) {
+      state.pipe.doneId = job.id;
+      const mm = job.metrics || {};
+      const iou = mm.iou_raw ? PIPE_VIEWS.map(([v]) => `${v} ${Number(mm.iou_raw[v] ?? 0).toFixed(3)}`).join(' · ') : '';
+      toast(`Модель «${job.name}» готова` + (iou ? ` · IoU ${iou}` : ''));
+      await refreshModels();
+      if (mm.library_model) await openModel(mm.library_model);
+    }
+    if ((job.status === 'failed' || job.status === 'cancelled') && state.pipe.failId !== job.id) {
+      state.pipe.failId = job.id;
+      toast(job.status === 'failed' ? ('Ошибка пайплайна: ' + (job.error || '').slice(0, 300)) : 'Задача отменена', job.status === 'failed');
+    }
+  } catch (e) { /* server restarting */ }
+}
+async function pipeRun() {
+  const views = Object.assign({}, state.pipe.views);
+  if (!Object.keys(views).length) { toast('Выберите хотя бы одно фото', true); return; }
+  const body = {
+    views, steps: Number($('pipeSteps').value) || 50, seed: Number($('pipeSeed').value) || 1234,
+    octree: Number($('pipeOctree').value) || 384,
+  };
+  const nm = $('pipeName').value.trim(); if (nm) body.name = nm;
+  const r = await api('/api/pipeline/run', body);
+  if (!r.ok) { toast('Не удалось запустить: ' + pipeErr(r.error), true); return; }
+  state.pipe.jobId = r.job.id; state.pipe.doneId = null; state.pipe.failId = null;
+  toast(`Задача ${r.job.id} поставлена в очередь`);
+  await pipeRefresh();
+}
+async function pipeCancel() {
+  if (!state.pipe.jobId) return;
+  await api('/api/pipeline/cancel', { job_id: state.pipe.jobId });
+  await pipeRefresh();
+}
+function pipeInit() {
+  if (state.pipe.started) return;
+  state.pipe.started = true;
+  pipeRenderViews();
+  $('pipeRunBtn').addEventListener('click', pipeRun);
+  $('pipeCancelBtn').addEventListener('click', pipeCancel);
+  pipeRefresh();
+  setInterval(pipeRefresh, 1500);
+}
+
 // ---------- boot ----------
 (async function boot() {
   initLayout();
@@ -2585,6 +2759,7 @@ window.addEventListener('resize', () => { if (state.agentOpen) positionAgentPop(
   setSelMode('click');
   await refreshMeta();
   await refreshModels();
+  pipeInit();
   await refreshAgents();
   await pollMessages();
   await refreshRefs();

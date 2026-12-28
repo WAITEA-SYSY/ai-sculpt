@@ -15,6 +15,7 @@ pub mod criteria;
 pub mod diff;
 pub mod doc;
 pub mod library;
+pub mod pipeline_state;
 pub mod registry;
 pub mod ui_bridge;
 
@@ -22,6 +23,7 @@ pub use cache::{CacheStats, MAX_CACHED_REVS};
 pub use criteria::{CheckResult, CmpOp, Criterion, criteria_check, criteria_set};
 pub use diff::{DeltaSummary, DiffSummary, changed_region, delta_summary, diff_grids, diff_revs};
 pub use doc::{Document, HistoryEntry, OpRecord, RevId, Revision, now_ms};
+pub use pipeline_state as pipeline;
 pub use registry::{Response, Session, ToolError, ToolInfo, ToolKind, dispatch, list_tools};
 pub use sculpt_measure::SurfaceIndex;
 pub use ui_bridge as ui;

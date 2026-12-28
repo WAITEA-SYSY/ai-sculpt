@@ -5,6 +5,7 @@ members = [
     "crates/render",
     "crates/measure",
     "crates/refs",
+    "crates/pipeline",
     "crates/ops",
     "crates/mcp",
     "crates/cli",

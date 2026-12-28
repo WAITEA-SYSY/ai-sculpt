@@ -636,6 +636,88 @@ pub struct SaveModelArgs {
     pub name: String,
 }
 
+/// One view input of `pipeline_run`: a path to a photo/cutout, or an object with `image` plus
+/// optional canonical `mask` and `ref` images.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ViewInput {
+    /// Photo or prepared RGBA cutout.
+    Path(String),
+    /// Detailed view: the generator input (`image`) and optional canonical sheet images.
+    Detailed {
+        image: String,
+        /// Canonical silhouette mask image (white = inside).
+        #[serde(default)]
+        mask: Option<String>,
+        /// Canonical RGB reference image for the colour-driven region labels.
+        #[serde(default, rename = "ref")]
+        reference: Option<String>,
+    },
+}
+
+/// Starts a photo -> 3D pipeline job (queued; one GPU job runs at a time).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct PipelineRunArgs {
+    /// Name of the resulting model in the library (default: `pipeline-<job id>`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// View inputs keyed by view name (`front`, `left`, `right`, `back`).
+    #[serde(default)]
+    pub views: Option<std::collections::BTreeMap<String, ViewInput>>,
+    /// Ordered photos `[front, left, right, back]` (used when `views` is omitted).
+    #[serde(default)]
+    pub photos: Option<Vec<String>>,
+    /// Diffusion steps of Hunyuan3D-2mv (default 50).
+    #[serde(default)]
+    pub steps: Option<u32>,
+    /// Random seed (default 1234).
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Mesh decoder octree resolution (default 384).
+    #[serde(default)]
+    pub octree: Option<u32>,
+    /// Classifier-free guidance scale (default 7.5).
+    #[serde(default)]
+    pub cfg: Option<f32>,
+    /// Field cell size in mm (default 2.0).
+    #[serde(default)]
+    pub h: Option<f32>,
+    /// Silhouette refinement rounds (default 4).
+    #[serde(default)]
+    pub rounds: Option<u32>,
+    /// Reuse a cached generation when inputs and generator params match (default true).
+    #[serde(default)]
+    pub reuse: Option<bool>,
+}
+
+/// Status of pipeline jobs: the list or one job by id.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct PipelineStatusArgs {
+    /// Job id; omitted = list all jobs (newest first).
+    #[serde(default)]
+    pub job_id: Option<String>,
+}
+
+/// Cancels a pipeline job.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PipelineCancelArgs {
+    /// Job id to cancel.
+    pub job_id: String,
+}
+
+/// Absolute input path: as given when it exists, else relative to `<out>`.
+fn abs_input(p: &str, out_dir: &std::path::Path) -> String {
+    let path = std::path::Path::new(p);
+    let cand = if path.is_absolute() || path.exists() {
+        path.to_path_buf()
+    } else {
+        out_dir.join(path)
+    };
+    let canon = std::fs::canonicalize(&cand).unwrap_or(cand);
+    let s = canon.to_string_lossy().replace('\\', "/");
+    s.strip_prefix("//?/").map(str::to_string).unwrap_or(s)
+}
+
 /// JSON form of a region style (`explicit` = stored in the document).
 fn style_json(style: sculpt_sdf::RegionStyle, explicit: bool) -> Value {
     let r3 = |x: f32| (x as f64 * 1000.0).round() / 1000.0;
@@ -1145,6 +1227,34 @@ fn tool_defs() -> Vec<ToolDef> {
             kind: ReadOnly,
             undoable: false,
             schema: schema_of::<SaveModelArgs>,
+        },
+        ToolDef {
+            name: "pipeline_run",
+            description: "Start a photo -> 3D pipeline job (Hunyuan3D-2mv generation, silhouette refinement, colour-driven region labels, library publish). Views: front/left/right/back; each a photo path or {image, mask?, ref?}. Queued behind the single GPU slot; poll pipeline_status.",
+            kind: StateMutating,
+            undoable: false,
+            schema: schema_of::<PipelineRunArgs>,
+        },
+        ToolDef {
+            name: "pipeline_status",
+            description: "Pipeline jobs: list all (newest first) or one job by id with progress, stage events, artifacts, metrics and log.",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<PipelineStatusArgs>,
+        },
+        ToolDef {
+            name: "pipeline_cancel",
+            description: "Cancel a queued or running pipeline job (the worker process is killed).",
+            kind: StateMutating,
+            undoable: false,
+            schema: schema_of::<PipelineCancelArgs>,
+        },
+        ToolDef {
+            name: "pipeline_models",
+            description: "Pipeline models and worker: manifest status (present/missing weight files, sizes, licenses), worker python/script availability and GPU info (hello).",
+            kind: ReadOnly,
+            undoable: false,
+            schema: schema_of::<EmptyArgs>,
         },
     ]
 }
@@ -3428,11 +3538,191 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                 ),
             )
         }
+        "pipeline_models" => {
+            let _: EmptyArgs = parse(args)?;
+            let mgr = crate::pipeline_state::manager(&session.out_dir);
+            let cfg = mgr.worker_config();
+            let models = sculpt_pipeline::models::status(&cfg.models_dir);
+            let hello = if cfg.ready() {
+                sculpt_pipeline::neuro::hello(&cfg).ok()
+            } else {
+                None
+            };
+            let required_present = models.iter().filter(|m| m.required).all(|m| m.present);
+            let present = models.iter().filter(|m| m.present).count();
+            let worker_ready = cfg.ready();
+            observed(
+                json!({
+                    "models_dir": cfg.models_dir.to_string_lossy().replace('\\', "/"),
+                    "worker": {
+                        "ready": worker_ready,
+                        "python": cfg.python.to_string_lossy().replace('\\', "/"),
+                        "script": cfg.script.to_string_lossy().replace('\\', "/"),
+                        "python_exists": cfg.python_exists(),
+                        "script_exists": cfg.script_exists(),
+                        "unavailable_reason": cfg.unavailable_reason(),
+                        "hello": hello,
+                    },
+                    "models": models,
+                    "required_present": required_present,
+                }),
+                format!(
+                    "модели пайплайна: {present} из {} готовы; воркер {}",
+                    models_len(&models),
+                    if worker_ready {
+                        "готов"
+                    } else {
+                        "недоступен"
+                    }
+                ),
+            )
+        }
+        "pipeline_run" => {
+            let a: PipelineRunArgs = parse(args)?;
+            let out_dir = session.out_dir.clone();
+            let mgr = crate::pipeline_state::manager(&out_dir);
+            let mut views = serde_json::Map::new();
+            let mut inputs: Vec<String> = Vec::new();
+            if let Some(vs) = &a.views {
+                for (k, v) in vs {
+                    let key = k.trim().to_ascii_lowercase();
+                    if !matches!(key.as_str(), "front" | "left" | "right" | "back") {
+                        return Err(ToolError::new(
+                            "INVALID_ARGS",
+                            format!("неизвестный вид «{k}»: front | left | right | back"),
+                        ));
+                    }
+                    let (image, mask, reference) = match v {
+                        ViewInput::Path(p) => (p.clone(), None, None),
+                        ViewInput::Detailed {
+                            image,
+                            mask,
+                            reference,
+                        } => (image.clone(), mask.clone(), reference.clone()),
+                    };
+                    let image = abs_input(&image, &out_dir);
+                    inputs.push(image.clone());
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("image".into(), json!(image));
+                    if let Some(m) = mask {
+                        let m = abs_input(&m, &out_dir);
+                        inputs.push(m.clone());
+                        obj.insert("mask".into(), json!(m));
+                    }
+                    if let Some(r) = reference {
+                        let r = abs_input(&r, &out_dir);
+                        obj.insert("ref".into(), json!(r));
+                    }
+                    views.insert(key, Value::Object(obj));
+                }
+            } else if let Some(photos) = &a.photos {
+                let order = ["front", "left", "right", "back"];
+                for (i, p) in photos.iter().enumerate().take(4) {
+                    let key = order[i];
+                    let image = abs_input(p, &out_dir);
+                    inputs.push(image.clone());
+                    views.insert(key.to_string(), json!({ "image": image }));
+                }
+            }
+            if views.is_empty() {
+                return Err(ToolError::new(
+                    "INVALID_ARGS",
+                    "нужно указать views (front/left/right/back) или photos ([front, left, right, back])",
+                ));
+            }
+            let mut params = serde_json::Map::new();
+            if let Some(n) = &a.name {
+                params.insert("name".into(), json!(n));
+            }
+            if let Some(v) = a.steps {
+                params.insert("steps".into(), json!(v));
+            }
+            if let Some(v) = a.seed {
+                params.insert("seed".into(), json!(v));
+            }
+            if let Some(v) = a.octree {
+                params.insert("octree".into(), json!(v));
+            }
+            if let Some(v) = a.cfg {
+                params.insert("cfg".into(), json!(v));
+            }
+            if let Some(v) = a.h {
+                params.insert("h".into(), json!(v));
+            }
+            if let Some(v) = a.rounds {
+                params.insert("rounds".into(), json!(v));
+            }
+            if let Some(v) = a.reuse {
+                params.insert("reuse".into(), json!(v));
+            }
+            let name = a.name.clone();
+            let job = mgr.submit(
+                "photo_to_3d",
+                name,
+                json!({ "views": Value::Object(views), "params": Value::Object(params) }),
+                inputs,
+            );
+            let busy = mgr.active_job().is_some();
+            observed(
+                json!({ "job": job, "active": mgr.active_job(), "busy": busy }),
+                format!(
+                    "задача {} поставлена в очередь ({}, видов: {})",
+                    job.id,
+                    job.name,
+                    job.params
+                        .get("views")
+                        .and_then(Value::as_object)
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                ),
+            )
+        }
+        "pipeline_status" => {
+            let a: PipelineStatusArgs = parse(args)?;
+            let mgr = crate::pipeline_state::manager(&session.out_dir);
+            if let Some(id) = &a.job_id {
+                let job = mgr.job(id).ok_or_else(|| {
+                    ToolError::new("NOT_FOUND", format!("задача «{id}» не найдена"))
+                })?;
+                let summary = format!(
+                    "задача {} [{}]: {:.0}% — {}",
+                    job.id,
+                    job.stage,
+                    job.progress * 100.0,
+                    job.message
+                );
+                observed(json!({ "job": job, "active": mgr.active_job() }), summary)
+            } else {
+                let jobs = mgr.jobs();
+                let active = mgr.active_job();
+                let summary = match &active {
+                    Some(id) => format!("задач: {}, активна {id}", jobs.len()),
+                    None => format!("задач: {}, очередь свободна", jobs.len()),
+                };
+                observed(json!({ "jobs": jobs, "active": active }), summary)
+            }
+        }
+        "pipeline_cancel" => {
+            let a: PipelineCancelArgs = parse(args)?;
+            let mgr = crate::pipeline_state::manager(&session.out_dir);
+            let cancelled = mgr.cancel(&a.job_id);
+            let job = mgr.job(&a.job_id);
+            let summary = if cancelled {
+                format!("отмена задачи {}", a.job_id)
+            } else {
+                format!("задача {} не найдена или уже завершена", a.job_id)
+            };
+            observed(json!({ "cancelled": cancelled, "job": job }), summary)
+        }
         other => Err(ToolError::new(
             "UNKNOWN_TOOL",
             format!("неизвестный инструмент «{other}»"),
         )),
     }
+}
+
+fn models_len(models: &[sculpt_pipeline::ModelStatus]) -> usize {
+    models.len()
 }
 
 fn resolve_ref_by<'a>(
