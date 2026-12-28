@@ -340,6 +340,8 @@
               <div class="row2"><label>Seed</label><input id="pipeSeed" type="number" value="1234"></div>
               <div class="row2"><label>Сидов</label><input id="pipeSeedCount" type="number" min="1" max="8" value="1" title="Сколько seed сгенерировать и сравнить по силуэтам (модель грузится один раз)"></div>
               <div class="row2"><label>Octree</label><select id="pipeOctree"><option>256</option><option selected>384</option><option>512</option></select></div>
+              <div class="row2"><label for="pipeDetail" title="Крупный план: сгенерировать голову по крупному фото, привить локальный h=1 патч и опубликовать его отдельной моделью">Крупный план (h=1)</label><input id="pipeDetail" type="checkbox" checked></div>
+              <div class="row2"><label for="pipePaint" title="paintpbr-текстура Hunyuan3D-2.1 (нужен скомпилированный CUDA-растеризатор; иначе режим честно отметит недоступность)">paintpbr-текстура</label><input id="pipePaint" type="checkbox"></div>
             </details>
             <div class="row2">
               <button id="pipeRunBtn" class="primary" title="Запустить генерацию 3D-модели по фото">Сгенерировать 3D</button>
@@ -2813,6 +2815,8 @@ async function pipeRun() {
     steps: Number($('pipeSteps').value) || 30, seed: Number($('pipeSeed').value) || 1234,
     seed_count: Math.max(1, Math.min(8, Number($('pipeSeedCount').value) || 1)),
     octree: Number($('pipeOctree').value) || 384,
+    detail: !!($('pipeDetail') && $('pipeDetail').checked),
+    paint: !!($('pipePaint') && $('pipePaint').checked),
   };
   if (auto) {
     if (!state.pipe.photos.length) { toast('Добавьте хотя бы одно фото', true); return; }

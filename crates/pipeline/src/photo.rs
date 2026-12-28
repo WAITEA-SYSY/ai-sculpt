@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::job::{Job, JobArtifact, PipelineManager, now_ms};
 use crate::neuro::{self, WorkerConfig, WorkerLine};
+use crate::paint;
 use crate::refine;
 use crate::{PipelineError, Result};
 
@@ -21,13 +22,16 @@ use crate::{PipelineError, Result};
 /// Rust smooth refinement and publishing.
 pub const STAGES: &[(&str, f32)] = &[
     ("prep", 0.02),
-    ("generate", 0.44),
+    ("generate", 0.42),
     ("align", 0.04),
-    ("field", 0.12),
-    ("exact", 0.10),
+    ("field", 0.10),
+    ("exact", 0.08),
+    ("detail", 0.03),
     ("label", 0.06),
+    ("texture", 0.00),
     ("write", 0.02),
-    ("refine", 0.16),
+    ("refine", 0.15),
+    ("paint", 0.04),
     ("publish", 0.04),
 ];
 
@@ -51,7 +55,10 @@ pub fn stage_title(stage: &str) -> &'static str {
         "align" => "выравнивание и выбор seed",
         "field" => "SDF-поле (EDT)",
         "exact" => "точное расстояние в band",
+        "detail" => "крупный план: головной патч h=1",
+        "texture" => "paintpbr-текстура (Hunyuan3D-2.1)",
         "refine" => "гладкая доводка силуэта (Rust)",
+        "paint" => "проекция цветов фото и палитра (Rust)",
         "label" => "раскраска регионов",
         "write" => "запись .field",
         "publish" => "публикация модели",
@@ -301,7 +308,98 @@ pub fn run(
     if cancel.load(Ordering::Relaxed) {
         return Err(PipelineError::Cancelled);
     }
-    let grid = refined_grid.unwrap_or(raw_grid);
+    let mut grid = refined_grid.unwrap_or(raw_grid);
+
+    // 1c. photo colour projection in Rust: albedo, region styles, palette fallback (M4)
+    let paint_requested = job
+        .params
+        .get("params")
+        .and_then(|p| p.get("paint"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut paint_outcome: Option<paint::PaintOutcome> = None;
+    let mut albedo_path: Option<PathBuf> = None;
+    if paint_requested {
+        manager.update(job_id, |j| {
+            j.stage = "paint".into();
+            j.message = "проекция цветов фото на поверхность (Rust)".into();
+        });
+        let mut cb = |frac: f32, msg: &str| {
+            manager.progress(job_id, "paint", frac, overall_progress("paint", frac), msg);
+        };
+        match paint::paint_job_field(&mut grid, &out_dir, &report, &mut cb) {
+            Ok(out) => {
+                let acc = out
+                    .report
+                    .pointer("/accuracy/overall")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let macro_r = out
+                    .report
+                    .pointer("/accuracy/macro_recall")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let styles_n = out
+                    .report
+                    .get("styles_updated")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let pal_n = out
+                    .report
+                    .pointer("/palette/k")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                manager.log_line(
+                    job_id,
+                    format!(
+                        "раскраска (Rust): точность по классам {:.1} % (macro recall {:.3}), стилей обновлено {styles_n}, палитра {pal_n}, албедо {} ячеек, {:.1} с",
+                        acc * 100.0,
+                        macro_r,
+                        out.albedo_cells,
+                        out.seconds
+                    ),
+                );
+                if let Some(obj) = report.as_object_mut() {
+                    obj.insert("paint".into(), out.report.clone());
+                }
+                // persist the updated field (styles, palette regions and labels) in the job dir
+                match sculpt_sdf::field_io::write_field(&field_src, &grid) {
+                    Ok(written) => {
+                        if let Some(obj) = report.as_object_mut() {
+                            obj.insert("field_bytes".into(), json!(written));
+                        }
+                    }
+                    Err(e) => {
+                        manager.log_line(job_id, format!("поле после раскраски не записано: {e}"))
+                    }
+                }
+                let report_path = out_dir.join("report.json");
+                if let Err(e) = fs::write(&report_path, serde_json::to_string_pretty(&report)?) {
+                    manager.log_line(job_id, format!("report.json не обновлён: {e}"));
+                }
+                let ap = out_dir.join(format!("{name}_albedo.bin"));
+                match paint::write_albedo_bin(&ap, &out.albedo) {
+                    Ok(_) => albedo_path = Some(ap),
+                    Err(e) => manager.log_line(job_id, format!("albedo.bin не записан: {e}")),
+                }
+                paint_outcome = Some(out);
+            }
+            Err(e) => {
+                manager.log_line(job_id, format!("раскраска не выполнена: {e}"));
+                manager.progress(
+                    job_id,
+                    "paint",
+                    1.0,
+                    overall_progress("paint", 1.0),
+                    "раскраска пропущена",
+                );
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PipelineError::Cancelled);
+    }
 
     // 2. publish: validate field, export GLB, render previews, copy into the library
     manager.update(job_id, |j| {
@@ -333,6 +431,9 @@ pub fn run(
     {
         artifacts.push(a);
     }
+    if let Some(a) = albedo_path.as_deref().and_then(|p| artifact("albedo", p)) {
+        artifacts.push(a);
+    }
     manager.progress(
         job_id,
         "publish",
@@ -351,9 +452,9 @@ pub fn run(
     );
     let mut glb_info = json!({});
     let glb_path = out_dir.join(format!("{name}.glb"));
-    match export_glb(&grid, &glb_path) {
-        Ok((tris, watertight, bytes)) => {
-            glb_info = json!({"triangles": tris, "watertight": watertight, "bytes": bytes});
+    match export_glb(&grid, &glb_path, paint_outcome.as_ref()) {
+        Ok((tris, watertight, bytes, colored)) => {
+            glb_info = json!({"triangles": tris, "watertight": watertight, "bytes": bytes, "vertex_colors": colored});
             manager.log_line(
                 job_id,
                 format!(
@@ -388,7 +489,122 @@ pub fn run(
             Err(e) => manager.log_line(job_id, format!("превью {view} не отрендерено: {e}")),
         }
     }
+    // styled previews (region styles from the photo projection) with the studio renderer
+    for (view, file) in [
+        ("front", "preview_front_styled.png"),
+        ("iso", "preview_iso_styled.png"),
+    ] {
+        match render_styled_preview(&grid, view) {
+            Ok(png) => {
+                let p = out_dir.join(file);
+                fs::write(&p, png)?;
+                if let Some(a) = artifact("preview", &p) {
+                    artifacts.push(a);
+                }
+            }
+            Err(e) => manager.log_line(job_id, format!("styled-превью {view} не отрендерено: {e}")),
+        }
+    }
+    // 2b. optional paintpbr textured GLB produced by the worker
+    let mut textured_info = json!({});
+    if report.pointer("/paintpbr/mode").and_then(Value::as_str) == Some("paintpbr")
+        && let Some(glb) = report.pointer("/paintpbr/glb").and_then(Value::as_str)
+        && Path::new(glb).is_file()
+    {
+        let dst = out_dir.join(format!("{name}_textured.glb"));
+        match fs::copy(glb, &dst) {
+            Ok(_) => {
+                textured_info = json!({"bytes": file_bytes(&dst), "source": glb});
+                if let Some(a) = artifact("textured_glb", &dst) {
+                    artifacts.push(a);
+                }
+            }
+            Err(e) => manager.log_line(job_id, format!("текстурированный GLB не скопирован: {e}")),
+        }
+    }
+
+    // 2c. close-up detail patch (local h=1 mm field from the worker) published next to the model
+    let mut detail_metrics = Value::Null;
+    let detail_field_path = out_dir.join(format!("{name}_head.field"));
+    if detail_field_path.is_file() {
+        match sculpt_sdf::field_io::read_field(&detail_field_path) {
+            Ok(mut pg) => {
+                // carry the main model's photo-estimated region styles over to the patch
+                let style_ids: Vec<(u16, String)> =
+                    pg.regions.iter().map(|r| (r.id, r.name.clone())).collect();
+                for (id, rname) in style_ids {
+                    if let Some(mr) = grid.region_by_name(&rname) {
+                        let st = grid.style(mr.id);
+                        pg.set_style(id, Some(st));
+                    }
+                }
+                let pstats = pg.stats();
+                let pbounds = pg.bounds_mm();
+                let pbytes =
+                    sculpt_sdf::field_io::write_field(&detail_field_path, &pg).unwrap_or(0);
+                let lib_patch = library_dir.join(format!("{name}_head.field"));
+                let _ = fs::copy(&detail_field_path, &lib_patch);
+                let mut dglb_info = json!({});
+                let dglb = out_dir.join(format!("{name}_head.glb"));
+                match export_glb(&pg, &dglb, paint_outcome.as_ref()) {
+                    Ok((tris, wt, bytes, colored)) => {
+                        dglb_info = json!({"triangles": tris, "watertight": wt, "bytes": bytes, "vertex_colors": colored});
+                        if let Some(a) = artifact("detail_glb", &dglb) {
+                            artifacts.push(a);
+                        }
+                    }
+                    Err(e) => manager
+                        .log_line(job_id, format!("GLB головного патча не экспортирован: {e}")),
+                }
+                for (view, file) in [
+                    ("front", "preview_head_front.png"),
+                    ("iso", "preview_head_iso.png"),
+                    ("front", "preview_head_styled.png"),
+                ] {
+                    let styled = file.ends_with("_styled.png");
+                    match render_preview_sized(&pg, view, 512, styled) {
+                        Ok(png) => {
+                            let p = out_dir.join(file);
+                            fs::write(&p, png)?;
+                            if let Some(a) = artifact("detail_preview", &p) {
+                                artifacts.push(a);
+                            }
+                        }
+                        Err(e) => {
+                            manager.log_line(job_id, format!("превью головного патча {view}: {e}"))
+                        }
+                    }
+                }
+                if let Some(a) = artifact("detail_field", &lib_patch) {
+                    artifacts.push(a);
+                }
+                manager.log_line(
+                    job_id,
+                    format!(
+                        "локальный h={} патч головы: models/{name}_head.field ({} блоков, GLB {} треуг.)",
+                        pg.h, pstats.band_blocks, dglb_info["triangles"]
+                    ),
+                );
+                detail_metrics = json!({
+                    "h_mm": pg.h,
+                    "regions": pg.regions.len(),
+                    "band_blocks": pstats.band_blocks,
+                    "solid_blocks": pstats.solid_blocks,
+                    "bytes": pbytes,
+                    "bounds_mm": pbounds.map(|b| json!({"min": b.min.to_array(), "max": b.max.to_array()})),
+                    "library_model": format!("models/{name}_head.field"),
+                    "glb": dglb_info,
+                });
+            }
+            Err(e) => manager.log_line(job_id, format!("головной патч не прочитан: {e}")),
+        }
+    }
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("publish_detail".into(), detail_metrics.clone());
+        obj.insert("publish_textured".into(), textured_info.clone());
+    }
     let report_path = out_dir.join("report.json");
+    let _ = fs::write(&report_path, serde_json::to_string_pretty(&report)?);
     if report_path.is_file()
         && let Some(a) = artifact("report", &report_path)
     {
@@ -458,9 +674,14 @@ pub fn run(
         "worker_iou_raw": pick("iou_raw"),
         "worker_iou_targets_mean": pick("iou_targets_mean"),
         "smooth_refine": sr_summary,
+        "paint": paint_summary(paint_outcome.as_ref().map(|p| &p.report)),
+        "detail": detail_metrics,
+        "detail_worker": detail_summary(report.get("detail")),
+        "paintpbr": paintpbr_summary(&report, &textured_info),
         "timings_s": pick("timings_s"),
         "total_s": pick("total_s"),
         "rust_refine_s": sr.get("total_s").cloned().unwrap_or(Value::Null),
+        "rust_paint_s": paint_outcome.as_ref().map(|p| json!((p.seconds * 10.0).round() / 10.0)).unwrap_or(Value::Null),
         "generate": report.get("generate").map(|g| json!({
             "verts": g.get("verts").cloned().unwrap_or(Value::Null),
             "faces": g.get("faces").cloned().unwrap_or(Value::Null),
@@ -515,23 +736,132 @@ pub fn run(
 fn export_glb(
     grid: &sculpt_sdf::Grid,
     path: &Path,
-) -> std::result::Result<(usize, bool, u64), String> {
+    paint_outcome: Option<&paint::PaintOutcome>,
+) -> std::result::Result<(usize, bool, u64, bool), String> {
     let mesh = grid.extract_mesh();
     if mesh.triangles.is_empty() {
         return Err("empty mesh".into());
     }
-    sculpt_sdf::export::write_glb(path, &mesh).map_err(|e| e.to_string())?;
-    Ok((mesh.triangles.len(), mesh.is_watertight(), file_bytes(path)))
+    let colored = paint_outcome.is_some();
+    match paint_outcome {
+        Some(p) => {
+            let cols = paint::vertex_colours(grid, p, &mesh);
+            sculpt_sdf::export::write_glb_vertex_colors(path, &mesh, &cols)
+                .map_err(|e| e.to_string())?;
+        }
+        None => {
+            sculpt_sdf::export::write_glb(path, &mesh).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok((
+        mesh.triangles.len(),
+        mesh.is_watertight(),
+        file_bytes(path),
+        colored,
+    ))
+}
+
+/// Compact `paint` summary for the job list (the full report lives in `report.json`).
+fn paint_summary(report: Option<&Value>) -> Value {
+    let Some(r) = report else {
+        return Value::Null;
+    };
+    json!({
+        "overall_accuracy": r.pointer("/accuracy/overall").cloned().unwrap_or(Value::Null),
+        "macro_recall": r.pointer("/accuracy/macro_recall").cloned().unwrap_or(Value::Null),
+        "majority_overall": r.pointer("/accuracy/majority_overall").cloned().unwrap_or(Value::Null),
+        "style_accuracy": r.pointer("/style_accuracy/overall").cloned().unwrap_or(Value::Null),
+        "per_class": r.pointer("/accuracy/per_class").cloned().unwrap_or(Value::Null),
+        "per_view": r.pointer("/accuracy/per_view").cloned().unwrap_or(Value::Null),
+        "confirmed_frac": r.get("confirmed_frac").cloned().unwrap_or(Value::Null),
+        "disputed_frac": r.get("disputed_frac").cloned().unwrap_or(Value::Null),
+        "inferred_frac": r.get("inferred_frac").cloned().unwrap_or(Value::Null),
+        "styles_updated": r.get("styles_updated").and_then(Value::as_array).map(|a| a.len()),
+        "palette": r.pointer("/palette/k").cloned().unwrap_or(Value::Null),
+        "seconds": r.get("seconds").cloned().unwrap_or(Value::Null),
+    })
 }
 
 fn render_preview(grid: &sculpt_sdf::Grid, view: &str) -> std::result::Result<Vec<u8>, String> {
+    render_preview_sized(grid, view, 384, false)
+}
+
+fn render_preview_sized(
+    grid: &sculpt_sdf::Grid,
+    view: &str,
+    size_px: u32,
+    styled: bool,
+) -> std::result::Result<Vec<u8>, String> {
+    let dir = sculpt_render::parse_view(view).ok_or_else(|| format!("unknown view {view}"))?;
+    let opts = sculpt_render::RenderOptions {
+        mode: sculpt_render::RenderMode::Clay,
+        size_px,
+        extent_mm: None,
+    };
+    let img = if styled {
+        sculpt_render::render_view_styled(grid, dir, &opts)
+    } else {
+        sculpt_render::render_view(grid, dir, &opts)
+    };
+    Ok(img.png)
+}
+
+/// Compact worker `detail` summary (close-up alignment, patch and graft metrics).
+fn detail_summary(detail: Option<&Value>) -> Value {
+    let Some(d) = detail else {
+        return Value::Null;
+    };
+    if d.get("available").and_then(Value::as_bool) != Some(true) {
+        return json!({
+            "available": false,
+            "reason": d.get("reason").cloned().or_else(|| d.get("error").cloned()).unwrap_or(Value::Null),
+        });
+    }
+    json!({
+        "available": true,
+        "photo": d.pointer("/photo/image").cloned().unwrap_or(Value::Null),
+        "front_iou": d.pointer("/align/front_iou").cloned().unwrap_or(Value::Null),
+        "side_iou": d.pointer("/align/side_iou").cloned().unwrap_or(Value::Null),
+        "scale": d.pointer("/align/scale").cloned().unwrap_or(Value::Null),
+        "scale_y": d.pointer("/align/scale_y").cloned().unwrap_or(Value::Null),
+        "patch_shape": d.pointer("/patch/shape").cloned().unwrap_or(Value::Null),
+        "h_mm": d.pointer("/patch/h_mm").cloned().unwrap_or(Value::Null),
+        "graft_applied": d.pointer("/graft/applied").cloned().unwrap_or(Value::Null),
+        "graft_target_before": d.pointer("/graft/target_iou_before").cloned().unwrap_or(Value::Null),
+        "graft_target_after": d.pointer("/graft/target_iou_after").cloned().unwrap_or(Value::Null),
+        "graft_z_cut_mm": d.pointer("/graft/z_cut_mm").cloned().unwrap_or(Value::Null),
+        "seconds": d.pointer("/patch/seconds").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Compact `paintpbr` summary (mode, reason, seconds, textured GLB).
+fn paintpbr_summary(report: &Value, textured: &Value) -> Value {
+    let Some(p) = report.get("paintpbr") else {
+        return Value::Null;
+    };
+    if p.get("requested").and_then(Value::as_bool) != Some(true) {
+        return json!({"requested": false, "mode": "off"});
+    }
+    json!({
+        "requested": true,
+        "mode": p.get("mode").cloned().unwrap_or(Value::Null),
+        "reason": p.get("reason").cloned().unwrap_or(Value::Null),
+        "seconds": p.get("seconds").cloned().unwrap_or(Value::Null),
+        "textured_glb": textured,
+    })
+}
+
+fn render_styled_preview(
+    grid: &sculpt_sdf::Grid,
+    view: &str,
+) -> std::result::Result<Vec<u8>, String> {
     let dir = sculpt_render::parse_view(view).ok_or_else(|| format!("unknown view {view}"))?;
     let opts = sculpt_render::RenderOptions {
         mode: sculpt_render::RenderMode::Clay,
         size_px: 384,
         extent_mm: None,
     };
-    Ok(sculpt_render::render_view(grid, dir, &opts).png)
+    Ok(sculpt_render::render_view_styled(grid, dir, &opts).png)
 }
 
 #[cfg(test)]

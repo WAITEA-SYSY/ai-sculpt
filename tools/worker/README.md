@@ -6,7 +6,7 @@ The worker is the neural/geometry sidecar of the photo → 3D pipeline. It runs 
 * stdin: one JSON request (the whole stdin is read, then the worker runs the job);
 * stdout: one JSON object per line:
   * `{"type":"progress","stage":"generate","frac":0.42,"message":"sampling 21/50"}` — stages:
-    `prep`, `generate`, `align`, `field`, `exact`, `refine`, `label`, `write`;
+    `prep`, `generate`, `align`, `field`, `exact`, `detail`, `refine`, `label`, `texture`, `write`;
   * `{"type":"result","ok":true,"seconds":246.1,"field":".../name.field","report":{...}}`;
   * `{"type":"error","message":"...","trace":"..."}`.
 * stderr: library logs / progress bars (drained by the Rust side for error diagnostics).
@@ -49,7 +49,8 @@ Auto mode (recommended since M2): unordered photos, evidence-driven views.
   "photos": ["p7.jpg", "p2_front.png", {"path": "p4.png", "view": "left"}],
   "primary": 1,
   "params": {"name": "drifter", "steps": 30, "seed": 1234, "seed_count": 1, "octree": 384, "cfg": 7.5, "h": 2.0,
-             "refine": "none", "rounds": 3, "relax": 1, "sweeps": 8, "blur": 3.0, "median": 3, "reuse": true}
+             "refine": "none", "rounds": 3, "relax": 1, "sweeps": 8, "blur": 3.0, "median": 3, "reuse": true,
+             "detail": true, "detail_steps": 30, "detail_octree": 384, "paint": false}
 }
 ```
 
@@ -84,7 +85,26 @@ Auto mode fields:
 * `seeds` / `seed_count` — explicit seed list (≤ 8) or `seed + k` for `k < seed_count` (1..8, default 1);
   one model load, every seed is aligned and scored by splat IoU against the evidence silhouettes, the best wins.
 * `params` defaults: `steps 30, seed 1234, octree 384, cfg 7.5, refine "hull"` (`"none"` from the Rust
-  pipeline), `rounds 3, relax 1, sweeps 8, blur 3.0, median 3, align_tol 2e-5, reuse true`.
+  pipeline), `rounds 3, relax 1, sweeps 8, blur 3.0, median 3, align_tol 2e-5, reuse true, detail true,
+  detail_steps = steps, detail_octree = octree, paint false`.
+* `detail` (M4, default true) — close-up detail pass: the best usable `detail`/close-up photo is cropped to
+  the head (`wlib/detail.py: make_head_crop`, top 42 % of the subject bbox + 8 % margin, square RGBA),
+  generated in the **same** Hunyuan3D-2mv load as the main views (`wlib/gen.py: generate_many`, group
+  `detail`, cache `<out>/detail/gen/seed_<seed>/`), aligned to the main model in the canonical front sheet
+  (`align_head_mesh`: front-sheet silhouette IoU pattern search for uniform scale + x/z shift, side-sheet
+  silhouette fit for depth scale/shift, capped y stretch 1.6×; typical front IoU ≈ 0.79), voxelised into a
+  local **h = 1 mm** field patch (EDT + exact band, ~20–25 M cells, ~25 s) and grafted into the main dense
+  field (`graft_patch`: alpha blend above `z_cut = mesh bottom + 0.42·height` (upper neck/chin line) with 34 mm bottom
+  feather and 22 mm lateral feather; the graft is rejected if it drops the mean target IoU by more than
+  0.012). The patch's region labels are inherited from the nearest labelled main surface cell, and the
+  patch is written as `<name>_head.field` (h = 1, same region table/styles, band 4). `report.detail` carries
+  photo/crop/gen/align/patch/graft details;
+* `paint` (M4, default false) — optional Hunyuan3D-2.1 **paintpbr** texture pass (`wlib/texture.py`,
+  subprocess `paintpbr_run.py` in `Hunyuan3D-2.1/hy3dpaint`). `available()` checks the code, the
+  `hunyuan3d-paintpbr-v2-1` weights and the compiled CUDA extensions `custom_rasterizer` /
+  `mesh_inpaint_processor` (the latter need the CUDA toolkit `nvcc` + MSVC). On a machine without them the
+  pass does not fail the job: `report.paintpbr = {"requested": true, "mode": "unavailable", "reason": ...}`
+  and the Rust paint pass below still provides photo-projected albedo / vertex colours.
 
 Labelled mode fields:
 
@@ -116,20 +136,41 @@ Labelled mode fields:
 4. `field` — voxelised mesh → EDT signed distance on the world lattice `h=2 mm`, `lo=(-240,-128,-16)`, `hi=(240,128,928)`;
 5. `exact` — exact signed distance to the mesh in the band (±6 mm), sign from the face normal, kNN-accelerated
    (`wlib/exact_sdf.py`, multiprocessing);
-6. `refine` — consistent target silhouettes over the geometry views (`wlib/targets.py`; the targets are
+6. `detail` (M4) — close-up head pass described above; emits progress on stage `detail`, adds
+   `report.detail`; the grafted field continues to the refinement and labelling stages;
+7. `refine` — consistent target silhouettes over the geometry views (`wlib/targets.py`; the targets are
    always exported as `refs/<view>_target.png`). With `"refine": "hull"` (standalone default): rounds of
    visual-hull carve + 3D-EDT-constrained deficit growth against slightly blurred fine SDFs with a per-round
    cache (`wlib/refine_field.py`), silhouette repair (`wlib/sil_repair.py`), main-component cleanup, 3×3×3
    median denoise. With `"refine": "none"` (what the Rust pipeline requests since M3): the field stays raw
    and the smooth refinement happens in Rust;
-7. `label` — colour-class sampling from the observed views + 3D zone rules (`wlib/label_ref.py`,
+8. `label` — colour-class sampling from the observed views + 3D zone rules (`wlib/label_ref.py`,
    `wlib/label_ref2.py`, region table in `wlib/regions.py`), nearest-surface fallback for unobserved sides;
-8. `write` — `.field` (SCLDFLD1, band = 4 cells) + `report.json` (`mode`, `primary`, `evidence[]` with
+   when a local h=1 patch exists its region labels are inherited from the nearest labelled main surface cell
+   (kNN + nearest-surface fill) and `<name>_head.field` is written in the same stage;
+9. `texture` (M4, only when `paint: true`) — optional paintpbr texture; stage weight in the Rust progress bar
+   is 0 (the pass runs after `label`/before `write`, its report goes to `report.paintpbr`);
+10. `write` — `.field` (SCLDFLD1, band = 4 cells) + `report.json` (`mode`, `primary`, `evidence[]` with
    quality/role/view/`used_in_generation`/`iou_raw`/`iou_target`/`reject_reason`, `seed_selection`, `slots`,
-   `views_observed/mirrored/geom`, `symmetric`, IoU vs raw masks and targets, timings, label histogram).
+   `views_observed/mirrored/geom`, `symmetric`, IoU vs raw masks and targets, timings, label histogram,
+   `detail`, `paintpbr`).
 
-The Rust orchestrator (`crates/pipeline`) then refines and publishes the result: smooth silhouette
-refinement (`crate::refine`: coarse 22 mm cage + fine 16 mm cage passes of `sculpt_refs::smooth_refine`,
-residues `smooth_refine` in `report.json`, the raw worker field is kept as `<name>_raw.field`), `.field` →
-`<out>/models/<name>.field`, GLB export by Dual Contouring (watertight check), clay previews (front, iso) and
-the metrics snapshot in the job record.
+The Rust orchestrator (`crates/pipeline`) then refines, paints and publishes the result:
+* smooth silhouette refinement (`crate::refine`: coarse 22 mm cage + fine 16 mm cage passes of
+  `sculpt_refs::smooth_refine`, residues `smooth_refine` in `report.json`, the raw worker field is kept as
+  `<name>_raw.field`);
+* **photo colour projection** (`crate::paint`, M4, ~1.2 s): surface cells are projected into the reference
+  sheets (facing, visibility along the view axis, reference mask), albedo = edge-preserving linear blend of
+  the contributing views; evidence state per cell (`confirmed` / `disputed` (ΔE > 26 or class conflict with
+  ΔE > 14) / `synthetic` / `unseen`); disputed cells are re-labelled to **palette** regions
+  (`palette_<class>`, per-class k-means of observed photo pixels, ≤ 10 colours); region styles are
+  re-estimated from the dominant photo class of confirmed cells with a class guard (ΔE ≤ 30, same colour
+  class as the palette style); painting accuracy is measured per observed view by splatting the painted
+  surface back onto the sheet and comparing colour classes with the photo (`accuracy.overall` vs raw photo
+  class map, `majority_overall`, per-class recall/precision, confusion matrix; `style_accuracy` is the
+  diagnostic with flat region styles); sparse `albedo.bin` sidecar + `COLOR_0` vertex colours in GLBs;
+* the **head patch** (if `<name>_head.field` exists) is published as `<out>/models/<name>_head.field` with
+  the main model's region styles, GLB with `COLOR_0`, 512 px clay/styled previews;
+* `.field` → `<out>/models/<name>.field`, GLB export by Dual Contouring (watertight check, `COLOR_0` vertex
+  colours), clay/styled previews (front, iso), `report.json` (`paint`, `publish_detail`) and the metrics
+  snapshot in the job record (`paint`, `detail`, `detail_worker`, `paintpbr`).

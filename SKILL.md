@@ -116,7 +116,7 @@ newline-delimited, stdio). Координаты и размеры — **милл
 | `load_model` | edit | `model` (id `models/sun.field`, имя `sun` или путь к `.field`) | model, regions, cell_mm, blocks, delta — загружает снапшот новой ревизией (референсы и критерии очищаются) |
 | `save_model` | read | `name` (1..64 символов: буквы, цифры, пробел, `- _ .`) | id, name, path, bytes — сохраняет документ в `<out>/models/<name>.field` |
 | `pipeline_models` | read | — | models[{id,required,present,bytes,total_bytes,missing,license,dir}], worker{ready,python,script,hello{torch,cuda,gpu,vram_*},unavailable_reason}, required_present — статус весов (Hunyuan3D-2mv, 2.1 paintpbr) и Python-воркера |
-| `pipeline_run` | state | `photos?` `[путь \| {path, view?}]` (авто-режим, порядок любой) + `primary?` (`0..N-1` или `front\|left\|right\|back`) ИЛИ `views?` `{front\|left\|right\|back: путь \| {image, mask?, ref?}}` (явные метки; вместе с `photos` нельзя), `name?`, `steps?` (30), `seed?` (1234), `seed_count?` (1..8), `seeds?` (≤8), `octree?` (384), `cfg?` (7.5), `h?` (2.0), `rounds?` (0..8: раунды Rust-доводки на этап coarse/fine; 0 отключает доводку, по умолчанию 3 coarse + 2 fine), `reuse?` (true) | job{id,kind,name,status,progress,stage,message,...} — ставит задачу `photo_to_3d` в очередь (один GPU-слот), результат публикуется в `<out>/models/<name>.field` + GLB + превью + `report.json` |
+| `pipeline_run` | state | `photos?` `[путь \| {path, view?}]` (авто-режим, порядок любой) + `primary?` (`0..N-1` или `front\|left\|right\|back`) ИЛИ `views?` `{front\|left\|right\|back: путь \| {image, mask?, ref?}}` (явные метки; вместе с `photos` нельзя), `name?`, `steps?` (30), `seed?` (1234), `seed_count?` (1..8), `seeds?` (≤8), `octree?` (384), `cfg?` (7.5), `h?` (2.0), `rounds?` (0..8: раунды Rust-доводки на этап coarse/fine; 0 отключает доводку, по умолчанию 3 coarse + 2 fine), `reuse?` (true), `detail?` (true: крупный план → головной патч h=1 + прививка), `paint?` (false: опция paintpbr в воркере) | job{id,kind,name,status,progress,stage,message,...} — ставит задачу `photo_to_3d` в очередь (один GPU-слот), результат публикуется в `<out>/models/<name>.field` (+ `<name>_head.field` при крупном плане) + GLB + превью + `report.json` |
 | `pipeline_status` | read | `job_id?` | job{id,status(queued/running/done/failed/cancelled),progress(0..1),stage,message,error,log,metrics,artifacts,inputs,params,events}, active; без `job_id` — `jobs[]` (новые первыми) |
 | `pipeline_cancel` | state | `job_id` | cancelled, job — очередь снимается сразу, работающий воркер убивается вместе с дочерними процессами (≤ ~0.1 с) |
 
@@ -176,55 +176,80 @@ id референса или имя вида, либо `args.view`), `region.iou
 `region.iou` рта 0.901, глаз 0.768/0.767, max ошибка лендмарков на лучах/роге/
 глазах 1.34 мм; остаточное расхождение — угол рта справа 7.14 мм.
 
-## Фото → 3D (пайплайн, M3)
+## Фото → 3D (пайплайн, M4)
 
 Локальный пайплайн «фото → модель»: Rust-оркестратор (`crates/pipeline`) ставит задачу в очередь,
 запускает Python-воркер `tools/worker/sculpt_worker.py` (Hunyuan3D-2mv на GPU; JSON-строки
-`progress`/`result`/`error` по stdio), **сам делает гладкую доводку силуэта** (M3, вместо hull-доводки
-воркера) и публикует результат в библиотеку.
+`progress`/`result`/`error` по stdio), **сам делает гладкую доводку силуэта** (M3), **сам проецирует
+цвета фото** в альбедо/стили/палитру (M4) и публикует результат в библиотеку; воркер дополнительно
+строит локальный **h=1 патч головы по крупному плану** (M4).
 
 1. `pipeline_models {}` — проверить веса (по умолчанию `D:\3D\HY3D2\Hunyuan3D2_WinPortable\HuggingFaceHub`)
    и воркер (`hello`: torch/cuda/GPU/VRAM). Переменные окружения: `SCULPT_HY3D_ROOT`,
    `SCULPT_WORKER_PYTHON`, `SCULPT_WORKER_SCRIPT`, `SCULPT_MODELS_DIR`.
 2. Авто-режим (рекомендуется): `pipeline_run {"name":"drifter","photos":["a.jpg","b.png",{"path":"c.png","view":"left"}],"seed_count":1}` —
    фото неупорядоченные; воркер сам оценивает качество, угадывает ракурс, выбирает главное фото (primary),
-   остальные использует как доказательства (в генерацию идут только пригодные слоты разных видов;
-   крупные планы/дубли — только в таблицу IoU; плохие фото отбрасываются с причиной). Ручное переопределение:
-   `primary` = индекс фото (0..N-1) или имя вида. `views` (явные метки: пути или `{image, mask?, ref?}` с
-   готовыми масками/референсами) — тоже поддерживается, но вместе с `photos` его задавать нельзя.
+   остальные использует как доказательства (в генерацию идут пригодные слоты разных видов; крупные планы —
+   источник детали, дубли — только в таблицу IoU; плохие фото отбрасываются с причиной). Ручное
+   переопределение: `primary` = индекс фото (0..N-1) или имя вида. `views` (явные метки: пути или
+   `{image, mask?, ref?}`) — тоже поддерживается, но вместе с `photos` его задавать нельзя.
    `seeds`/`seed_count` — батч сидов за одну загрузку модели, победитель по IoU силуэтов против доказательств.
    Название по умолчанию — `model`. `rounds` (0..8) — число раундов гладкой доводки на этап (coarse/fine);
-   0 оставляет сырое поле воркера без доводки.
-3. Что происходит после генерации: воркер с `refine:"none"` пишет сырое поле `SCLDFLD1` и согласованные
-   цели `refs/<view>_target.png` + маски `refs/<view>_mask.png`; затем Rust (`crates/refs/src/deform.rs`,
-   `crates/pipeline/src/refine.rs`) деформирует поле B-сплайновым кейджем в два прохода — coarse (кейдж 22 мм,
-   3 раунда, сильная лапласиан/ARAP-регуляризация) и fine (кейдж 16 мм, 2 раунда, плотные пиксельные
-   контурные ограничения, redistance финального поля fast sweeping) — с 2D-SDF целей, ретрагенцией
-   лишних областей, симметрией (auto: строгая для симметричных целей, мягкая для асимметричных) и выбором
-   лучшего раунда по mean target IoU; сырое поле сохраняется как `<name>_raw.field`.
+   0 оставляет сырое поле воркера без доводки. `detail` (по умолчанию true) — крупный план: лучшее
+   close-up фото обрезается по голове, генерируется в той же загрузке модели, выравнивается по главной
+   модели, даёт локальное поле h=1 (`<name>_head.field`) и прививается в основное поле; `detail:false`
+   отключает. `paint` (по умолчанию false) — опция paintpbr (Hunyuan3D-2.1) в воркере; если скомпилированного
+   CUDA-растеризатора нет, задача не падает: `metrics.paintpbr.mode="unavailable"` с причиной, а альбедо/
+   vertex colors всё равно приходят из Rust-раскраски.
+3. Что происходит после генерации:
+   * воркер (`refine:"none"`) пишет сырое поле `SCLDFLD1` и согласованные цели `refs/<view>_target.png` +
+     маски `refs/<view>_mask.png`; при крупном плане — `detail` стадия: `make_head_crop` (верхние 42 % bbox
+     субъекта + поля), `generate_many` (одна загрузка модели: main + detail), `align_head_mesh` (IoU по
+     фронт-листу + подгонка глубины по боковому листу, y-растяжение ≤ 1.6×), `build_patch` (EDT + exact
+     band, h=1, ~20–25 млн ячеек, ~25 с), `graft_patch` (альфа-блендинг выше линии шеи `z_cut = низ меша +
+     0.42·высота`, боковое перо 22 мм, нижнее 34 мм; прививка отменяется, если mean target IoU падает > 0.012);
+     метки патча наследуются от ближайших ячеек основного поля;
+   * Rust (`crates/refs/src/deform.rs`, `crates/pipeline/src/refine.rs`) деформирует поле B-сплайновым
+     кейджем в два прохода — coarse (кейдж 22 мм, 3 раунда) и fine (кейдж 16 мм, 2 раунда, плотные
+     пиксельные контурные ограничения, redistance) — с 2D-SDF целей, ретрагенцией, симметрией и выбором
+     лучшего раунда по mean target IoU; сырое поле сохраняется как `<name>_raw.field`;
+   * Rust-раскраска (`crates/pipeline/src/paint.rs`, ~1.3 с): проекция поверхностных ячеек в листы
+     `refs/<view>.png` (видимость, нормаль, маска), альбедо = линейный бленд близких по Lab видов; статусы
+     ячеек `confirmed / disputed (ΔE>26 или конфликт классов >14) / synthetic / unseen`; спорные → палитра
+     `palette_<class>` (k-means по классам, ≤ 10 цветов); стили регионов пересчитываются по доминирующему
+     фото-классу (guard: тот же класс и ΔE ≤ 30); точность раскраски измеряется по видимым пикселям
+     (splat обратно в листы, классы цвета против фото): `paint.accuracy.overall` (≥ 0.95), `per_class`,
+     `per_view`, `confusion`, диагностический `style_accuracy`; спарс `albedo.bin` + `COLOR_0` в GLB;
+   * публикация: `.field` в `out/models/<name>.field`, GLB (Dual Contouring, watertight, `COLOR_0`),
+     clay/styled превью; головной патч → `out/models/<name>_head.field` (h=1, стили основного поля,
+     GLB `_head.glb`, превью 512px clay/styled `preview_head_*.png`); опционально `_textured.glb` от paintpbr.
 4. `pipeline_status {"job_id":"…"}` — опрашивай раз в 3–5 с: стадии `prep → generate → align → field → exact →
-   label → write → refine → publish`, `progress` 0..1, `log` (последние строки), по завершении `metrics`
-   (`mode`, `refine_mode`, `primary`, `views_observed/mirrored`, `evidence[]`, `seed_selection`, `iou_raw`,
-   `iou_targets`, `iou_targets_before`, `smooth_refine` {chosen, total_s, coarse_s, fine_s, symmetry,
-   before/after_mean_target/raw, …}, `library_model`, `glb` {triangles, watertight}, `timings_s`, `rust_refine_s`)
-   и `artifacts` (`field`, `field_raw`, `glb`, `preview`, `report`). `pipeline_status {}` — все задачи.
+   detail → label → texture (0 вес) → write → refine → paint → publish`, `progress` 0..1, `log`, по завершении
+   `metrics` (`mode`, `refine_mode`, `primary`, `views_observed/mirrored`, `evidence[]`, `seed_selection`,
+   `iou_raw/iou_targets` + `*_before`, `smooth_refine`, `paint` {overall_accuracy, macro_recall, per_class,
+   per_view, confirmed/disputed/inferred_frac, styles_updated, palette, seconds}, `detail` {h_mm, glb,
+   library_model}, `detail_worker` {front_iou, side_iou, patch_shape, graft_applied, …}, `paintpbr`,
+   `library_model`, `glb` {triangles, watertight, vertex_colors}, `timings_s`, `rust_refine_s`, `rust_paint_s`)
+   и `artifacts` (`field`, `field_raw`, `glb`, `preview`, `report`, `albedo`, `detail_field`, `detail_glb`,
+   `detail_preview`, при успехе paintpbr — `textured_glb`). `pipeline_status {}` — все задачи.
 5. `pipeline_cancel {"job_id":"…"}` — снять из очереди или убить воркер (GPU освобождается сразу).
 6. Готовая модель лежит в `<out>/models/<name>.field`; её можно открыть `load_model {"model":"models/<name>.field"}`
-   и дальше править инструментами скульптинга (ревизии, рендер, критерии). Рядом в `<out>/pipeline/<id>/`:
-   `report.json` (роли и IoU по каждому фото, отбор сида, зеркала видов, `smooth_refine` с историей
-   раундов, IoU/chamfer/landmark-ошибками до и после доводки), `<name>.field` (доведённое поле),
-   `<name>_raw.field` (сырое поле воркера), `<name>.glb` (watertight), `preview_front.png`/`preview_iso.png`,
-   `refs/` (канонические виды, маски и цели `*_target.png`), `views/` (вход генератора).
+   и дальше править инструментами скульптинга. Рядом в `<out>/pipeline/<id>/`: `report.json` (роли и IoU,
+   `smooth_refine`, `paint` с точностями по классам/видам и обновлёнными стилями, `detail`/`publish_detail`,
+   `paintpbr`), `<name>.field`, `<name>_raw.field`, `<name>_albedo.bin`, `<name>.glb`, `<name>_head.field`/
+   `_head.glb`, превью (`preview_front/iso[_styled].png`, `preview_head_*.png` 512px), `refs/`, `views/`.
 
 Ограничения: один активный GPU-джоб на процесс (очередь в памяти процесса); отсутствующие виды —
-зеркало противоположного наблюдаемого вида (только для симметричных объектов, для геометрии и красок)
-или сжатие соседнего вида, в отчёте `views_mirrored`/`views_fallback`; качество одного фото ограничено
-генератором; авто-повтор с другим сидом не делается (батч сидов задаётся заранее). Ожидания по времени на
-RTX 5070: ~5.5–6.5 мин на 30 шагов, octree 384, один сид (воркер ~330–355 с + гладкая доводка Rust ~22 с
-+ публикация ~25 с); повтор с `reuse:true` и теми же входами пропускает генерацию (кэш
-`<out>/pipeline/<id>/gen/seed_<seed>/`). Экран «Фото → 3D» в студии (`ui.html`, область
-`photo3d`): режимы «Авто по фото» (несколько файлов, подсказка вида, выбор главного) и «По видам»,
-параметры (шаги, seed, число сидов, octree), прогресс, отмена, отчёт по фото в логе, автооткрытие модели.
+зеркало противоположного наблюдаемого вида (для симметричных объектов) или сжатие соседнего вида;
+качество одного фото ограничено генератором; авто-повтор с другим сидом не делается. Крупный план в
+текущей реализации — головной патч по close-up (кисти — тем же механизмом при наличии их крупного плана);
+paintpbr требует CUDA toolkit (`nvcc` + MSVC) для сборки `custom_rasterizer`/`mesh_inpaint_processor` —
+без него опция честно недоступна. Ожидания по времени на RTX 5070: ~6–7.5 мин на 30 шагов, octree 384,
+один сид + крупный план (генерация main+detail в одной загрузке); повтор с `reuse:true` пропускает
+генерацию (кэш `<out>/pipeline/<id>/gen/seed_<seed>/` и `detail/gen/seed_<seed>/`). Экран «Фото → 3D»
+в студии (`ui.html`, область `photo3d`): режимы «Авто по фото» и «По видам», параметры (шаги, seed, число
+сидов, octree, флажки «Крупный план (h=1)» и «paintpbr-текстура»), прогресс, отмена, отчёт по фото в логе,
+автооткрытие модели.
 
 ## Студия, цвета и библиотека моделей
 

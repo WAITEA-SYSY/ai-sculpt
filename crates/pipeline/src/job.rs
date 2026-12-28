@@ -370,26 +370,37 @@ impl PipelineManager {
             Err(PipelineError::Cancelled) => (JobStatus::Cancelled, None),
             Err(e) => (JobStatus::Failed, Some(e.to_string())),
         };
-        let snap = self.update(id, |j| {
-            j.status = status;
-            j.finished_ms = Some(now_ms());
-            if j.error.is_none() || j.status == JobStatus::Failed {
-                j.error = error;
+        // Mark the job finished and free the GPU slot in the same critical section so a poller
+        // that sees a finished status never observes the slot still occupied by this job.
+        let snap = {
+            let mut st = self.lock();
+            let snap = st.jobs.iter_mut().find(|j| j.id == id).map(|j| {
+                j.status = status;
+                j.finished_ms = Some(now_ms());
+                if j.error.is_none() || j.status == JobStatus::Failed {
+                    j.error = error;
+                }
+                if j.status == JobStatus::Done {
+                    j.progress = 1.0;
+                    j.stage = "done".into();
+                } else if j.status == JobStatus::Cancelled {
+                    j.stage = "cancelled".into();
+                    j.message = "отменено".into();
+                } else {
+                    j.stage = "failed".into();
+                }
+                j.clone()
+            });
+            if st.active.as_deref() == Some(id) {
+                st.active = None;
             }
-            if j.status == JobStatus::Done {
-                j.progress = 1.0;
-                j.stage = "done".into();
-            } else if j.status == JobStatus::Cancelled {
-                j.stage = "cancelled".into();
-                j.message = "отменено".into();
-            } else {
-                j.stage = "failed".into();
-            }
-        });
+            st.cancel.remove(id);
+            self.cv.notify_all();
+            snap
+        };
         if let Some(snap) = snap {
             self.persist(&snap);
         }
-        self.release(id);
     }
 
     fn release(&self, id: &str) {

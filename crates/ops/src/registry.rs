@@ -726,6 +726,17 @@ pub struct PipelineRunArgs {
     /// Reuse a cached generation when inputs and generator params match (default true).
     #[serde(default)]
     pub reuse: Option<bool>,
+    /// Close-up detail pass (default true): the best close-up photo is cropped to the head, generated
+    /// in the same model load, aligned and voxelised into a local h=1 mm patch (`<name>_head.field`)
+    /// that is also grafted into the main field. `false` skips the close-up pass.
+    #[serde(default)]
+    pub detail: Option<bool>,
+    /// Optional Hunyuan3D-2.1 paintpbr texture pass in the worker (default false). Needs the compiled
+    /// CUDA rasterizer (`custom_rasterizer`, `mesh_inpaint_processor`) in the portable Hunyuan3D
+    /// install; without it the job keeps the photo-projected albedo/vertex colours and reports
+    /// `paintpbr.mode = "unavailable"`.
+    #[serde(default)]
+    pub paint: Option<bool>,
 }
 
 /// Status of pipeline jobs: the list or one job by id.
@@ -1268,7 +1279,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "pipeline_run",
-            description: "Start a photo -> 3D pipeline job (Hunyuan3D-2mv generation, evidence-driven views, silhouette refinement, colour-driven region labels, library publish). Auto mode: photos = unordered list of paths or {path, view?}; every photo is assessed (quality, view guess), the primary is picked (override with primary = index or view name) and only evidence-backed slots are generated; extra photos become evidence and the report shows IoU per photo. Labelled mode: views = {front,left,right,back: path or {image, mask?, ref?}}. seeds/seed_count generate several seeds (one model load) and keep the best against evidence masks. Queued behind the single GPU slot; poll pipeline_status.",
+            description: "Start a photo -> 3D pipeline job (Hunyuan3D-2mv generation, evidence-driven views, Rust smooth silhouette refinement, close-up head patch h=1, photo colour projection/albedo + palette, optional paintpbr, library publish). Auto mode: photos = unordered list of paths or {path, view?}; every photo is assessed (quality, view guess), the primary is picked (override with primary = index or view name) and only evidence-backed slots are generated; extra photos become evidence and the report shows IoU per photo. Labelled mode: views = {front,left,right,back: path or {image, mask?, ref?}}. seeds/seed_count generate several seeds (one model load) and keep the best against evidence masks. Queued behind the single GPU slot; poll pipeline_status.",
             kind: StateMutating,
             undoable: false,
             schema: schema_of::<PipelineRunArgs>,
@@ -3666,6 +3677,12 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             if let Some(v) = a.reuse {
                 params.insert("reuse".into(), json!(v));
             }
+            if let Some(v) = a.detail {
+                params.insert("detail".into(), json!(v));
+            }
+            if let Some(v) = a.paint {
+                params.insert("paint".into(), json!(v));
+            }
             let primary_val = a.primary.as_ref().map(|p| match p {
                 PrimaryInput::Index(i) => json!(i),
                 PrimaryInput::View(s) => json!(s.trim().to_ascii_lowercase()),
@@ -3773,7 +3790,19 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     jp["primary"] = p;
                 }
                 let n = photos.len();
-                (jp, format!("фото: {n} (авто-режим)"))
+                let mut extra = Vec::new();
+                if a.detail.unwrap_or(true) {
+                    extra.push("крупный план h=1");
+                }
+                if a.paint.unwrap_or(false) {
+                    extra.push("paintpbr");
+                }
+                let tail = if extra.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", extra.join(", "))
+                };
+                (jp, format!("фото: {n} (авто-режим){tail}"))
             } else {
                 return Err(ToolError::new(
                     "INVALID_ARGS",

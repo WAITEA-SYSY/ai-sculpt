@@ -1,5 +1,6 @@
-"""Photo -> 3D pipeline (M2, evidence-driven): assess photos, assign roles, generate seeds, align, SDF,
-silhouette refinement over evidence-backed views, colour labels, field.
+"""Photo -> 3D pipeline (M4, evidence-driven): assess photos, assign roles, generate seeds (+ a head
+crop of a close-up photo), align, SDF, optional local h=1 head patch graft, silhouette refinement over
+evidence-backed views, colour labels, field, optional paintpbr texture.
 
 Two input modes:
   * auto (`photos`): an unordered list of photo paths (or {path, view?} hints). Every photo is assessed,
@@ -17,7 +18,7 @@ import time
 
 import numpy as np
 
-from . import evidence, exact_sdf, field_io, gen, label_ref2, mesh_fields, refine_field, regions, residuals, sil_repair, targets
+from . import detail, evidence, exact_sdf, field_io, gen, label_ref2, mesh_fields, refine_field, regions, residuals, sil_repair, targets, texture
 
 VIEWS = ("front", "left", "right", "back")
 LO = (-240, -128, -16)
@@ -90,6 +91,10 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
         rounds = 0
         sweeps = 0
         median = 0
+    detail_on = bool(params.get("detail", True))
+    detail_steps = int(params.get("detail_steps", steps))
+    detail_octree = int(params.get("detail_octree", octree))
+    paint_on = bool(params.get("paint", False))
     workers = int(params.get("workers", max(1, min(10, (os.cpu_count() or 4) - 2))))
     align_sample = int(params.get("align_sample", 300_000))
     align_rounds = int(params.get("align_rounds", 4))
@@ -127,13 +132,48 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     timings["prep"] = round(time.time() - t, 1)
     check_cancel()
 
-    # ---------------- 2. generate (batch of seeds, one model load) ----------------
+    # ---------------- 2. generate (main seeds + optional head crop of a close-up, one model load) --------
     t = time.time()
     seeds, seeds_explicit = _seed_list(params, seed)
     gen_dir = os.path.join(out_dir, "gen")
     gen_views = {v: pr["cutouts"][v] for v in observed}
-    metas = gen.generate_batch(gen_views, gen_dir, seeds, steps=steps, octree=octree, cfg=cfg,
-                               reuse=bool(params.get("reuse", True)), emit=emit_stage, cancel=cancel)
+    reuse = bool(params.get("reuse", True))
+    # close-up detail photo -> square head crop (highest quality detail photo)
+    detail_photo = None
+    detail_crop = None
+    detail_crop_info = None
+    if detail_on:
+        meta_by_idx = {m["index"]: m for m in pr.get("photos", [])}
+        cands = [p for p in assignment["photos"]
+                 if p.get("role") == "detail" and (p.get("quality") or 0.0) >= evidence.MIN_QUALITY and p["index"] in meta_by_idx]
+        cands.sort(key=lambda p: (-(p.get("quality") or 0.0), p["index"]))
+        for p in cands:
+            m = meta_by_idx[p["index"]]
+            try:
+                crop, cinfo = detail.make_head_crop(m["cutout"])
+                detail_dir = os.path.join(out_dir, "detail")
+                os.makedirs(detail_dir, exist_ok=True)
+                crop_path = os.path.join(detail_dir, "cutout.png")
+                crop.save(crop_path)
+                detail_photo = {"index": p["index"], "image": p["image"], "view": p.get("view"),
+                                "quality": p.get("quality"), "crop_path": crop_path, "crop": cinfo}
+                detail_crop = crop
+                detail_crop_info = cinfo
+                break
+            except Exception as e:  # noqa: BLE001
+                detail_photo = {"index": p["index"], "image": p["image"], "error": f"{type(e).__name__}: {e}"}
+    groups = [{"tag": "main", "views": gen_views, "out_dir": gen_dir, "seeds": seeds, "steps": steps,
+               "octree": octree, "cfg": cfg, "reuse": reuse}]
+    if detail_crop is not None:
+        groups.append({"tag": "detail", "views": {"front": detail_crop}, "out_dir": os.path.join(out_dir, "detail", "gen"),
+                       "seeds": [int(seed)], "steps": detail_steps, "octree": detail_octree, "cfg": cfg, "reuse": reuse})
+    all_metas = gen.generate_many(groups, emit=emit_stage, cancel=cancel)
+    metas = all_metas["main"]
+    detail_meta = all_metas.get("detail", {}).get(int(seed))
+    if detail_meta is not None:
+        # the head crop was generated: store its decoded mesh alongside the detail metadata
+        detail_meta = dict(detail_meta)
+        detail_meta["tag"] = "detail"
     timings["generate"] = round(time.time() - t, 1)
     check_cancel()
 
@@ -184,6 +224,51 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     timings["exact"] = round(time.time() - t, 1)
     check_cancel()
 
+    # ---------------- 5b. close-up detail: local h=1 head patch + graft (M4) ----------------
+    t = time.time()
+    detail_info = {"available": False}
+    patch_state = None
+    if detail_on:
+        if detail_meta is None:
+            why = (detail_photo or {}).get("error") or "no usable close-up photo"
+            detail_info = {"available": False, "reason": why}
+        else:
+            emit_stage("detail", 0.05, "крупный план: выравнивание головы и локальный h=1 патч")
+            try:
+                Vh, Fh = mesh_fields.load_mesh(detail_meta["mesh_obj"])
+                f_mask = residuals.model_mask(phi, lo, h, "front")
+                l_mask = residuals.model_mask(phi, lo, h, "left")
+                Vhw, Fhw, ainfo = detail.align_head_mesh(Vh, Fh, phi, lo, h, f_mask, side_mask=l_mask, verbose=False)
+                emit_stage("detail", 0.25, f"голова выровнена (front IoU {ainfo['front_iou']}, side IoU {ainfo.get('side_iou')})")
+                phi_patch, lo_patch, pinfo = detail.build_patch(Vhw, Fhw, workers=workers, emit=emit_stage)
+                emit_stage("detail", 0.82, "прививка патча в поле")
+                phi_g, ginfo = detail.graft_patch(phi, lo, h, phi_patch, lo_patch, Vhw)
+                T_guard, _, _ = targets.build(geom_masks, verbose=False, views=geom)
+                tguard = {v: np.asarray(T_guard[v], dtype=bool) for v in geom}
+                rb = residuals.report((phi, lo, h), tguard, views=geom)
+                ra = residuals.report((phi_g, lo, h), tguard, views=geom)
+                mb = float(np.mean([rb[v]["iou"] for v in geom]))
+                ma = float(np.mean([ra[v]["iou"] for v in geom]))
+                ginfo["target_iou_before"] = round(mb, 4)
+                ginfo["target_iou_after"] = round(ma, 4)
+                if ginfo.get("applied") and ma >= mb - 0.012:
+                    phi = phi_g
+                    ginfo["applied"] = True
+                    patch_state = {"phi": phi_patch, "lo": lo_patch, "pinfo": pinfo, "align": ainfo}
+                elif ginfo.get("applied"):
+                    ginfo["applied"] = False
+                    ginfo["reason"] = "graft would drop the mean target IoU"
+                detail_info = {"available": True, "photo": detail_photo,
+                               "gen": {k: detail_meta.get(k) for k in ("verts", "faces", "watertight", "steps", "octree", "seed", "cached", "sampling_s", "seconds_total")},
+                               "align": ainfo, "patch": pinfo, "graft": ginfo}
+                msg = f"патч h=1: {pinfo['shape']} ячеек; " + ("привит в основное поле" if ginfo.get("applied") else f"не привит ({ginfo.get('reason', '?')})")
+                emit_stage("detail", 1.0, msg)
+            except Exception as e:  # noqa: BLE001
+                detail_info = {"available": False, "error": f"{type(e).__name__}: {e}", "photo": detail_photo}
+                emit_stage("detail", 1.0, f"детальный патч не построен: {type(e).__name__}")
+    timings["detail"] = round(time.time() - t, 1)
+    check_cancel()
+
     # ---------------- 6. silhouette refinement (evidence-backed views only) ----------------
     t = time.time()
     T, _, _ = targets.build(geom_masks, verbose=False, views=geom)
@@ -229,6 +314,46 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     styles = regions.default_styles()
     labels, lstats = label_ref2.compute_labels(phi, lo, h, refs_dir, regions_tbl, styles, verbose=False,
                                                views=observed)
+    patch_path, patch_bytes, patch_fld = None, 0, None
+    if patch_state is not None:
+        t_p = time.time()
+        emit_stage("label", 0.70, "colour-class labels: локальный h=1 патч")
+        # the patch inherits the region labels of the main field (nearest labelled surface cell in
+        # 3D) so its semantic regions match the main model; band cells are filled from the nearest
+        # labelled surface cell, like label_ref2 does.
+        from scipy import ndimage as _nd
+        from scipy.spatial import cKDTree as _KD
+        surf_m = np.abs(phi) <= 1.5 * h
+        mi = np.argwhere(surf_m)
+        mpts = (mi + lo) * h
+        mlab = labels[surf_m]
+        okm = mlab > 0
+        tree_m = _KD(mpts[okm])
+        pp = patch_state["phi"]
+        plo = patch_state["lo"]
+        surf_p = np.abs(pp) <= 1.5 * detail.PATCH_H
+        pi = np.argwhere(surf_p)
+        ppts = (pi + plo) * detail.PATCH_H
+        _, jj = tree_m.query(ppts, k=1, workers=-1)
+        labs_p = np.zeros(pp.shape, dtype=np.uint16)
+        labs_p[surf_p] = mlab[okm][jj]
+        src_mask = np.ones(pp.shape, dtype=bool)
+        src_mask[surf_p] = labs_p[surf_p] == 0
+        ind = _nd.distance_transform_edt(src_mask, return_distances=False, return_indices=True)
+        labs_p = labs_p[ind[0], ind[1], ind[2]]
+        del ind, src_mask
+        vals, cnts = np.unique(labs_p[surf_p], return_counts=True)
+        names_p = {r["id"]: r["name"] for r in regions_tbl}
+        hist_p = [(names_p.get(int(a), str(int(a))), int(b)) for a, b in sorted(zip(vals, cnts), key=lambda t: -t[1])]
+        lstats_p = {"source": "main_nearest", "surface_labels": hist_p, "seconds": round(time.time() - t_p, 1)}
+        patch_fld = field_io.field_from_dense(pp, labs_p, plo, detail.PATCH_H, band, regions_tbl, styles)
+        patch_path = os.path.join(out_dir, name + "_head.field")
+        patch_bytes = field_io.write_field(patch_path, patch_fld)
+        patch_state["pinfo"]["labels"] = lstats_p
+        patch_state["pinfo"]["field"] = patch_path
+        patch_state["pinfo"]["field_bytes"] = int(patch_bytes)
+        patch_state["pinfo"]["field_stats"] = {"regions": len(regions_tbl), "band_blocks": len(patch_fld["band_blocks"]),
+                                                "solid_blocks": len(patch_fld["solid"])}
     emit_stage("label", 1.0, "labels done")
     timings["label"] = round(time.time() - t, 1)
     check_cancel()
@@ -241,6 +366,38 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     field_path = os.path.join(out_dir, name + ".field")
     nbytes = field_io.write_field(field_path, fld)
     timings["write"] = round(time.time() - t, 1)
+
+    # ---------------- 9. optional paintpbr texture (Hunyuan3D-2.1, worker) ----------------
+    t = time.time()
+    if paint_on:
+        pout = {"requested": True}
+        try:
+            emit_stage("texture", 0.05, "paintpbr: проверка окружения")
+            paint_dir = os.path.join(out_dir, "paint")
+            os.makedirs(paint_dir, exist_ok=True)
+            in_obj = os.path.join(paint_dir, "input.obj")
+            import trimesh as _trimesh
+            _trimesh.Trimesh(Vw, Fw, process=False).export(in_obj)
+            prim_slot = next((v for v, i in assignment["slot_indices"].items() if i == assignment.get("primary")), None)
+            prim_img = None
+            if prim_slot is not None:
+                cand = os.path.join(cut_dir, prim_slot + ".png")
+                if os.path.isfile(cand):
+                    prim_img = cand
+            if prim_img is None:
+                prim_img = assignment.get("primary_photo")
+            pout = texture.run_paint(in_obj, prim_img, paint_dir, timeout=int(params.get("paint_timeout", 600)),
+                                     cancel=cancel, emit=emit_stage)
+            if pout.get("mode") == "cancelled":
+                raise Cancelled()
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            pout = {"requested": True, "mode": "error", "reason": f"{type(e).__name__}: {e}"}
+        paint_info = pout
+    else:
+        paint_info = {"requested": False, "mode": "off"}
+    timings["texture"] = round(time.time() - t, 1)
 
     def iou_dict(r):
         d = {v: round(float(r[v]["iou"]), 4) for v in geom}
@@ -285,6 +442,7 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     report = {
         "name": name, "field": field_path, "field_bytes": int(nbytes), "h_mm": h, "band": band,
         "mode": pr["mode"], "refine_mode": refine_mode,
+        "detail": detail_info, "paintpbr": paint_info,
         "views_present": observed, "views_mirrored": mirrored, "views_fallback": mirrored, "views_geom": geom,
         "symmetric": bool(assignment.get("symmetric")),
         "primary": {"index": assignment.get("primary"), "photo": assignment.get("primary_photo"),
@@ -296,7 +454,8 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
         "prep": pr["info"],
         "params": {"steps": steps, "seed": seed, "seeds": seeds, "octree": octree, "cfg": cfg, "refine": refine_mode,
                    "rounds": rounds, "relax": relax, "sweeps": sweeps, "blur": blur, "median": median, "workers": workers,
-                   "h": h, "band": band, "align_sample": align_sample, "align_rounds": align_rounds},
+                   "h": h, "band": band, "align_sample": align_sample, "align_rounds": align_rounds,
+                   "detail": detail_on, "detail_steps": detail_steps, "detail_octree": detail_octree, "paint": paint_on},
         "generate": meta_w, "orientation": oinfo, "fit": fitinfo, "exact": einfo,
         "timings_s": timings, "total_s": round(time.time() - t_all, 1),
         "silhouette_raw": raw_fin,

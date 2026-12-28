@@ -13,6 +13,7 @@
 pub mod job;
 pub mod models;
 pub mod neuro;
+pub mod paint;
 pub mod photo;
 pub mod refine;
 

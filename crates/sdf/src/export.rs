@@ -69,8 +69,35 @@ pub fn write_glb(path: impl AsRef<Path>, mesh: &Mesh) -> io::Result<()> {
     std::fs::write(path, bytes)
 }
 
+/// Like [`write_glb`], with per-vertex sRGB albedo colours embedded as `COLOR_0`
+/// (normalized VEC4 unsigned bytes, alpha = 255). `colors.len()` must equal
+/// `mesh.positions.len()`.
+pub fn write_glb_vertex_colors(
+    path: impl AsRef<Path>,
+    mesh: &Mesh,
+    colors: &[[u8; 3]],
+) -> io::Result<()> {
+    let bytes = glb_bytes_vertex_colors(mesh, colors)?;
+    std::fs::write(path, bytes)
+}
+
+/// Same as [`write_glb_vertex_colors`], returning the `.glb` bytes in memory.
+pub fn glb_bytes_vertex_colors(mesh: &Mesh, colors: &[[u8; 3]]) -> io::Result<Vec<u8>> {
+    if colors.len() != mesh.positions.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vertex colour count does not match the vertex count",
+        ));
+    }
+    glb_bytes_impl(mesh, Some(colors))
+}
+
 /// Same as [`write_glb`], returning the `.glb` bytes in memory (for the web UI).
 pub fn glb_bytes(mesh: &Mesh) -> io::Result<Vec<u8>> {
+    glb_bytes_impl(mesh, None)
+}
+
+fn glb_bytes_impl(mesh: &Mesh, colors: Option<&[[u8; 3]]>) -> io::Result<Vec<u8>> {
     if mesh.triangles.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -80,7 +107,9 @@ pub fn glb_bytes(mesh: &Mesh) -> io::Result<Vec<u8>> {
     let normals = vertex_normals(mesh);
     let n_verts = mesh.positions.len();
     let n_idx = mesh.triangles.len() * 3;
-    let mut bin: Vec<u8> = Vec::with_capacity(n_verts * 24 + n_idx * 4);
+    let has_col = colors.is_some();
+    let col_bytes = if has_col { n_verts * 4 } else { 0 };
+    let mut bin: Vec<u8> = Vec::with_capacity(n_verts * 24 + col_bytes + n_idx * 4);
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     for p in &mesh.positions {
@@ -96,6 +125,11 @@ pub fn glb_bytes(mesh: &Mesh) -> io::Result<Vec<u8>> {
             bin.extend_from_slice(&f.to_le_bytes());
         }
     }
+    if let Some(cols) = colors {
+        for c in cols {
+            bin.extend_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
     for t in &mesh.triangles {
         for &i in t {
             bin.extend_from_slice(&i.to_le_bytes());
@@ -107,30 +141,62 @@ pub fn glb_bytes(mesh: &Mesh) -> io::Result<Vec<u8>> {
     let pos_bytes = n_verts * 12;
     let nrm_bytes = n_verts * 12;
     let idx_bytes = n_idx * 4;
+    let idx_off = pos_bytes + nrm_bytes + col_bytes;
     let fmt3 = |v: Vec3| format!("[{:.6},{:.6},{:.6}]", v.x, v.y, v.z);
+    let (attrs, views, accessors) = if has_col {
+        (
+            "{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":2}",
+            format!(
+                "{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{pos_bytes},\"target\":34962}},\
+                 {{\"buffer\":0,\"byteOffset\":{pos_bytes},\"byteLength\":{nrm_bytes},\"target\":34962}},\
+                 {{\"buffer\":0,\"byteOffset\":{col_off},\"byteLength\":{col_bytes},\"target\":34962}},\
+                 {{\"buffer\":0,\"byteOffset\":{idx_off},\"byteLength\":{idx_bytes},\"target\":34963}}",
+                col_off = pos_bytes + nrm_bytes,
+            ),
+            format!(
+                "{{\"bufferView\":0,\"componentType\":5126,\"count\":{nv},\"type\":\"VEC3\",\"min\":{min},\"max\":{max}}},\
+                 {{\"bufferView\":1,\"componentType\":5126,\"count\":{nv},\"type\":\"VEC3\"}},\
+                 {{\"bufferView\":2,\"componentType\":5121,\"normalized\":true,\"count\":{nv},\"type\":\"VEC4\"}},\
+                 {{\"bufferView\":3,\"componentType\":5125,\"count\":{nidx},\"type\":\"SCALAR\"}}",
+                nv = n_verts,
+                nidx = n_idx,
+                min = fmt3(min),
+                max = fmt3(max),
+            ),
+        )
+    } else {
+        (
+            "{\"POSITION\":0,\"NORMAL\":1}",
+            format!(
+                "{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{pos_bytes},\"target\":34962}},\
+                 {{\"buffer\":0,\"byteOffset\":{pos_bytes},\"byteLength\":{nrm_bytes},\"target\":34962}},\
+                 {{\"buffer\":0,\"byteOffset\":{idx_off},\"byteLength\":{idx_bytes},\"target\":34963}}",
+            ),
+            format!(
+                "{{\"bufferView\":0,\"componentType\":5126,\"count\":{nv},\"type\":\"VEC3\",\"min\":{min},\"max\":{max}}},\
+                 {{\"bufferView\":1,\"componentType\":5126,\"count\":{nv},\"type\":\"VEC3\"}},\
+                 {{\"bufferView\":2,\"componentType\":5125,\"count\":{nidx},\"type\":\"SCALAR\"}}",
+                nv = n_verts,
+                nidx = n_idx,
+                min = fmt3(min),
+                max = fmt3(max),
+            ),
+        )
+    };
     let json = format!(
         concat!(
             "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"ai-sculpt\"}},",
             "\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}],",
-            "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1}},\"indices\":2,\"mode\":4}}]}}],",
+            "\"meshes\":[{{\"primitives\":[{{\"attributes\":{attrs},\"indices\":{idx_acc},\"mode\":4}}]}}],",
             "\"buffers\":[{{\"byteLength\":{bin_len}}}],",
-            "\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":{pos_len},\"target\":34962}},",
-            "{{\"buffer\":0,\"byteOffset\":{nrm_off},\"byteLength\":{nrm_len},\"target\":34962}},",
-            "{{\"buffer\":0,\"byteOffset\":{idx_off},\"byteLength\":{idx_len},\"target\":34963}}],",
-            "\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":{nv},\"type\":\"VEC3\",\"min\":{min},\"max\":{max}}},",
-            "{{\"bufferView\":1,\"componentType\":5126,\"count\":{nv},\"type\":\"VEC3\"}},",
-            "{{\"bufferView\":2,\"componentType\":5125,\"count\":{nidx},\"type\":\"SCALAR\"}}]}}"
+            "\"bufferViews\":[{views}],",
+            "\"accessors\":[{accessors}]}}"
         ),
+        attrs = attrs,
+        idx_acc = if has_col { 3 } else { 2 },
         bin_len = bin.len(),
-        pos_len = pos_bytes,
-        nrm_off = pos_bytes,
-        nrm_len = nrm_bytes,
-        idx_off = pos_bytes + nrm_bytes,
-        idx_len = idx_bytes,
-        nv = n_verts,
-        nidx = n_idx,
-        min = fmt3(min),
-        max = fmt3(max),
+        views = views,
+        accessors = accessors,
     );
     let mut jbytes = json.into_bytes();
     while !jbytes.len().is_multiple_of(4) {
@@ -148,4 +214,46 @@ pub fn glb_bytes(mesh: &Mesh) -> io::Result<Vec<u8>> {
     out.extend_from_slice(&[0x42, 0x49, 0x4E, 0x00]);
     out.extend_from_slice(&bin);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tetra() -> Mesh {
+        Mesh {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(0.0, 0.0, 10.0),
+            ],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        }
+    }
+
+    #[test]
+    fn glb_stays_valid_and_vertex_colours_add_color_0() {
+        let mesh = tetra();
+        let plain = glb_bytes(&mesh).unwrap();
+        assert_eq!(&plain[..4], b"glTF");
+        let jlen = u32::from_le_bytes(plain[12..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&plain[20..20 + jlen]).unwrap();
+        assert!(!json.contains("COLOR_0"), "{json}");
+        assert!(json.contains("\"indices\":2"), "{json}");
+
+        let cols = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+        let colored = glb_bytes_vertex_colors(&mesh, &cols).unwrap();
+        let jlen = u32::from_le_bytes(colored[12..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&colored[20..20 + jlen]).unwrap();
+        assert!(json.contains("\"COLOR_0\":2"), "{json}");
+        assert!(json.contains("5121"), "{json}");
+        assert!(json.contains("normalized\":true"), "{json}");
+        assert!(json.contains("\"indices\":3"), "{json}");
+        // 4 vertices * 4 bytes of RGBA colours are present in the binary chunk
+        let bin_len = colored.len() - (20 + jlen + 8);
+        assert_eq!(bin_len, 4 * 12 + 4 * 12 + 4 * 4 + 4 * 3 * 4);
+        // wrong colour count is rejected
+        assert!(glb_bytes_vertex_colors(&mesh, &cols[..2]).is_err());
+    }
 }
