@@ -586,7 +586,7 @@ const state = {
 
 // ---------- three.js scene ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(1); // DPR 1: a 5M-triangle model at DPR 2 doubled the fragment load for no real gain
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -607,6 +607,13 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.09;
 controls.minDistance = 0.02;
 controls.maxDistance = 6;
+
+// On-demand rendering: redraw only when something actually changed (camera controls, colours,
+// lighting, selection, resize, ...). Previously a multi-million-triangle model was re-rendered
+// on every animation frame, keeping the GPU busy (and the fans loud) while the studio sat idle.
+let renderFrames = 2;
+function requestRender(frames = 2) { renderFrames = Math.max(renderFrames, frames); }
+controls.addEventListener('change', () => requestRender(2));
 
 const hemiLight = new THREE.HemisphereLight(0xffffff, 0x2a2d36, 0.55);
 scene.add(hemiLight);
@@ -652,6 +659,7 @@ function placeRing(pointMm, normal, erase) {
   ring.scale.setScalar(state.brushRadius / 1000);
   ring.material.color.setHex(erase ? 0xff6a5a : 0xffb057);
   ring.visible = true;
+  requestRender(2);
 }
 
 // PBR material with per-vertex colour, roughness and metalness attributes.
@@ -684,6 +692,7 @@ function resize() {
   renderer.setSize(w, h);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  requestRender(2);
 }
 window.addEventListener('resize', resize);
 // The viewport area is resized by splitters/maximize, not only by the window.
@@ -703,6 +712,7 @@ function frameDir(dir, zoom = 1.0) {
   controls.minDistance = radius * 0.25;
   controls.maxDistance = radius * 12;
   controls.update();
+  requestRender(2);
 }
 function setView(name) {
   const dir = VIEW_DIRS[name] || VIEW_DIRS.iso;
@@ -715,12 +725,16 @@ function animate() {
     state.brushDirty = false;
     applyColors();
   }
-  controls.update();
-  renderer.render(scene, camera);
+  if (controls.update()) renderFrames = Math.max(renderFrames, 1);
+  if (renderFrames > 0) {
+    renderFrames--;
+    renderer.render(scene, camera);
+  }
 }
 
 // ---------- lights / material / surface ----------
 function applyLighting(name) {
+  requestRender(2);
   const p = LIGHTING[name] || LIGHTING.studio;
   state.lighting = name;
   scene.background.setHex(p.bg);
@@ -749,6 +763,7 @@ function applyLighting(name) {
 }
 
 function applyMaterial() {
+  requestRender(2);
   const m = MATERIALS[state.material] || MATERIALS.clay;
   uRoughMul.value = m.roughMul;
   uMetalOverride.value = m.metal;
@@ -911,7 +926,9 @@ async function loadModel() {
     if (state.evidence) for (let i = 0; i < n; i++) evAttr[i] = state.evidence[i];
     geom.setAttribute('aEvidence', new THREE.BufferAttribute(evAttr, 1));
     found.material = material;
-    found.castShadow = true;
+    const heavyModel = n > 1_200_000;
+    // heavy pipeline models skip the shadow pass (the whole geometry would be drawn twice per frame)
+    found.castShadow = !heavyModel;
     found.receiveShadow = true;
     found.frustumCulled = false;
     modelRoot.add(gltf.scene);
@@ -1053,6 +1070,7 @@ async function rebuildTexture() {
 }
 
 function rebuildBase() {
+  requestRender(2);
   const n = state.labels ? state.labels.length : 0;
   if (!n || !state.meta) return;
   state.baseColor = new Float32Array(n * 3);
@@ -1090,6 +1108,7 @@ function rebuildBase() {
 }
 
 function applyColors() {
+  requestRender(2);
   if (!state.geometry || !state.labels || !state.baseColor) return;
   const n = state.labels.length;
   const col = state.geometry.attributes.color.array;
@@ -1577,6 +1596,7 @@ function setSelMode(mode) {
     ? 'Кисть: ЛКМ по модели — рисовать · Alt — стереть · Shift или ЛКМ вне модели — вращать · ПКМ — сдвиг · колесо — масштаб'
     : 'ЛКМ — вращение · колесо — масштаб · ПКМ — сдвиг · клик по детали — выделить';
   if (!state.brushMode) ring.visible = false;
+  requestRender(2);
 }
 
 for (const b of $('selModeSeg').querySelectorAll('button')) {
@@ -1587,6 +1607,7 @@ $('brushRadius').addEventListener('input', () => {
   $('brushRadiusVal').textContent = String(state.brushRadius);
   if (state.selection && state.selection.kind === 'brush') deriveBrushSelection();
   if (ring.visible) ring.scale.setScalar(state.brushRadius / 1000);
+  requestRender(2);
 });
 $('brushErase').addEventListener('click', () => {
   state.brushErase = !state.brushErase;

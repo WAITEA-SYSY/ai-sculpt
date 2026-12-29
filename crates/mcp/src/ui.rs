@@ -122,6 +122,7 @@ impl UiHandle {
         self.state.local_gen.fetch_add(1, Ordering::Relaxed);
         history_reset(&self.state, 0);
         touch_local(&self.state);
+        remember_clean_open(&self.state, path);
         Ok(())
     }
 
@@ -180,6 +181,178 @@ pub(crate) struct UiState {
     pub(crate) builtin_agent: AtomicBool,
     /// True while the built-in agent is working on a chat message.
     pub(crate) agent_busy: AtomicBool,
+    /// Identity of a freshly opened, not-yet-edited library model: the display mesh cache
+    /// (`<out>/ui_cache/`) is only valid while this token matches the current view.
+    clean_open: Mutex<Option<CleanOpen>>,
+}
+
+/// Freshly opened library model: path + file stamp + the session revision/generation it was
+/// opened at (any edit changes `rev`/`stamp` and disables the display cache).
+#[derive(Clone)]
+struct CleanOpen {
+    path: PathBuf,
+    mtime_ms: u64,
+    size: u64,
+    rev: u32,
+    stamp: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let md = fs::metadata(path).ok()?;
+    let mtime_ms = md
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    Some((mtime_ms, md.len()))
+}
+
+fn remember_clean_open(state: &UiState, path: &Path) {
+    let (mtime_ms, size) = file_stamp(path).unwrap_or((0, 0));
+    let rev = lock_session(&state.shared).doc.current_id();
+    let stamp = state.local_gen.load(Ordering::Relaxed);
+    if let Ok(mut c) = state.clean_open.lock() {
+        *c = Some(CleanOpen {
+            path: path.to_path_buf(),
+            mtime_ms,
+            size,
+            rev,
+            stamp,
+        });
+    }
+}
+
+fn forget_clean_open(state: &UiState) {
+    if let Ok(mut c) = state.clean_open.lock() {
+        *c = None;
+    }
+}
+
+/// Disk-cache id of the unedited library model currently shown (display mesh + sidecars).
+fn clean_cache_id(state: &UiState, view: &View) -> Option<String> {
+    if view.published {
+        return None;
+    }
+    let path = lock_session(&state.shared).model_path.clone()?;
+    let (mtime_ms, size) = file_stamp(&path)?;
+    let co = state.clean_open.lock().ok()?.clone()?;
+    if co.path != path
+        || co.mtime_ms != mtime_ms
+        || co.size != size
+        || co.rev != view.rev
+        || co.stamp != view.stamp
+    {
+        return None;
+    }
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    Some(format!("{stem}_{mtime_ms:x}_{size:x}"))
+}
+
+fn ui_cache_read(state: &UiState, name: &str) -> Option<Vec<u8>> {
+    fs::read(state.out_dir.join("ui_cache").join(name)).ok()
+}
+
+fn ui_cache_write(state: &UiState, name: &str, bytes: &[u8]) {
+    let dir = state.out_dir.join("ui_cache");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join(name), bytes);
+}
+
+/// Maximum triangle count of the display mesh served to the browser (`/api/mesh.glb`).
+/// Pipeline models extracted from a dense field reach 3-5 M triangles; that is slow to load and
+/// expensive to draw in the browser. The served copy is vertex-clustered down to this budget; the
+/// `.field` itself is untouched (exports use the full mesh). Per-vertex sidecar endpoints
+/// (`labels.bin`, `albedo.bin`, `evidence.bin`) are computed for the same display mesh.
+const DISPLAY_MAX_TRIS: usize = 1_200_000;
+
+/// Vertex-clustered decimation: merge vertices on a cubic grid whose cell grows until the
+/// triangle count fits `max_tris`; each kept vertex is the mean position of its cluster.
+fn decimate_display(mesh: &Mesh, max_tris: usize) -> Mesh {
+    if mesh.triangles.len() <= max_tris || mesh.positions.is_empty() {
+        return mesh.clone();
+    }
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for p in &mesh.positions {
+        let a = p.to_array();
+        for k in 0..3 {
+            mn[k] = mn[k].min(a[k]);
+            mx[k] = mx[k].max(a[k]);
+        }
+    }
+    let diag = ((mx[0] - mn[0]).powi(2) + (mx[1] - mn[1]).powi(2) + (mx[2] - mn[2]).powi(2))
+        .sqrt()
+        .max(1e-6);
+    let mut cell = diag / 512.0;
+    for _ in 0..16 {
+        let out = cluster_mesh(mesh, cell);
+        if out.triangles.len() <= max_tris {
+            return out;
+        }
+        cell *= 1.3;
+    }
+    cluster_mesh(mesh, cell)
+}
+
+fn cluster_mesh(mesh: &Mesh, cell: f32) -> Mesh {
+    use std::collections::{HashMap, HashSet};
+    let inv = 1.0 / cell.max(1e-9);
+    let mut map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(mesh.positions.len() / 2);
+    let mut sums: Vec<[f64; 3]> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
+    let mut remap: Vec<u32> = Vec::with_capacity(mesh.positions.len());
+    for p in &mesh.positions {
+        let a = p.to_array();
+        let key = (
+            (a[0] * inv).floor() as i32,
+            (a[1] * inv).floor() as i32,
+            (a[2] * inv).floor() as i32,
+        );
+        let idx = match map.get(&key) {
+            Some(&i) => i,
+            None => {
+                let i = sums.len() as u32;
+                map.insert(key, i);
+                sums.push([0.0; 3]);
+                counts.push(0);
+                i
+            }
+        };
+        let s = &mut sums[idx as usize];
+        s[0] += a[0] as f64;
+        s[1] += a[1] as f64;
+        s[2] += a[2] as f64;
+        counts[idx as usize] += 1;
+        remap.push(idx);
+    }
+    let positions: Vec<Vec3> = sums
+        .iter()
+        .zip(&counts)
+        .map(|(s, &c)| {
+            let c = c.max(1) as f64;
+            Vec3::new((s[0] / c) as f32, (s[1] / c) as f32, (s[2] / c) as f32)
+        })
+        .collect();
+    let mut seen: HashSet<[u32; 3]> = HashSet::with_capacity(mesh.triangles.len() / 2);
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(mesh.triangles.len() / 2 + 16);
+    for t in &mesh.triangles {
+        let a = remap[t[0] as usize];
+        let b = remap[t[1] as usize];
+        let c = remap[t[2] as usize];
+        if a == b || b == c || a == c {
+            continue;
+        }
+        let mut k = [a, b, c];
+        k.sort_unstable();
+        if seen.insert(k) {
+            triangles.push([a, b, c]);
+        }
+    }
+    Mesh {
+        positions,
+        triangles,
+    }
 }
 
 /// Undo timeline: revision ids of the local document the user has visited
@@ -382,7 +555,7 @@ fn current_mesh(state: &UiState) -> Option<Arc<Mesh>> {
     }
     let grid = cache.grid.clone()?;
     drop(cache);
-    let mesh = Arc::new(grid.extract_mesh());
+    let mesh = Arc::new(decimate_display(&grid.extract_mesh(), DISPLAY_MAX_TRIS));
     let mut cache = lock_view(state);
     if cache.key == Some(key) {
         cache.mesh = Some(mesh.clone());
@@ -735,6 +908,7 @@ fn open_model(state: &UiState, id: &str) -> Result<Value, String> {
     state.local_gen.fetch_add(1, Ordering::Relaxed);
     history_reset(state, 0);
     touch_local(state);
+    remember_clean_open(state, &path);
     Ok(
         json!({"ok": true, "name": name, "regions": regions, "refs": refs, "path": path.to_string_lossy().replace('\\', "/")}),
     )
@@ -750,6 +924,7 @@ fn new_model(state: &UiState, cell_mm: Option<f32>) -> Value {
     state.local_gen.fetch_add(1, Ordering::Relaxed);
     history_reset(state, 0);
     touch_local(state);
+    forget_clean_open(state);
     json!({"ok": true, "cell_mm": h})
 }
 
@@ -769,6 +944,7 @@ fn save_model(state: &UiState, name: &str) -> Result<Value, String> {
     let _ = save_refs_sidecar(&s.doc, &path);
     s.model_path = Some(path.clone());
     drop(s);
+    forget_clean_open(state);
     let clean = library::sanitize_name(name).unwrap_or_default();
     let id = format!("models/{clean}.field");
     let _ = fs::remove_file(library::preview_file(&state.out_dir, &id));
@@ -1343,44 +1519,75 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
             }))
         }
         ("GET", "/api/mesh.glb") => {
+            let view = current_view(state);
+            let cache_id = clean_cache_id(state, &view);
+            if let Some(id) = &cache_id
+                && let Some(bytes) = ui_cache_read(state, &format!("{id}.glb"))
+            {
+                return HttpReply::Bytes {
+                    content_type: "model/gltf-binary",
+                    body: bytes,
+                    rev: Some(view.rev),
+                };
+            }
             let Some(mesh) = current_mesh(state) else {
                 return HttpReply::Empty;
             };
             if mesh.triangles.is_empty() {
                 return HttpReply::Empty;
             }
-            let rev = lock_view(state).key.map(|k| k.0);
             match glb_bytes(&mesh) {
-                Ok(bytes) => HttpReply::Bytes {
-                    content_type: "model/gltf-binary",
-                    body: bytes,
-                    rev,
-                },
+                Ok(bytes) => {
+                    if let Some(id) = &cache_id {
+                        ui_cache_write(state, &format!("{id}.glb"), &bytes);
+                    }
+                    HttpReply::Bytes {
+                        content_type: "model/gltf-binary",
+                        body: bytes,
+                        rev: Some(view.rev),
+                    }
+                }
                 Err(_) => HttpReply::Empty,
             }
         }
         ("GET", "/api/labels.bin") => {
             let view = current_view(state);
-            let Some(mesh) = current_mesh(state) else {
-                return HttpReply::Empty;
+            {
+                let cache = lock_view(state);
+                if let Some(l) = &cache.labels {
+                    return HttpReply::Bytes {
+                        content_type: "application/octet-stream",
+                        body: l.as_ref().clone(),
+                        rev: Some(view.rev),
+                    };
+                }
+            }
+            let cache_id = clean_cache_id(state, &view);
+            let cached = cache_id
+                .as_deref()
+                .and_then(|id| ui_cache_read(state, &format!("{id}.labels")));
+            let bytes = match cached {
+                Some(b) => b,
+                None => {
+                    let Some(mesh) = current_mesh(state) else {
+                        return HttpReply::Empty;
+                    };
+                    let mut bytes = Vec::with_capacity(mesh.positions.len() * 2);
+                    for p in &mesh.positions {
+                        let id = region_label_at(&view.grid, p.to_array());
+                        bytes.extend_from_slice(&id.to_le_bytes());
+                    }
+                    if let Some(id) = &cache_id {
+                        ui_cache_write(state, &format!("{id}.labels"), &bytes);
+                    }
+                    bytes
+                }
             };
-            let mut cache = lock_view(state);
-            if let Some(l) = &cache.labels {
-                return HttpReply::Bytes {
-                    content_type: "application/octet-stream",
-                    body: l.as_ref().clone(),
-                    rev: Some(view.rev),
-                };
-            }
-            let mut bytes = Vec::with_capacity(mesh.positions.len() * 2);
-            for p in &mesh.positions {
-                let id = region_label_at(&view.grid, p.to_array());
-                bytes.extend_from_slice(&id.to_le_bytes());
-            }
-            cache.labels = Some(Arc::new(bytes.clone()));
+            let arc = Arc::new(bytes);
+            lock_view(state).labels = Some(arc.clone());
             HttpReply::Bytes {
                 content_type: "application/octet-stream",
-                body: bytes,
+                body: arc.as_ref().clone(),
                 rev: Some(view.rev),
             }
         }
@@ -1388,9 +1595,6 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
             // per-vertex evidence states (0 confirmed, 1 disputed, 2 synthetic, 3 hidden) of the
             // opened photo-pipeline model; 204 when the model has no evidence sidecar
             let view = current_view(state);
-            let Some(mesh) = current_mesh(state) else {
-                return HttpReply::Empty;
-            };
             {
                 let cache = lock_view(state);
                 if let Some(e) = &cache.evidence {
@@ -1401,6 +1605,21 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                     };
                 }
             }
+            let cache_id = clean_cache_id(state, &view);
+            if let Some(id) = &cache_id
+                && let Some(b) = ui_cache_read(state, &format!("{id}.evidence"))
+            {
+                let arc = Arc::new(b);
+                lock_view(state).evidence = Some(arc.clone());
+                return HttpReply::Bytes {
+                    content_type: "application/octet-stream",
+                    body: arc.as_ref().clone(),
+                    rev: Some(view.rev),
+                };
+            }
+            let Some(mesh) = current_mesh(state) else {
+                return HttpReply::Empty;
+            };
             let Some(path) = evidence_sidecar_path(state, &view) else {
                 return HttpReply::Empty;
             };
@@ -1415,9 +1634,11 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                     summary.cell_h,
                 ));
             }
+            if let Some(id) = &cache_id {
+                ui_cache_write(state, &format!("{id}.evidence"), &bytes);
+            }
             let arc = Arc::new(bytes);
-            let mut cache = lock_view(state);
-            cache.evidence = Some(arc.clone());
+            lock_view(state).evidence = Some(arc.clone());
             HttpReply::Bytes {
                 content_type: "application/octet-stream",
                 body: arc.as_ref().clone(),
@@ -1428,9 +1649,6 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
             // per-vertex photo-projected albedo (sRGB, 3 bytes per vertex) of the opened
             // photo-pipeline model; 204 when the model has no albedo sidecar
             let view = current_view(state);
-            let Some(mesh) = current_mesh(state) else {
-                return HttpReply::Empty;
-            };
             {
                 let cache = lock_view(state);
                 if let Some(a) = &cache.albedo {
@@ -1441,6 +1659,21 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                     };
                 }
             }
+            let cache_id = clean_cache_id(state, &view);
+            if let Some(id) = &cache_id
+                && let Some(b) = ui_cache_read(state, &format!("{id}.albedo"))
+            {
+                let arc = Arc::new(b);
+                lock_view(state).albedo = Some(arc.clone());
+                return HttpReply::Bytes {
+                    content_type: "application/octet-stream",
+                    body: arc.as_ref().clone(),
+                    rev: Some(view.rev),
+                };
+            }
+            let Some(mesh) = current_mesh(state) else {
+                return HttpReply::Empty;
+            };
             let Some(path) = albedo_sidecar_path(state, &view) else {
                 return HttpReply::Empty;
             };
@@ -1453,9 +1686,11 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
                     .unwrap_or([128, 128, 128]);
                 bytes.extend_from_slice(&c);
             }
+            if let Some(id) = &cache_id {
+                ui_cache_write(state, &format!("{id}.albedo"), &bytes);
+            }
             let arc = Arc::new(bytes);
-            let mut cache = lock_view(state);
-            cache.albedo = Some(arc.clone());
+            lock_view(state).albedo = Some(arc.clone());
             HttpReply::Bytes {
                 content_type: "application/octet-stream",
                 body: arc.as_ref().clone(),
@@ -1947,6 +2182,7 @@ pub fn start(shared: Arc<Mutex<Session>>, port: u16) -> std::io::Result<UiHandle
         agent_health: Arc::new(Mutex::new(HealthCache::default())),
         builtin_agent: AtomicBool::new(false),
         agent_busy: AtomicBool::new(false),
+        clean_open: Mutex::new(None),
     });
     eprintln!("ai-sculpt UI: http://{addr}");
     let server_state = state.clone();
