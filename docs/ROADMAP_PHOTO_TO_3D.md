@@ -436,6 +436,34 @@ x ±480 / y ±256 / z −32..1856 мм обрезал хвост и руку: GL
   Вывод: широкий fit дал +0.03–0.04 raster IoU (0.764→0.795 на seed 1234 при cfg 7.5/30 шагов;
   cfg 9.0/40 шагов — 0.801), адаптивный домен вернул хвост/руку и watertight, IoU 0.801→0.955.
 
+### M5.2. Скилл-режим `mesh`: Sculta/Blender → воксельное поле → доводка (29.12.2026)
+
+После неудовлетворительного результата Hunyuan3D-2mv (поза ног, лицо, хвост) изучено 4 субагентами,
+можно ли строить геометрию «скиллом» без нейросети и доводить воксельной сеткой. Вывод: да; лучший
+скилл — **Sculta-Pipe** (параметрическая сборка по фронтальному силуэту: loft/sweep/sheet, 67
+watertight-деталей, 28 724 треуг., генерация 99 мс, фронт-IoU **0.9196** до доводки против 0.8014 у
+Hunyuan raw); Blender 5.3 headless bpy (метаболлы, кривые, cloth sim, voxel remesh) — силён для
+органики/ткани, но прототип-«болванка» грубее (IoU 0.9540 после подгонки); облачные meshy/fal — тот же
+класс нейросетей. Воксельная доводка `smooth_refine` — только локальная деформация кейджа 22/16 мм
+(max ~25–27 мм) по силуэтным маскам, позу не меняет; раскраска `paint.rs` проецирует фото.
+
+* **Код**: `tools/worker/wlib/pipeline.py` — `params["mesh"]` + `params["mesh_frame"]` (`world` | `align`):
+  пропуск `generate` (0.1 с, GPU не нужен), `detail` off, один «сид» = меш, `report.mesh`,
+  `seed_selection.mode="mesh"`; `crates/ops/src/registry.rs` — `pipeline_run` принимает `mesh`/`mesh_frame`.
+  Rust-этапы refine/paint/publish не менялись.
+* **Прогон** `anime_girl4` (job `179855389458401`, `out/skill3d/sculta/char.obj`, views front из job
+  `179849975451801`, `mesh_frame=world`, h=2, band=4): **153.1 с** (CPU, 0 GPU; worker 119.1: field 64.5,
+  exact 22.4, label 29.3, write 1.9; Rust refine 15.9; paint 1.5); домен 528×256×960 = 129.8M клеток;
+  **IoU 0.9186 → 0.9795** (fine; max disp 27.0, mean 3.45 мм); GLB 2 687 844 треуг., watertight=true,
+  69.2 МБ, `COLOR_0`; поле 70.3 МБ, albedo 18.5 МБ (1 230 236 яч.), evidence 19.7 МБ: confirmed 27.85 %,
+  hidden 72.15 %, supported 43.9 %; paint accuracy 1.0 (macro 1.0), стилей 5, палитра 8.
+  Сравнение с Hunyuan `anime_girl3`: 870.6 с, 0.8014→0.9552, 3.59M треуг., 93.2 МБ.
+* **Материалы**: `out/skill3d/README.md`, `sculta/` (прототип), `blender/` (прототип), `integration/`
+  (PoC), `survey/REPORT.md`; картинки `out/skill3d/overview_v4.jpg`, `sheet_v4_*.jpg`, `ui4_*.png`.
+* **Ограничения**: одно фронтальное фото → глубина/спина придуманы (hidden 72.15 %, сзади цвета-«лоскуты»
+  BFS); Sculta-фигура упрощённая (лицо/кисти/ткань без 3D-деталей, их рисует проекция фото); задел —
+  ещё итерации Sculta (+ Blender cloth sim для подола/прядей) и фото сбоку/сзади.
+
 ### M6. Оптимизация
 - Иерархические блоки/LOD, dirty-block правки, rayon+SIMD, иерархический/прогрессивный рендер, кэши.
 - Бенчмарки в CI (edit/silhouette/render/export), бюджеты из §3.4.

@@ -92,6 +92,15 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
         sweeps = 0
         median = 0
     detail_on = bool(params.get("detail", True))
+    # optional "mesh" mode: use an already built mesh (Sculta / Blender / any OBJ-STL-GLB, mm) instead of
+    # running Hunyuan3D-2mv; the mesh goes straight to the voxel field + Rust refinement and paint
+    mesh_in = params.get("mesh")
+    mesh_in = os.path.abspath(str(mesh_in)) if mesh_in else None
+    mesh_frame = str(params.get("mesh_frame", "world")).strip().lower()
+    if mesh_frame not in ("world", "align"):
+        raise ValueError("mesh_frame must be 'world' or 'align'")
+    if mesh_in:
+        detail_on = False
     detail_steps = int(params.get("detail_steps", steps))
     detail_octree = int(params.get("detail_octree", octree))
     paint_on = bool(params.get("paint", False))
@@ -161,51 +170,94 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
                 break
             except Exception as e:  # noqa: BLE001
                 detail_photo = {"index": p["index"], "image": p["image"], "error": f"{type(e).__name__}: {e}"}
-    groups = [{"tag": "main", "views": gen_views, "out_dir": gen_dir, "seeds": seeds, "steps": steps,
-               "octree": octree, "cfg": cfg, "reuse": reuse}]
-    if detail_crop is not None:
-        groups.append({"tag": "detail", "views": {"front": detail_crop}, "out_dir": os.path.join(out_dir, "detail", "gen"),
-                       "seeds": [int(seed)], "steps": detail_steps, "octree": detail_octree, "cfg": cfg, "reuse": reuse})
-    all_metas = gen.generate_many(groups, emit=emit_stage, cancel=cancel)
-    metas = all_metas["main"]
-    detail_meta = all_metas.get("detail", {}).get(int(seed))
-    if detail_meta is not None:
-        # the head crop was generated: store its decoded mesh alongside the detail metadata
-        detail_meta = dict(detail_meta)
-        detail_meta["tag"] = "detail"
+    if mesh_in:
+        # mesh mode: no neural generation at all — the supplied mesh (mm, Z up) is the only seed
+        if not os.path.isfile(mesh_in):
+            raise FileNotFoundError(f"mesh not found: {mesh_in}")
+        emit_stage("generate", 0.5, f"mesh mode: {os.path.basename(mesh_in)} (без генерации)")
+        V_in, F_in = mesh_fields.load_mesh(mesh_in)
+        seeds = [int(seed)]
+        seeds_explicit = True
+        meta_mesh = {"mesh_obj": mesh_in, "verts": int(len(V_in)), "faces": int(len(F_in)),
+                     "steps": 0, "octree": 0, "cfg": 0.0, "seed": int(seed), "views": list(observed),
+                     "cached": False, "sampling_s": 0.0, "seconds_total": 0.0, "model_load_s": 0.0,
+                     "watertight": None, "source": "mesh"}
+        metas = {int(seed): meta_mesh}
+        detail_meta = None
+    else:
+        groups = [{"tag": "main", "views": gen_views, "out_dir": gen_dir, "seeds": seeds, "steps": steps,
+                   "octree": octree, "cfg": cfg, "reuse": reuse}]
+        if detail_crop is not None:
+            groups.append({"tag": "detail", "views": {"front": detail_crop}, "out_dir": os.path.join(out_dir, "detail", "gen"),
+                           "seeds": [int(seed)], "steps": detail_steps, "octree": detail_octree, "cfg": cfg, "reuse": reuse})
+        all_metas = gen.generate_many(groups, emit=emit_stage, cancel=cancel)
+        metas = all_metas["main"]
+        detail_meta = all_metas.get("detail", {}).get(int(seed))
+        if detail_meta is not None:
+            # the head crop was generated: store its decoded mesh alongside the detail metadata
+            detail_meta = dict(detail_meta)
+            detail_meta["tag"] = "detail"
     timings["generate"] = round(time.time() - t, 1)
     check_cancel()
 
-    # ---------------- 3. align every seed, pick the best against the evidence masks ----------------
+    # ---------------- 3. align every seed (or use the supplied mesh as is), pick the best -------------
     t = time.time()
-    emit_stage("align", 0.02, f"aligning {len(seeds)} seed(s) to {len(geom)} view(s)")
-    sel_rows = []
-    best = None
-    for si, sd in enumerate(seeds):
-        check_cancel()
-        meta = metas[sd]
-        ts = time.time()
-        V, F = mesh_fields.load_mesh(meta["mesh_obj"])
-        M, oinfo = mesh_fields.align_orientation(V, F, geom_masks, n_sample=align_orient_sample)
-        V0 = mesh_fields.normalize_initial(V @ M.T)
-        Vw, Fw, fitinfo = mesh_fields.fit_anisotropic(V0, F, geom_masks, n_sample=align_sample, emit=None,
-                                                      rounds=align_rounds, tol=align_tol, max_iter=align_max_iter)
+    if mesh_in:
+        emit_stage("align", 0.05, f"mesh mode: frame={mesh_frame}")
+        V, F = V_in, F_in
+        if mesh_frame == "world":
+            # mesh already in the canonical world frame (mm, Z up, front faces -Y)
+            Vw, Fw = V.astype(np.float32), F.astype(np.int32)
+            oinfo = {"orientation_index": 0, "coarse_mean": 0.0, "coarse_views": {}, "source": "mesh_world"}
+            fitinfo = {"params": [1.0, 1.0, 1.0, 0.0, 0.0, 0.0], "splat": 0.0, "seconds": 0.0,
+                       "n_sample": 0, "rounds": 0, "source": "mesh_world"}
+        else:
+            M, oinfo = mesh_fields.align_orientation(V, F, geom_masks, n_sample=align_orient_sample)
+            V0 = mesh_fields.normalize_initial(V @ M.T)
+            Vw, Fw, fitinfo = mesh_fields.fit_anisotropic(V0, F, geom_masks, n_sample=align_sample, emit=None,
+                                                          rounds=align_rounds, tol=align_tol, max_iter=align_max_iter)
+            oinfo = dict(oinfo)
+            oinfo["source"] = "mesh_align"
         ious = mesh_fields.splat_iou(Vw, Fw, geom_masks, npts=120_000)
         iou = {v: round(float(ious[v]), 4) for v in geom}
-        mean = round(float(np.mean([iou[v] for v in geom])), 4)
-        row = {"seed": sd, "mean_iou": mean, "iou": iou, "cached": bool(meta.get("cached", False)),
-               "orient_index": int(oinfo["orientation_index"]), "coarse_mean": oinfo["coarse_mean"],
-               "fit_params": fitinfo["params"], "fit_splat": fitinfo["splat"],
-               "align_s": round(time.time() - ts, 1), "chosen": False}
-        sel_rows.append(row)
-        emit_stage("align", 0.05 + 0.6 * (si + 1) / len(seeds), f"seed {sd}: mean silhouette IoU {mean}")
-        if best is None or mean > best[0]:
-            best = (mean, sd, Vw, Fw, meta, oinfo, fitinfo, row)
-    mean_b, sd_b, Vw, Fw, meta_w, oinfo, fitinfo, row_b = best
-    for r in sel_rows:
-        r["chosen"] = r["seed"] == sd_b
-    seed_selection = {"seeds": seeds, "chosen": sd_b, "explicit": seeds_explicit,
-                      "criterion": "max mean splat IoU over evidence-backed geometry views", "rows": sel_rows}
+        mean_b = round(float(np.mean([iou[v] for v in geom])), 4)
+        sd_b = int(seed)
+        row_b = {"seed": sd_b, "mean_iou": mean_b, "iou": iou, "cached": False,
+                 "orient_index": int(oinfo["orientation_index"]), "coarse_mean": oinfo.get("coarse_mean", 0.0),
+                 "fit_params": fitinfo["params"], "fit_splat": fitinfo["splat"],
+                 "align_s": round(time.time() - t, 1), "chosen": True}
+        seed_selection = {"seeds": [sd_b], "chosen": sd_b, "explicit": True, "mode": "mesh",
+                          "mesh_frame": mesh_frame, "criterion": "supplied mesh (no generation)", "rows": [row_b]}
+        meta_w = metas[sd_b]
+    else:
+        emit_stage("align", 0.02, f"aligning {len(seeds)} seed(s) to {len(geom)} view(s)")
+        sel_rows = []
+        best = None
+        for si, sd in enumerate(seeds):
+            check_cancel()
+            meta = metas[sd]
+            ts = time.time()
+            V, F = mesh_fields.load_mesh(meta["mesh_obj"])
+            M, oinfo = mesh_fields.align_orientation(V, F, geom_masks, n_sample=align_orient_sample)
+            V0 = mesh_fields.normalize_initial(V @ M.T)
+            Vw, Fw, fitinfo = mesh_fields.fit_anisotropic(V0, F, geom_masks, n_sample=align_sample, emit=None,
+                                                          rounds=align_rounds, tol=align_tol, max_iter=align_max_iter)
+            ious = mesh_fields.splat_iou(Vw, Fw, geom_masks, npts=120_000)
+            iou = {v: round(float(ious[v]), 4) for v in geom}
+            mean = round(float(np.mean([iou[v] for v in geom])), 4)
+            row = {"seed": sd, "mean_iou": mean, "iou": iou, "cached": bool(meta.get("cached", False)),
+                   "orient_index": int(oinfo["orientation_index"]), "coarse_mean": oinfo["coarse_mean"],
+                   "fit_params": fitinfo["params"], "fit_splat": fitinfo["splat"],
+                   "align_s": round(time.time() - ts, 1), "chosen": False}
+            sel_rows.append(row)
+            emit_stage("align", 0.05 + 0.6 * (si + 1) / len(seeds), f"seed {sd}: mean silhouette IoU {mean}")
+            if best is None or mean > best[0]:
+                best = (mean, sd, Vw, Fw, meta, oinfo, fitinfo, row)
+        mean_b, sd_b, Vw, Fw, meta_w, oinfo, fitinfo, row_b = best
+        for r in sel_rows:
+            r["chosen"] = r["seed"] == sd_b
+        seed_selection = {"seeds": seeds, "chosen": sd_b, "explicit": seeds_explicit,
+                          "criterion": "max mean splat IoU over evidence-backed geometry views", "rows": sel_rows}
     np.savez(os.path.join(out_dir, "aligned.npz"), V=Vw, F=Fw)
     emit_stage("align", 0.68, f"chosen seed {sd_b} (mean silhouette IoU {mean_b})")
     timings["align"] = round(time.time() - t, 1)
@@ -476,6 +528,8 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     report = {
         "name": name, "field": field_path, "field_bytes": int(nbytes), "h_mm": h, "band": band,
         "mode": pr["mode"], "refine_mode": refine_mode,
+        "mesh": ({"path": mesh_in, "frame": mesh_frame, "verts": int(len(V_in)), "faces": int(len(F_in))}
+                 if mesh_in else None),
         "detail": detail_info, "paintpbr": paint_info,
         "views_present": observed, "views_mirrored": mirrored, "views_fallback": mirrored, "views_geom": geom,
         "symmetric": bool(assignment.get("symmetric")),
@@ -490,7 +544,8 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
                    "rounds": rounds, "relax": relax, "sweeps": sweeps, "blur": blur, "median": median, "workers": workers,
                    "h": h, "band": band, "align_sample": align_sample, "align_rounds": align_rounds,
                    "detail": detail_on, "detail_steps": detail_steps, "detail_octree": detail_octree, "paint": paint_on,
-                   "domain_margin_mm": dom_margin, "max_field_cells": max_cells},
+                   "domain_margin_mm": dom_margin, "max_field_cells": max_cells,
+                   "mesh": mesh_in, "mesh_frame": (mesh_frame if mesh_in else None)},
         "generate": meta_w, "orientation": oinfo, "fit": fitinfo, "exact": einfo,
         "timings_s": timings, "total_s": round(time.time() - t_all, 1),
         "silhouette_raw": raw_fin,

@@ -739,6 +739,15 @@ pub struct PipelineRunArgs {
     /// Adds ~4.8 min (model load ~150 s + 512 px six-view diffusion/bake) and up to ~11.7 GB VRAM.
     #[serde(default)]
     pub paint: Option<bool>,
+    /// Mesh mode (no neural generation): path to an already built mesh (OBJ/STL/GLB, mm, Z up,
+    /// front faces -Y, e.g. from Sculta or Blender) that goes straight into the voxel field +
+    /// Rust refinement/paint. Combine with `views` (silhouette masks/references) and `mesh_frame`.
+    #[serde(default)]
+    pub mesh: Option<String>,
+    /// Frame of the `mesh` input: `world` (canonical mm frame, used as is; default) or `align`
+    /// (auto orientation + normalize_initial + fit_anisotropic against the view masks).
+    #[serde(default)]
+    pub mesh_frame: Option<String>,
 }
 
 /// Status of pipeline jobs: the list or one job by id.
@@ -3685,6 +3694,18 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
             if let Some(v) = a.paint {
                 params.insert("paint".into(), json!(v));
             }
+            if let Some(m) = &a.mesh {
+                let m = abs_input(m, &out_dir);
+                inputs.push(m.clone());
+                params.insert("mesh".into(), json!(m));
+            }
+            if let Some(f) = &a.mesh_frame {
+                let f = f.trim().to_ascii_lowercase();
+                if !matches!(f.as_str(), "world" | "align") {
+                    return Err(ToolError::new("INVALID_ARGS", "mesh_frame: world | align"));
+                }
+                params.insert("mesh_frame".into(), json!(f));
+            }
             let primary_val = a.primary.as_ref().map(|p| match p {
                 PrimaryInput::Index(i) => json!(i),
                 PrimaryInput::View(s) => json!(s.trim().to_ascii_lowercase()),
@@ -3734,7 +3755,12 @@ fn call(session: &mut Session, name: &str, args: Value) -> Result<Outcome, ToolE
                     jp["primary"] = p;
                 }
                 let n = vs.len();
-                (jp, format!("видов: {n} (явные метки)"))
+                let mode_txt = if a.mesh.is_some() {
+                    ", меш без генерации"
+                } else {
+                    ""
+                };
+                (jp, format!("видов: {n} (явные метки){mode_txt}"))
             } else if let Some(photos) = &a.photos {
                 if photos.is_empty() {
                     return Err(ToolError::new(

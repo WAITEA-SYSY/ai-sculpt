@@ -78,6 +78,29 @@ Labelled mode (explicit view labels, trusted):
 }
 ```
 
+Mesh mode (no neural generation — a skill-built mesh goes straight into the voxel field, M5.2):
+
+```json
+{
+  "stage": "photo_to_3d",
+  "out_dir": "F:/APPS/ai-sculpt/out/pipeline/<job>",
+  "views": {"front": {"image": "views/front.png", "mask": "refs/front_mask.png", "ref": "refs/front.png"}},
+  "params": {"name": "anime_girl4", "mesh": "F:/APPS/ai-sculpt/out/skill3d/sculta/char.obj", "mesh_frame": "world", "h": 2.0}
+}
+```
+
+* `params.mesh` — path to an already built mesh (OBJ/STL/GLB, mm, Z up, front faces −Y — e.g. a
+  Sculta-Pipe or Blender bpy blockout traced from the illustration); `params.mesh_frame`:
+  `world` (default; the mesh is already in the canonical world frame and is used as is) or `align`
+  (`align_orientation` + `normalize_initial` + `fit_anisotropic` against the view masks).
+  `generate` is skipped (stage time ~0.1 s, no GPU/Hunyuan load), `detail` is forced off, the single
+  "seed" is the mesh; `report.mesh` records `{path, frame, verts, faces}` and
+  `seed_selection.mode = "mesh"`. The rest is unchanged: `prep` (masks/refs from `views`), adaptive
+  domain → `edt_field` → `exact_band` → `label` → `write`, then Rust `smooth_refine` (silhouette
+  polish) → `paint` (photo colours) → `publish`. The mesh must already carry the right pose and
+  proportions: the refine is a local cage deformation (22/16 mm, max disp ~25–27 mm), it cannot move
+  a limb. `pipeline_run` exposes the same as `mesh` / `mesh_frame` args.
+
 Auto mode fields:
 
 * `photos` — paths or `{path, view?}` (`view` = hint `front|left|right|back`); order is irrelevant;
