@@ -460,6 +460,17 @@ pub fn run(
             evidence_lib = Some(dst);
         }
     }
+    // the albedo sidecar lives next to the library model too, so the studio can colour the
+    // «Цвета» mode with the photo-projected albedo instead of the flat region styles
+    let mut _albedo_lib: Option<PathBuf> = None;
+    if let Some(ap) = &albedo_path
+        && ap.is_file()
+    {
+        let dst = library_dir.join(format!("{name}_albedo.bin"));
+        if fs::copy(ap, &dst).is_ok() {
+            _albedo_lib = Some(dst);
+        }
+    }
     manager.progress(
         job_id,
         "publish",
@@ -536,6 +547,28 @@ pub fn run(
                 }
             }
             Err(e) => manager.log_line(job_id, format!("styled-превью {view} не отрендерено: {e}")),
+        }
+    }
+    // albedo previews: the per-cell photo-projected colours (confirmed cells = photo colour,
+    // disputed = palette, hidden = region style) — this is what `COLOR_0` of the GLB carries and
+    // what a photo-painted model really looks like, independent of the flat region-style preview.
+    if let Some(po) = paint_outcome.as_ref() {
+        for (view, file) in [
+            ("front", "preview_front_albedo.png"),
+            ("iso", "preview_iso_albedo.png"),
+        ] {
+            match render_albedo_preview(&grid, po, view) {
+                Ok(png) => {
+                    let p = out_dir.join(file);
+                    fs::write(&p, png)?;
+                    if let Some(a) = artifact("preview", &p) {
+                        artifacts.push(a);
+                    }
+                }
+                Err(e) => {
+                    manager.log_line(job_id, format!("albedo-превью {view} не отрендерено: {e}"))
+                }
+            }
         }
     }
     // 2b. optional paintpbr textured GLB produced by the worker
@@ -897,6 +930,28 @@ fn render_styled_preview(
         extent_mm: None,
     };
     Ok(sculpt_render::render_view_styled(grid, dir, &opts).png)
+}
+
+/// Orthographic preview coloured by the per-cell albedo map (`paint::PaintOutcome::albedo`):
+/// photo colours on confirmed cells, palette colours on disputed ones and the region style
+/// colour on hidden cells. Neutral grey is used only where no albedo cell is near the hit.
+fn render_albedo_preview(
+    grid: &sculpt_sdf::Grid,
+    outcome: &paint::PaintOutcome,
+    view: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let dir = sculpt_render::parse_view(view).ok_or_else(|| format!("unknown view {view}"))?;
+    let opts = sculpt_render::RenderOptions {
+        mode: sculpt_render::RenderMode::Clay,
+        size_px: 384,
+        extent_mm: None,
+    };
+    Ok(
+        sculpt_render::render_view_textured(grid, dir, &opts, |p, _n| {
+            Some(outcome.colour_at(p, [128, 128, 128]))
+        })
+        .png,
+    )
 }
 
 #[cfg(test)]

@@ -148,9 +148,17 @@ Labelled mode fields:
 2. `generate` — Hunyuan3D-2mv multi-view DiT + shape VAE (`wlib/gen.py`), one batch for all seeds, progress from
    the diffusion callback;
 3. `align` — per seed: best of 24 axis orientations by splat IoU against the geometry masks, then anisotropic
-   scale/shift pattern search (`wlib/mesh_fields.py`); the seed with the best mean splat IoU wins
+   scale/shift pattern search (`wlib/mesh_fields.py`: `sx`/`sy` free, depth scale `sz ∈ [0.9, 1.1]`, shifts
+   `|dx|,|dy| ≤ 90 mm`, `|dz| ≤ 120 mm` — wide enough for a cropped or dynamic-pose photo; the old ±30 mm
+   `dz` cap was binding on the anime reference); the seed with the best mean splat IoU wins
    (`seed_selection` in the report);
-4. `field` — voxelised mesh → EDT signed distance on the world lattice `h=2 mm`, `lo=(-240,-128,-16)`, `hi=(240,128,928)`;
+4. `field` — voxelised mesh → EDT signed distance on the world lattice `h=2 mm`; the domain is **adaptive**
+   (`mesh_fields.adaptive_field_bounds`): every aligned mesh vertex with a 24 mm margin, aligned outward to
+   16-cell blocks, never smaller than the base domain `lo=(-240,-128,-16)`, `hi=(240,128,928)` cells
+   (x ±480, y ±256, z −32..1856 mm), guarded by `max_field_cells` (default 500 M cells → explicit `ValueError`
+   instead of silent clipping). The bounds are logged (`field domain W×H×D = N cells`), stored in
+   `report.field_domain` and used everywhere downstream (field, exact band, labels, `.field` write);
+   a tail or wide arms outside the old base box are no longer cut off;
 5. `exact` — exact signed distance to the mesh in the band (±6 mm), sign from the face normal, kNN-accelerated
    (`wlib/exact_sdf.py`, multiprocessing);
 6. `detail` (M4) — close-up head pass described above; emits progress on stage `detail`, adds
@@ -186,6 +194,12 @@ The Rust orchestrator (`crates/pipeline`) then refines, paints and publishes the
   surface back onto the sheet and comparing colour classes with the photo (`accuracy.overall` vs raw photo
   class map, `majority_overall`, per-class recall/precision, confusion matrix; `style_accuracy` is the
   diagnostic with flat region styles); sparse `albedo.bin` sidecar + `COLOR_0` vertex colours in GLBs;
+  hidden cells are not painted with the flat region style: their colour is diffused from the nearest
+  evidenced surface cell along the 6-connected surface graph (multi-source BFS; only cells unreachable from
+  any evidenced cell keep the region style), so unphotographed sides/backs continue the visible colours;
+  the job also writes `preview_front_albedo.png` / `preview_iso_albedo.png`, and `<name>_albedo.bin` is copied
+  next to the library model so the studio serves `/api/albedo.bin` (per-vertex sRGB, 3 bytes/vertex) and the
+  «Цвета» surface mode shows the albedo instead of the flat region styles;
 * **evidence map (M5)** inside the same Rust paint pass: every surface cell gets a state (`confirmed` /
   `disputed` / `synthetic` / `hidden`), canonical view bitmasks (front=1, left=2, right=4, back=8) and a
   confidence; written as `<name>_evidence.bin` (`EVID0001`, 40-byte header + 16 bytes/cell) to the job dir and

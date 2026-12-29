@@ -1260,19 +1260,55 @@ pub fn paint_job_field(
         }
     }
 
-    // ---- 5. final albedo map (disputed -> palette, unseen -> region style) + evidence map ---------
+    // ---- 5. final albedo map (disputed -> palette, hidden -> nearest photo colour) + evidence ----
+    // A hidden cell (ST_UNSEEN) has no photo evidence of its own. Instead of giving it the flat
+    // colour of its region style (the Drifter region table: red `coat_red`, purple `coat`, …),
+    // diffuse the albedo of the nearest evidenced surface cell across the 6-connected surface
+    // graph (multi-source BFS). The back and sides then continue the visible colours (pink hair,
+    // dark dress, tail …); only cells unreachable from any evidenced cell keep the region style.
+    let index_of: HashMap<IVec3, usize> = recs.iter().enumerate().map(|(i, r)| (r.c, i)).collect();
+    let mut colour_src: Vec<Option<[u8; 3]>> = recs
+        .iter()
+        .map(|r| (r.state != ST_UNSEEN).then_some(r.albedo))
+        .collect();
+    let mut queue: std::collections::VecDeque<usize> = recs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.state != ST_UNSEEN)
+        .map(|(i, _)| i)
+        .collect();
+    while let Some(i) = queue.pop_front() {
+        let ci = recs[i].c;
+        let src = colour_src[i];
+        for (dx, dy, dz) in [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ] {
+            if let Some(&j) = index_of.get(&(ci + IVec3::new(dx, dy, dz)))
+                && colour_src[j].is_none()
+            {
+                colour_src[j] = src;
+                queue.push_back(j);
+            }
+        }
+    }
     let mut albedo: HashMap<IVec3, [u8; 3]> = HashMap::with_capacity(recs.len());
     let mut evidence: HashMap<IVec3, EvidenceCell> = HashMap::with_capacity(recs.len());
     let mut counts = [0u64; 4];
     let mut supported = 0u64;
-    for r in recs.iter_mut() {
+    for (i, r) in recs.iter_mut().enumerate() {
         counts[r.state as usize] += 1;
         if r.face_obs != 0 {
             supported += 1;
         }
         if r.state == ST_UNSEEN {
-            // no sheet sees the cell: fall back to the style colour of its region
-            r.albedo = grid.style(r.label).color;
+            // nearest evidenced colour; isolated hidden cells fall back to their region style
+            let fallback = grid.style(r.label).color;
+            r.albedo = colour_src[i].unwrap_or(fallback);
             r.lab = lab_of_u8(r.albedo);
         }
         albedo.insert(r.c, r.albedo);
@@ -1796,6 +1832,28 @@ pub fn evidence_state_at(cells: &HashMap<IVec3, EvidenceCell>, p: Vec3, cell_h: 
         }
     }
     best.map(|(s, _)| s).unwrap_or(ST_UNSEEN)
+}
+
+/// Albedo colour (sRGB) of the nearest surface cell to a world point (mm) from a sparse
+/// `albedo.bin` map; `None` when none of the 27 surrounding cells is in the map.
+pub fn albedo_rgb_at(cells: &HashMap<IVec3, [u8; 3]>, p: Vec3, cell_h: f32) -> Option<[u8; 3]> {
+    let q = p / cell_h;
+    let c = q.round().as_ivec3();
+    let mut best: Option<([u8; 3], f32)> = None;
+    for dz in -1i32..=1 {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let k = c + IVec3::new(dx, dy, dz);
+                if let Some(col) = cells.get(&k) {
+                    let d = (k.as_vec3() - q).length_squared();
+                    if best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((*col, d));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(c, _)| c)
 }
 
 // ----------------------------------------------------------------------------------------------

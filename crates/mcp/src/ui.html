@@ -569,7 +569,7 @@ const state = {
   selection: null,
   surface: 'colors', material: 'clay', lighting: 'studio',
   baseColor: null, rough: null, metal: null, texColor: null,
-  evidence: null, evidenceSummary: null,
+  evidence: null, evidenceSummary: null, albedo: null,
   lastBounds: null, lightFrame: null,
   lastMsgId: 0, pending: 0, seenIds: new Set(),
   models: [], styleBusy: false, deleteArmed: null,
@@ -811,6 +811,10 @@ function updateEvidenceUI() {
 }
 
 function updateToolbarHints() {
+  const colBtn = $('surfaceSeg').querySelector('button[data-surface="colors"]');
+  if (colBtn) colBtn.title = state.albedo
+    ? 'Цвета фото (альбедо): подтверждённые клетки — цвет фото, скрытые — додуманы'
+    : 'Цвета регионов';
   const evBtn = $('surfaceSeg').querySelector('button[data-surface="evidence"]');
   if (evBtn) {
     const has = !!state.evidence;
@@ -851,6 +855,7 @@ async function loadModel() {
     disposeMesh();
     state.labels = null;
     state.evidence = null;
+    state.albedo = null;
     state.lastBounds = null;
     updateToolbarHints();
     updateEvidenceUI();
@@ -875,6 +880,14 @@ async function loadModel() {
       if (ab.byteLength) evidence = new Uint8Array(ab);
     }
   } catch (e) { /* evidence optional */ }
+  let albedo = null;
+  try {
+    const albResp = await fetch(`/api/albedo.bin?v=${encodeURIComponent(key)}`, { cache: 'no-store' });
+    if (albResp.ok) {
+      const ab = await albResp.arrayBuffer();
+      if (ab.byteLength) albedo = new Uint8Array(ab);
+    }
+  } catch (e) { /* albedo optional */ }
   loader.parse(buf, '', (gltf) => {
     if (key !== state.metaKey) return; // a newer revision arrived while parsing
     disposeMesh();
@@ -888,6 +901,7 @@ async function loadModel() {
     state.normals = geom.attributes.normal ? geom.attributes.normal.array : null;
     state.labels = labels.length === n ? labels : null;
     state.evidence = evidence && evidence.length === n ? evidence : null;
+    state.albedo = albedo && albedo.length === n * 3 ? albedo : null;
     buildBrushIndex();
     if (state.selection && state.selection.kind === 'brush') state.selection = null;
     geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
@@ -1051,6 +1065,9 @@ function rebuildBase() {
     return linCache.get(id);
   };
   const useTex = state.surface === 'texture' && state.texColor && state.texColor.length === n * 3;
+  // photo-projected albedo sidecar (<name>_albedo.bin) of a pipeline model: the real colours of
+  // the photo on confirmed cells, palette on disputed and diffuse/region colours on hidden ones
+  const albedo = state.surface !== 'texture' && state.albedo && state.albedo.length === n * 3 ? state.albedo : null;
   const labels = state.labels;
   for (let i = 0; i < n; i++) {
     const id = labels[i];
@@ -1058,6 +1075,10 @@ function rebuildBase() {
       state.baseColor[i * 3] = state.texColor[i * 3];
       state.baseColor[i * 3 + 1] = state.texColor[i * 3 + 1];
       state.baseColor[i * 3 + 2] = state.texColor[i * 3 + 2];
+    } else if (albedo) {
+      state.baseColor[i * 3] = srgbToLinear(albedo[i * 3] / 255);
+      state.baseColor[i * 3 + 1] = srgbToLinear(albedo[i * 3 + 1] / 255);
+      state.baseColor[i * 3 + 2] = srgbToLinear(albedo[i * 3 + 2] / 255);
     } else {
       const c = linOf(id);
       state.baseColor[i * 3] = c[0]; state.baseColor[i * 3 + 1] = c[1]; state.baseColor[i * 3 + 2] = c[2];

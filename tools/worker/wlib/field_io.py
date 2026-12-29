@@ -116,8 +116,9 @@ def field_from_dense(phi, lab, lo, h, band, regions, styles=None):
     fld = {"h": float(h), "band": float(band), "regions": regions,
            "band_blocks": {}, "solid": {}, "styles": styles or {}}
     nx, ny, nz = phi.shape
-    # grow to block multiples
-    pad_b = [(-lo[i]) % BS for i in range(3)]
+    # grow to block multiples: the first block starts at floor(lo / BS) * BS, so the dense
+    # index 0 sits lo % BS cells past that block origin (valid for negative lo as well)
+    pad_b = [int(lo[i] % BS) for i in range(3)]
     nbx = (nx + pad_b[0] + BS - 1) // BS
     nby = (ny + pad_b[1] + BS - 1) // BS
     nbz = (nz + pad_b[2] + BS - 1) // BS

@@ -980,8 +980,14 @@ impl DenseField {
             (hi[1] - lo[1] + 1) as usize,
             (hi[2] - lo[2] + 1) as usize,
         ];
-        let n = dims[0].checked_mul(dims[1])?.checked_mul(dims[2])?;
-        if n > 240_000_000 {
+        let n = dims[0]
+            .checked_mul(dims[1])
+            .and_then(|v| v.checked_mul(dims[2]))?;
+        // 6 bytes per cell (phi f32 + label u16): 420 M cells ~ 2.5 GB, well inside the
+        // 32 GB workstation budget; a wider field (e.g. a character with a long tail reaching
+        // y +-530 mm) needs ~295 M cells and would otherwise fall back to the slow sparse
+        // per-sample hash lookups.
+        if n > 420_000_000 {
             return None;
         }
         let band_mm = grid.band_mm();

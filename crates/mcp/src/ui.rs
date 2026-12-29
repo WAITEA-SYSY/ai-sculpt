@@ -16,7 +16,8 @@
 //!   regions with styles, chat counters, current local model;
 //! * `GET /api/mesh.glb`, `GET /api/labels.bin`, `GET /api/evidence.bin` (per-vertex
 //!   photo-evidence states of an opened pipeline model, from `<name>_evidence.bin`;
-//!   also summarised in `/api/meta` under `local_model.evidence`),
+//!   also summarised in `/api/meta` under `local_model.evidence`), `GET /api/albedo.bin`
+//!   (per-vertex photo-projected colours from `<name>_albedo.bin` for the «Цвета» mode),
 //!   `GET /api/pick?x&y&z`, `GET /api/raycast?ox&oy&oz&dx&dy&dz&max` (first SDF surface
 //!   hit + normal, used by the brush cursor and brush painting).
 //!
@@ -201,6 +202,9 @@ struct ViewCache {
     /// Per-vertex photo-evidence state bytes (M5) of the opened library model, if it has a
     /// `<name>_evidence.bin` sidecar next to its `.field`.
     evidence: Option<Arc<Vec<u8>>>,
+    /// Per-vertex photo-projected albedo bytes (sRGB, 3 per vertex) of the opened library model,
+    /// from the `<name>_albedo.bin` sidecar next to its `.field` (studio «Цвета» mode).
+    albedo: Option<Arc<Vec<u8>>>,
 }
 
 /// The model currently shown by the UI.
@@ -335,6 +339,7 @@ fn current_view(state: &UiState) -> View {
             cache.mesh = None;
             cache.labels = None;
             cache.evidence = None;
+            cache.albedo = None;
         }
         if cache.key == Some(key)
             && let Some(grid) = &cache.grid
@@ -357,6 +362,7 @@ fn current_view(state: &UiState) -> View {
         cache.mesh = None;
         cache.labels = None;
         cache.evidence = None;
+        cache.albedo = None;
     }
     View {
         grid: cache.grid.clone().unwrap_or_else(|| s.doc.grid().clone()),
@@ -439,12 +445,22 @@ pub(crate) fn sync_published(state: &UiState) -> bool {
 /// the 3x3x3 cells around the point, or 0 (`body`) when there is none.
 /// Evidence sidecar (`<name>_evidence.bin`) next to the opened library model, if present.
 fn evidence_sidecar_path(state: &UiState, view: &View) -> Option<PathBuf> {
+    sidecar_path(state, view, "evidence.bin")
+}
+
+/// Albedo sidecar (`<name>_albedo.bin`) next to the opened library model, if present.
+fn albedo_sidecar_path(state: &UiState, view: &View) -> Option<PathBuf> {
+    sidecar_path(state, view, "albedo.bin")
+}
+
+/// `<stem>_<suffix>` next to the opened library model, if the file exists.
+fn sidecar_path(state: &UiState, view: &View, suffix: &str) -> Option<PathBuf> {
     if view.published {
         return None;
     }
     let path = lock_session(&state.shared).model_path.clone()?;
     let stem = path.file_stem()?.to_string_lossy().into_owned();
-    let cand = path.with_file_name(format!("{stem}_evidence.bin"));
+    let cand = path.with_file_name(format!("{stem}_{suffix}"));
     cand.is_file().then_some(cand)
 }
 
@@ -1402,6 +1418,44 @@ fn route(method: &str, path: &str, query: &str, body: &[u8], state: &UiState) ->
             let arc = Arc::new(bytes);
             let mut cache = lock_view(state);
             cache.evidence = Some(arc.clone());
+            HttpReply::Bytes {
+                content_type: "application/octet-stream",
+                body: arc.as_ref().clone(),
+                rev: Some(view.rev),
+            }
+        }
+        ("GET", "/api/albedo.bin") => {
+            // per-vertex photo-projected albedo (sRGB, 3 bytes per vertex) of the opened
+            // photo-pipeline model; 204 when the model has no albedo sidecar
+            let view = current_view(state);
+            let Some(mesh) = current_mesh(state) else {
+                return HttpReply::Empty;
+            };
+            {
+                let cache = lock_view(state);
+                if let Some(a) = &cache.albedo {
+                    return HttpReply::Bytes {
+                        content_type: "application/octet-stream",
+                        body: a.as_ref().clone(),
+                        rev: Some(view.rev),
+                    };
+                }
+            }
+            let Some(path) = albedo_sidecar_path(state, &view) else {
+                return HttpReply::Empty;
+            };
+            let Ok(cells) = sculpt_pipeline::paint::read_albedo_bin(&path) else {
+                return HttpReply::Empty;
+            };
+            let mut bytes = Vec::with_capacity(mesh.positions.len() * 3);
+            for p in &mesh.positions {
+                let c = sculpt_pipeline::paint::albedo_rgb_at(&cells, *p, view.grid.h)
+                    .unwrap_or([128, 128, 128]);
+                bytes.extend_from_slice(&c);
+            }
+            let arc = Arc::new(bytes);
+            let mut cache = lock_view(state);
+            cache.albedo = Some(arc.clone());
             HttpReply::Bytes {
                 content_type: "application/octet-stream",
                 body: arc.as_ref().clone(),

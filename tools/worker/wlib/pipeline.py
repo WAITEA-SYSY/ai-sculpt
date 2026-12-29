@@ -101,8 +101,7 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     align_orient_sample = int(params.get("align_orient_sample", 40_000))
     align_tol = float(params.get("align_tol", 2e-5))
     align_max_iter = int(params.get("align_max_iter", 8))
-    lo = np.array(LO, dtype=np.int64)
-    hi = np.array(HI, dtype=np.int64)
+    # the world-field domain (lo/hi) is derived from the aligned mesh after seed selection (step 3b)
     auto = bool(photos)
     if not auto and not views_spec:
         raise ValueError("no photos or views supplied")
@@ -212,6 +211,21 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     timings["align"] = round(time.time() - t, 1)
     check_cancel()
 
+    # ---------------- 3b. adaptive world-field domain (covers the aligned mesh) ----------------
+    # the old fixed LO/HI domain clipped anything outside x ±480, y ±256, z -32..1856 mm (tail, arms)
+    dom_margin = float(params.get("domain_margin_mm", 24.0))
+    lo, hi = mesh_fields.adaptive_field_bounds(Vw, h, LO, HI, margin_mm=dom_margin)
+    dom_shape = [int(v) for v in (hi - lo)]
+    n_cells = int(np.prod(hi - lo))
+    max_cells = int(params.get("max_field_cells", 500_000_000))
+    emit_stage("field", 0.0, f"field domain {dom_shape[0]}x{dom_shape[1]}x{dom_shape[2]} = {n_cells / 1e6:.1f}M cells "
+                             f"(lo {lo.tolist()}, hi {hi.tolist()})")
+    if max_cells > 0 and n_cells > max_cells:
+        raise ValueError(
+            f"field domain too large: {dom_shape} = {n_cells} cells > max_field_cells={max_cells} "
+            f"(mesh bounds {np.round(Vw.min(axis=0), 1).tolist()}..{np.round(Vw.max(axis=0), 1).tolist()} mm, "
+            f"h={h} mm, margin {dom_margin} mm); raise max_field_cells, increase h or reduce domain_margin_mm")
+
     # ---------------- 4. field (voxel EDT) ----------------
     t = time.time()
     phi = mesh_fields.edt_field(Vw, Fw, h, lo, hi, emit=emit_stage)
@@ -280,6 +294,10 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
             os.path.join(refs_dir, _v + "_target.png"))
     raw0 = residuals.report((phi, lo, h), geom_masks, views=geom)
     if refine_mode == "hull":
+        if (lo[0] * h < -480.0 or hi[0] * h > 480.0 or lo[1] * h < -256.0 or hi[1] * h > 256.0
+                or lo[2] * h < 0.0 or hi[2] * h > 1850.0):
+            emit_stage("refine", 0.02, "warning: refine=hull SDF targets cover only the canonical frame "
+                                       "(x ±480, y ±256, z 0..1850 mm); geometry outside it is treated as empty")
         emit_stage("refine", 0.03, f"targets built for {geom}; refining")
         sdfs = refine_field.fine_sdfs(phi.shape, lo, h, geom_masks, blur=blur, views=geom)
         emit_stage("refine", 0.05, "target SDFs sampled")
@@ -361,7 +379,7 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
     # ---------------- 8. write field + report ----------------
     t = time.time()
     emit_stage("write", 0.1, "writing .field")
-    lo_s = np.array(LO, dtype=np.int64)
+    lo_s = np.asarray(lo, dtype=np.int64)
     fld = field_io.field_from_dense(phi, labels, lo_s, h, band, regions_tbl, styles)
     field_path = os.path.join(out_dir, name + ".field")
     nbytes = field_io.write_field(field_path, fld)
@@ -471,7 +489,8 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
         "params": {"steps": steps, "seed": seed, "seeds": seeds, "octree": octree, "cfg": cfg, "refine": refine_mode,
                    "rounds": rounds, "relax": relax, "sweeps": sweeps, "blur": blur, "median": median, "workers": workers,
                    "h": h, "band": band, "align_sample": align_sample, "align_rounds": align_rounds,
-                   "detail": detail_on, "detail_steps": detail_steps, "detail_octree": detail_octree, "paint": paint_on},
+                   "detail": detail_on, "detail_steps": detail_steps, "detail_octree": detail_octree, "paint": paint_on,
+                   "domain_margin_mm": dom_margin, "max_field_cells": max_cells},
         "generate": meta_w, "orientation": oinfo, "fit": fitinfo, "exact": einfo,
         "timings_s": timings, "total_s": round(time.time() - t_all, 1),
         "silhouette_raw": raw_fin,
@@ -481,6 +500,10 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
         "iou_raw_before_refine": {v: round(float(raw0[v]["iou"]), 4) for v in geom},
         "iou_raw_after_refine_before_repair": {v: round(float(raw_ref[v]["iou"]), 4) for v in geom},
         "labels": lstats,
+        "field_domain": {"lo": [int(v) for v in lo], "hi": [int(v) for v in hi], "shape": dom_shape,
+                         "cells": n_cells, "margin_mm": dom_margin, "max_cells": max_cells,
+                         "mesh_bounds_mm": [[float(x) for x in np.round(Vw.min(axis=0), 2)],
+                                            [float(x) for x in np.round(Vw.max(axis=0), 2)]]},
         "field_stats": {"regions": len(regions_tbl), "band_blocks": len(fld["band_blocks"]),
                         "solid_blocks": len(fld["solid"])},
     }

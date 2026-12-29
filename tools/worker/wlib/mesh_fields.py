@@ -131,7 +131,11 @@ def fit_anisotropic(V0, F, masks, n_sample=700_000, verbose=False, emit=None, ro
             for i in range(6):
                 for sgn in (1, -1):
                     q = p.copy(); q[i] += sgn * steps[i]
-                    if q[2] < 0.9 or q[2] > 1.1 or abs(q[3]) > 30 or abs(q[4]) > 30 or abs(q[5]) > 30:
+                    # Depth scale stays tight; shifts are wider so a cropped / dynamic-pose photo can
+                    # still centre the figure in the canonical frame (the old +-30 mm dz cap was
+                    # binding for the anime reference: dz wanted +86 mm; the field domain adapts to Vw).
+                    if (q[2] < 0.9 or q[2] > 1.1 or abs(q[3]) > 90 or abs(q[4]) > 90
+                            or abs(q[5]) > 120):
                         continue
                     val = splat_obj(q)
                     if val > best + tol:
@@ -146,6 +150,33 @@ def fit_anisotropic(V0, F, masks, n_sample=700_000, verbose=False, emit=None, ro
     info = {"params": [round(float(x), 5) for x in p], "splat": round(float(best), 4),
             "seconds": round(time.time() - t0, 1), "n_sample": int(n_sample), "rounds": rounds}
     return Vw, F.astype(np.int32), info
+
+
+def adaptive_field_bounds(V, h, base_lo=None, base_hi=None, margin_mm=24.0, min_cells=8, block=field_io.BS):
+    """World-cell bounds [lo, hi) covering every vertex of `V` (mm) with a margin, at cell size `h`.
+
+    Field cells are lattice points c*h (see `edt_field`), so `lo`/`hi` are cell indices; `hi` is
+    exclusive. The canonical `base_lo`/`base_hi` bounds are kept as a lower bound. Bounds are
+    aligned outward to `block` cells (the 16^3 `.field` block grid: `field_from_dense` places
+    blocks at key = lo_full // BS, which is only exact when lo is a block multiple). Always
+    returns two int64 numpy arrays.
+    """
+    h = float(h)
+    V = np.asarray(V, dtype=np.float64)
+    if V.size == 0:
+        raise ValueError("cannot bound an empty mesh")
+    pad = max(int(np.ceil(float(margin_mm) / h)), int(min_cells))
+    lo = np.floor(V.min(axis=0) / h).astype(np.int64) - pad
+    hi = np.ceil(V.max(axis=0) / h).astype(np.int64) + pad
+    if base_lo is not None:
+        lo = np.minimum(lo, np.asarray(base_lo, dtype=np.int64))
+    if base_hi is not None:
+        hi = np.maximum(hi, np.asarray(base_hi, dtype=np.int64))
+    bs = int(block)
+    if bs > 1:
+        lo = (lo // bs) * bs
+        hi = -((-hi) // bs) * bs
+    return lo.astype(np.int64), hi.astype(np.int64)
 
 
 def occupancy(mesh: trimesh.Trimesh, h: float, pad: int = 8):
