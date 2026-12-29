@@ -217,9 +217,13 @@ The Rust orchestrator (`crates/pipeline`) then refines, paints and publishes the
   surface back onto the sheet and comparing colour classes with the photo (`accuracy.overall` vs raw photo
   class map, `majority_overall`, per-class recall/precision, confusion matrix; `style_accuracy` is the
   diagnostic with flat region styles); sparse `albedo.bin` sidecar + `COLOR_0` vertex colours in GLBs;
-  hidden cells are not painted with the flat region style: their colour is diffused from the nearest
-  evidenced surface cell along the 6-connected surface graph (multi-source BFS; only cells unreachable from
-  any evidenced cell keep the region style), so unphotographed sides/backs continue the visible colours;
+  hidden cells are not painted with the flat region style: their colour is the Gaussian-blurred
+  (σ = 6 sheet px ≈ 22 mm) observed photo at the cell's own canonical projection, taken from the observed
+  view the cell faces away from the most (the material seen "through" the cell: pink hair behind the head,
+  dress behind the dress, stockings behind the legs); cells whose projection is not covered by the observed
+  sheet keep the multi-source BFS colour of the nearest evidenced cell (region style when unreachable);
+  then 8 Jacobi iterations of the 26-neighbour surface-graph Laplacian smooth the hidden fill while every
+  evidenced cell (confirmed / disputed / synthetic) stays fixed as a Dirichlet boundary (never changes);
   the job also writes `preview_front_albedo.png` / `preview_iso_albedo.png`, and `<name>_albedo.bin` is copied
   next to the library model so the studio serves `/api/albedo.bin` (per-vertex sRGB, 3 bytes/vertex) and the
   «Цвета» surface mode shows the albedo instead of the flat region styles;

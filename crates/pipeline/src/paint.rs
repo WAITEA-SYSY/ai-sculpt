@@ -254,6 +254,82 @@ fn majority_class(raw: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// Sigma (sheet px) of the Gaussian blur that turns an observed sheet into "material" colours
+/// for the hidden-cell look-through fill (canonical sheet: 3.7 mm/px, so 6 px ~ 22 mm).
+const LOOK_SIGMA: f32 = 6.0;
+/// Blur kernel radius in px (3 sigma).
+const LOOK_RADIUS: usize = 18;
+/// Minimum blurred-mask weight for a projected pixel to count as covered by the photo.
+const LOOK_MIN_W: f32 = 0.30;
+/// Jacobi iterations of the hidden-cell Laplacian smoothing and their step.
+const HIDDEN_SMOOTH_ITERS: usize = 8;
+const HIDDEN_SMOOTH_LAMBDA: f32 = 0.8;
+
+/// Gaussian-blurred copy of one sheet, normalised by the blurred mask so background pixels never
+/// bleed into the colours (weighted convolution). Returns (blurred sRGB 0..=1, mask weight 0..=1).
+fn blurred_sheet(v: &ViewImg) -> (Vec<[f32; 3]>, Vec<f32>) {
+    let (w, h) = (v.w, v.h);
+    let mut k = vec![0.0f32; 2 * LOOK_RADIUS + 1];
+    for (i, kv) in k.iter_mut().enumerate() {
+        let x = i as f32 - LOOK_RADIUS as f32;
+        *kv = (-0.5 * (x / LOOK_SIGMA) * (x / LOOK_SIGMA)).exp();
+    }
+    let ks: f32 = k.iter().sum();
+    for kv in &mut k {
+        *kv /= ks;
+    }
+    let src: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            if v.mask[i] {
+                [v.rgb[i][0], v.rgb[i][1], v.rgb[i][2], 1.0]
+            } else {
+                [0.0; 4]
+            }
+        })
+        .collect();
+    let r = LOOK_RADIUS as i32;
+    let mut tmp = vec![[0.0f32; 4]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0.0f32; 4];
+            for (t, &kv) in k.iter().enumerate() {
+                let xx = x as i32 + t as i32 - r;
+                if xx < 0 || xx >= w as i32 {
+                    continue;
+                }
+                let s = src[xx as usize + y * w];
+                for c in 0..4 {
+                    acc[c] += kv * s[c];
+                }
+            }
+            tmp[x + y * w] = acc;
+        }
+    }
+    let mut out_rgb = vec![[0.0f32; 3]; w * h];
+    let mut out_w = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0.0f32; 4];
+            for (t, &kv) in k.iter().enumerate() {
+                let yy = y as i32 + t as i32 - r;
+                if yy < 0 || yy >= h as i32 {
+                    continue;
+                }
+                let s = tmp[x + yy as usize * w];
+                for c in 0..4 {
+                    acc[c] += kv * s[c];
+                }
+            }
+            let ww = acc[3];
+            out_w[x + y * w] = ww;
+            if ww > 1e-6 {
+                out_rgb[x + y * w] = [acc[0] / ww, acc[1] / ww, acc[2] / ww];
+            }
+        }
+    }
+    (out_rgb, out_w)
+}
+
 fn load_views(refs_dir: &Path, report: &Value) -> Result<Vec<ViewImg>, String> {
     let observed: Vec<String> = report
         .get("views_present")
@@ -852,6 +928,17 @@ pub fn paint_job_field(
     if views.is_empty() {
         return Err("no reference sheets in refs/".into());
     }
+    // blurred copies of the observed sheets for the hidden-cell look-through fill (step 5)
+    let blurred: Vec<(Vec<[f32; 3]>, Vec<f32>)> = views
+        .iter()
+        .map(|v| {
+            if v.observed {
+                blurred_sheet(v)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        })
+        .collect();
     progress(0.05, "проекция цветов фото на поверхность");
     let dense = Dense::build(grid).ok_or_else(|| "empty field".to_string())?;
     let h = grid.h;
@@ -1260,12 +1347,18 @@ pub fn paint_job_field(
         }
     }
 
-    // ---- 5. final albedo map (disputed -> palette, hidden -> nearest photo colour) + evidence ----
-    // A hidden cell (ST_UNSEEN) has no photo evidence of its own. Instead of giving it the flat
-    // colour of its region style (the Drifter region table: red `coat_red`, purple `coat`, …),
-    // diffuse the albedo of the nearest evidenced surface cell across the 6-connected surface
-    // graph (multi-source BFS). The back and sides then continue the visible colours (pink hair,
-    // dark dress, tail …); only cells unreachable from any evidenced cell keep the region style.
+    // ---- 5. final albedo map (disputed -> palette, hidden -> blurred look-through + smoothing) + evidence ----
+    // A hidden cell (ST_UNSEEN) has no photo evidence of its own. Instead of copying the colour of
+    // its single nearest evidenced cell (a Voronoi patchwork of rim pixels: grey/dark outline specks
+    // and highlight fragments spread over the back), its colour is the Gaussian-blurred observed
+    // photo at the cell's own canonical projection — the material visible in front of it along the
+    // view axis (pink hair stays pink on the back of the head, dark dress stays dark, tail dark,
+    // stockings grey; the blur removes face features and outline speckle). The observed view the
+    // cell faces away from the most is used. Cells whose projection is not covered by any observed
+    // sheet keep the multi-source BFS colour of the nearest evidenced cell (region style if
+    // unreachable). Finally the seam to the crisp evidenced cells is healed and the hidden fill is
+    // smoothed with a few Jacobi iterations of the 26-neighbour graph Laplacian; evidenced cells
+    // (confirmed / disputed / synthetic) stay fixed as a Dirichlet boundary and never change.
     let index_of: HashMap<IVec3, usize> = recs.iter().enumerate().map(|(i, r)| (r.c, i)).collect();
     let mut colour_src: Vec<Option<[u8; 3]>> = recs
         .iter()
@@ -1296,6 +1389,133 @@ pub fn paint_job_field(
             }
         }
     }
+
+    // 5b. hidden cells: initial float colours (blurred look-through > BFS colour > region style)
+    let mut col: Vec<[f32; 3]> = recs
+        .iter()
+        .map(|r| {
+            let c = r.albedo;
+            [
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+            ]
+        })
+        .collect();
+    let obs_views: Vec<usize> = views
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.observed)
+        .map(|(i, _)| i)
+        .collect();
+    let mut hidden_idx: Vec<usize> = Vec::new();
+    let mut hid_pos: Vec<u32> = vec![u32::MAX; recs.len()];
+    for (i, r) in recs.iter().enumerate() {
+        if r.state != ST_UNSEEN {
+            continue;
+        }
+        hid_pos[i] = hidden_idx.len() as u32;
+        hidden_idx.push(i);
+        let p = r.c.as_vec3() * h;
+        // blurred look-through colour: the observed view the cell faces away from the most
+        let mut best: Option<(f32, usize, usize)> = None;
+        for &vi in &obs_views {
+            let v = &views[vi];
+            let facing = r.n.dot(facing_dir(&v.name));
+            let (cc, rr) = project(&v.name, p, v.w);
+            let px = cc.floor() as i32;
+            let py = rr.floor() as i32;
+            if px < 0 || py < 0 || px >= v.w as i32 || py >= v.h as i32 {
+                continue;
+            }
+            let pi = px as usize + py as usize * v.w;
+            if blurred[vi].1[pi] < LOOK_MIN_W {
+                continue;
+            }
+            if best.map(|(bf, _, _)| facing < bf).unwrap_or(true) {
+                best = Some((facing, vi, pi));
+            }
+        }
+        if let Some((_, vi, pi)) = best {
+            col[i] = blurred[vi].0[pi];
+        } else if let Some(c) = colour_src[i] {
+            col[i] = [
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+            ];
+        } else {
+            let c = grid.style(r.label).color;
+            col[i] = [
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+            ];
+        }
+    }
+
+    // 5c. CSR of the 26-neighbour edges of the hidden rows (weight 1/len scaled to u8: 255/180/147)
+    //     + Jacobi smoothing; non-hidden neighbours contribute their fixed albedo (Dirichlet).
+    let m = hidden_idx.len();
+    let mut off: Vec<u32> = Vec::with_capacity(m + 1);
+    let mut nbr: Vec<u32> = Vec::with_capacity(m * 14);
+    let mut wts: Vec<u8> = Vec::with_capacity(m * 14);
+    let mut deg: Vec<u32> = Vec::with_capacity(m);
+    let mut dirs: Vec<(i32, i32, i32, u8)> = Vec::with_capacity(26);
+    for dx in -1i32..=1 {
+        for dy in -1i32..=1 {
+            for dz in -1i32..=1 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let len = ((dx * dx + dy * dy + dz * dz) as f32).sqrt();
+                dirs.push((dx, dy, dz, (255.0 / len).round() as u8));
+            }
+        }
+    }
+    off.push(0);
+    for &i in &hidden_idx {
+        let ci = recs[i].c;
+        let mut dsum: u32 = 0;
+        for &(dx, dy, dz, w) in &dirs {
+            if let Some(&j) = index_of.get(&(ci + IVec3::new(dx, dy, dz))) {
+                nbr.push(j as u32);
+                wts.push(w);
+                dsum += w as u32;
+            }
+        }
+        deg.push(dsum);
+        off.push(nbr.len() as u32);
+    }
+    let mut xnext: Vec<[f32; 3]> = vec![[0.0; 3]; m];
+    for _ in 0..HIDDEN_SMOOTH_ITERS {
+        for a in 0..m {
+            let (s, e) = (off[a] as usize, off[a + 1] as usize);
+            let ds = deg[a];
+            if ds == 0 {
+                xnext[a] = col[hidden_idx[a]];
+                continue;
+            }
+            let mut acc = [0.0f32; 3];
+            for k in s..e {
+                let c = col[nbr[k] as usize];
+                let w = wts[k] as f32;
+                acc[0] += w * c[0];
+                acc[1] += w * c[1];
+                acc[2] += w * c[2];
+            }
+            let xi = col[hidden_idx[a]];
+            let inv = 1.0 / ds as f32;
+            for ch in 0..3 {
+                let mean = acc[ch] * inv;
+                xnext[a][ch] = (xi[ch] + HIDDEN_SMOOTH_LAMBDA * (mean - xi[ch])).clamp(0.0, 1.0);
+            }
+        }
+        for (a, &i) in hidden_idx.iter().enumerate() {
+            col[i] = xnext[a];
+        }
+    }
+    let hidden_albedo: Vec<[u8; 3]> = hidden_idx.iter().map(|&i| f_to_u8(col[i])).collect();
     let mut albedo: HashMap<IVec3, [u8; 3]> = HashMap::with_capacity(recs.len());
     let mut evidence: HashMap<IVec3, EvidenceCell> = HashMap::with_capacity(recs.len());
     let mut counts = [0u64; 4];
@@ -1306,9 +1526,8 @@ pub fn paint_job_field(
             supported += 1;
         }
         if r.state == ST_UNSEEN {
-            // nearest evidenced colour; isolated hidden cells fall back to their region style
-            let fallback = grid.style(r.label).color;
-            r.albedo = colour_src[i].unwrap_or(fallback);
+            // inferred colour: blurred look-through / nearest evidenced colour, smoothed
+            r.albedo = hidden_albedo[hid_pos[i] as usize];
             r.lab = lab_of_u8(r.albedo);
         }
         albedo.insert(r.c, r.albedo);
