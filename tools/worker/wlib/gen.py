@@ -196,6 +196,16 @@ def generate_many(groups, emit=None, cancel=None):
         g["metas"][seed] = meta
         done_w += w
         state["acc"] = done_w
+    # Release the diffusion pipeline (CUDA context + host copies of the weights, several GB) before the
+    # caller builds the dense voxel field: otherwise a large 4-view field can run out of system RAM.
+    try:
+        del pipe
+        import gc as _gc
+        _gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
     if emit:
         parts = ", ".join(f"{g['tag']} {len(g['metas'])}" for g in prepared)
         emit("generate", 1.0, f"generated {total_missing} seed(s)" + (f", reused {cached_n} cached" if cached_n else "") + f" ({parts})")

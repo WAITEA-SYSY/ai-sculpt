@@ -280,6 +280,8 @@ def run_photo_to_3d(views_spec=None, out_dir=None, params=None, emit=None, cance
 
     # ---------------- 4. field (voxel EDT) ----------------
     t = time.time()
+    import gc as _gc
+    _gc.collect()
     phi = mesh_fields.edt_field(Vw, Fw, h, lo, hi, emit=emit_stage)
     timings["field"] = round(time.time() - t, 1)
     check_cancel()
