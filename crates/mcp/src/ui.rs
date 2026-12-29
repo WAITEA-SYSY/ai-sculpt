@@ -246,7 +246,7 @@ fn clean_cache_id(state: &UiState, view: &View) -> Option<String> {
         return None;
     }
     let stem = path.file_stem()?.to_string_lossy().into_owned();
-    Some(format!("{stem}_{mtime_ms:x}_{size:x}"))
+    Some(format!("{stem}_{mtime_ms:x}_{size:x}_full"))
 }
 
 fn ui_cache_read(state: &UiState, name: &str) -> Option<Vec<u8>> {
@@ -257,102 +257,6 @@ fn ui_cache_write(state: &UiState, name: &str, bytes: &[u8]) {
     let dir = state.out_dir.join("ui_cache");
     let _ = fs::create_dir_all(&dir);
     let _ = fs::write(dir.join(name), bytes);
-}
-
-/// Maximum triangle count of the display mesh served to the browser (`/api/mesh.glb`).
-/// Pipeline models extracted from a dense field reach 3-5 M triangles; that is slow to load and
-/// expensive to draw in the browser. The served copy is vertex-clustered down to this budget; the
-/// `.field` itself is untouched (exports use the full mesh). Per-vertex sidecar endpoints
-/// (`labels.bin`, `albedo.bin`, `evidence.bin`) are computed for the same display mesh.
-const DISPLAY_MAX_TRIS: usize = 1_200_000;
-
-/// Vertex-clustered decimation: merge vertices on a cubic grid whose cell grows until the
-/// triangle count fits `max_tris`; each kept vertex is the mean position of its cluster.
-fn decimate_display(mesh: &Mesh, max_tris: usize) -> Mesh {
-    if mesh.triangles.len() <= max_tris || mesh.positions.is_empty() {
-        return mesh.clone();
-    }
-    let mut mn = [f32::INFINITY; 3];
-    let mut mx = [f32::NEG_INFINITY; 3];
-    for p in &mesh.positions {
-        let a = p.to_array();
-        for k in 0..3 {
-            mn[k] = mn[k].min(a[k]);
-            mx[k] = mx[k].max(a[k]);
-        }
-    }
-    let diag = ((mx[0] - mn[0]).powi(2) + (mx[1] - mn[1]).powi(2) + (mx[2] - mn[2]).powi(2))
-        .sqrt()
-        .max(1e-6);
-    let mut cell = diag / 512.0;
-    for _ in 0..16 {
-        let out = cluster_mesh(mesh, cell);
-        if out.triangles.len() <= max_tris {
-            return out;
-        }
-        cell *= 1.3;
-    }
-    cluster_mesh(mesh, cell)
-}
-
-fn cluster_mesh(mesh: &Mesh, cell: f32) -> Mesh {
-    use std::collections::{HashMap, HashSet};
-    let inv = 1.0 / cell.max(1e-9);
-    let mut map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(mesh.positions.len() / 2);
-    let mut sums: Vec<[f64; 3]> = Vec::new();
-    let mut counts: Vec<u32> = Vec::new();
-    let mut remap: Vec<u32> = Vec::with_capacity(mesh.positions.len());
-    for p in &mesh.positions {
-        let a = p.to_array();
-        let key = (
-            (a[0] * inv).floor() as i32,
-            (a[1] * inv).floor() as i32,
-            (a[2] * inv).floor() as i32,
-        );
-        let idx = match map.get(&key) {
-            Some(&i) => i,
-            None => {
-                let i = sums.len() as u32;
-                map.insert(key, i);
-                sums.push([0.0; 3]);
-                counts.push(0);
-                i
-            }
-        };
-        let s = &mut sums[idx as usize];
-        s[0] += a[0] as f64;
-        s[1] += a[1] as f64;
-        s[2] += a[2] as f64;
-        counts[idx as usize] += 1;
-        remap.push(idx);
-    }
-    let positions: Vec<Vec3> = sums
-        .iter()
-        .zip(&counts)
-        .map(|(s, &c)| {
-            let c = c.max(1) as f64;
-            Vec3::new((s[0] / c) as f32, (s[1] / c) as f32, (s[2] / c) as f32)
-        })
-        .collect();
-    let mut seen: HashSet<[u32; 3]> = HashSet::with_capacity(mesh.triangles.len() / 2);
-    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(mesh.triangles.len() / 2 + 16);
-    for t in &mesh.triangles {
-        let a = remap[t[0] as usize];
-        let b = remap[t[1] as usize];
-        let c = remap[t[2] as usize];
-        if a == b || b == c || a == c {
-            continue;
-        }
-        let mut k = [a, b, c];
-        k.sort_unstable();
-        if seen.insert(k) {
-            triangles.push([a, b, c]);
-        }
-    }
-    Mesh {
-        positions,
-        triangles,
-    }
 }
 
 /// Undo timeline: revision ids of the local document the user has visited
@@ -555,7 +459,11 @@ fn current_mesh(state: &UiState) -> Option<Arc<Mesh>> {
     }
     let grid = cache.grid.clone()?;
     drop(cache);
-    let mesh = Arc::new(decimate_display(&grid.extract_mesh(), DISPLAY_MAX_TRIS));
+    // full-resolution Dual Contouring mesh: the studio shows every triangle of the field. A
+    // decimated display copy was tried earlier and rejected: vertex clustering opened holes in
+    // thin features (tail loop, ruffles) and threw away detail. Large opening/redraw cost is
+    // handled by the disk cache below and by the on-demand render loop in ui.html instead.
+    let mesh = Arc::new(grid.extract_mesh());
     let mut cache = lock_view(state);
     if cache.key == Some(key) {
         cache.mesh = Some(mesh.clone());
